@@ -1,3 +1,4 @@
+import {openChatActionsMenu} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {readFile,writeFile} from 'node:fs/promises';
@@ -28,8 +29,8 @@ try{
  // Select the fixture's existing chat through the same supported action used
  // by the sidebar; the actual Share/menu/export controls below remain clicks.
  await page.evaluate(id=>window.amplifier.dispatch('session.select',{id}),beforeExport.sessionId);
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await page.getByRole('button',{name:'Share or save',exact:true}).click();
+ const chatMenu=await openChatActionsMenu(page);
+ await chatMenu.getByRole('menuitem',{name:'Share or save',exact:true}).click();
  await expect(page.getByRole('dialog',{name:'Share or save',exact:true})).toBeVisible();
  await page.getByRole('button',{name:'Preview Markdown',exact:true}).click();
  await expect(page.getByLabel('Reviewed Markdown')).toBeVisible();

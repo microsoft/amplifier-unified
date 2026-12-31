@@ -54,7 +54,14 @@ try{await runJourney({name:'files-and-images',fixture:'empty_host_ui_server.py',
   await expect(preview).toBeHidden();
  };
  // The canvas names the document it shows and how many are open.
- const canvasShows=(name,count)=>expect(canvas.getByRole('button',{name:`Open documents, ${count} open, ${name}`,exact:true})).toBeVisible();
+ const canvasShows=async(name,count)=>{
+  if(await canvas.getAttribute('data-navigation')==='compact'){
+   await expect(canvas.getByRole('button',{name:`Open documents, ${count} open, ${name}`,exact:true})).toBeVisible();
+  }else{
+   await expect(canvas.getByRole('button',{name:`Open documents, ${count} open`,exact:true})).toBeVisible();
+   await expect(canvas.getByRole('tab',{name,exact:true})).toHaveAttribute('aria-selected','true');
+  }
+ };
 
  await step('Open Amplifier and start a chat in my folder',async()=>{
   await page.goto(base);
@@ -107,8 +114,8 @@ try{await runJourney({name:'files-and-images',fixture:'empty_host_ui_server.py',
   await expect(card('notes.txt')).toBeVisible();
  });
  await step('Go back to the picture in the list of open documents',async()=>{
-  await canvas.getByRole('button',{name:'Open documents, 2 open, notes.txt',exact:true}).click();
-  await page.getByRole('dialog',{name:'Open documents',exact:true}).getByRole('button',{name:'harbor.png harbor.png image',exact:true}).click();
+  await canvas.getByRole('button',{name:/^Open documents, 2 open/}).click();
+  await page.getByRole('dialog',{name:'Documents in this chat',exact:true}).getByRole('button',{name:'harbor.png harbor.png image',exact:true}).click();
   await canvasShows('harbor.png',2);
   await expect(pictureInCanvas).toBeVisible();
  });

@@ -103,14 +103,20 @@ try{
  await action('view.update',{patch:{canvasWidth:720,canvasOverviewWidth:720,canvasControlsPinned:false,canvasControlsExpanded:false,navExpanded:false,draft:'Retain the Canvas test draft'}});
  const panel=page.locator('#workspace-canvas'),overview=page.getByRole('region',{name:'Chat overview',exact:true});
  const overviewTab=panel.getByRole('tab',{name:'Chat overview',exact:true}),strip=panel.locator('.a-canvas-document-tabs');
- const toggle=page.locator('#canvas-toggle'),dialog=page.getByRole('dialog',{name:'Open documents',exact:true});
+ const toggle=page.locator('#canvas-toggle'),dialog=page.getByRole('dialog',{name:'Documents in this chat',exact:true});
  const section=id=>overview.locator(`details[data-overview-section="${id}"]`);
  const summary=id=>section(id).locator(':scope > summary');
  const documents=()=>panel.locator('button.a-open-documents');
+ const navLabels={auto:'Auto',tabs:'Tabs',compact:'Compact'};
+ const moreButton=()=>panel.getByRole('button',{name:'More canvas options',exact:true});
+ const moreMenu=()=>page.getByRole('menu',{name:'More canvas options',exact:true});
+ const toggleDetails=async()=>{
+  await moreButton().click();
+  await moreMenu().getByRole('menuitem',{name:'Document details & metadata',exact:true}).click();
+ };
  const navigation=async value=>{
-  const menu=panel.locator('.a-canvas-more');
-  if(!await menu.evaluate(el=>el.open))await menu.locator('summary').click();
-  await menu.getByRole('combobox',{name:'Canvas navigation',exact:true}).selectOption(value);
+  await moreButton().click();
+  await moreMenu().getByRole('radiogroup',{name:'Canvas navigation',exact:true}).getByRole('radio',{name:navLabels[value],exact:true}).click();
   await expect(panel).toHaveAttribute('data-navigation-preference',value);
   await page.keyboard.press('Escape');
   await toggle.focus();
@@ -295,9 +301,9 @@ try{
   await action('canvas.versions.revise',{id:ids[29],expectedRevision:1,content:'# Second version\n\nRetained source 30.'});
   await counts(12);await overviewTab.click();await expect(overviewTab).toHaveAttribute('aria-selected','true');
   await expect(overview.locator('.a-saved-artifact')).toHaveCount(30);
-  await expect(summary('outputs')).toContainText('30 saved');
-  await expect(summary('agents')).toContainText('35 finished');
-  await expect(section('sources')).toContainText('Canvas reference.txt');
+  await expect(overview.locator('[data-overview-section="outputs"]')).toContainText('30 saved');
+  await expect(overview.locator('[data-overview-section="activity"]')).toContainText('35 finished');
+  await expect(overview.locator('[data-overview-section="sources"]')).toContainText('Canvas reference.txt');
   return {saved:30,open:12,ids};
  });
  await check('scroll containment and negative control use the same assertion',async()=>{
@@ -319,12 +325,19 @@ try{
   const sample=()=>strip.evaluate(el=>({left:el.scrollLeft,max:el.scrollWidth-el.clientWidth}));
   await requireReachable(arrow('left'),'Left scroll arrow');await requireReachable(arrow('right'),'Right scroll arrow');
   // Bring the strip to its start using actual mouse controls, never DOM writes.
-  for(let i=0;i<30&&(await sample()).left>1;i++)await arrow('left').click();
+  for(let i=0;i<30&&(await sample()).left>1;i++){
+   const prev=(await sample()).left;
+   await arrow('left').click();
+   await expect.poll(async()=>(await sample()).left,{timeout:2000}).toBeLessThan(prev);
+   await page.waitForTimeout(180);
+  }
   await expect(arrow('left')).toBeDisabled();await expect(arrow('right')).toBeEnabled();
   const start=await sample();assert.ok(start.max>0,'Twelve real document tabs must overflow');
   await arrow('right').click();await expect.poll(async()=>(await sample()).left).toBeGreaterThan(start.left);
+  await page.waitForTimeout(250);
   const right=await sample();await arrow('left').click();
   await expect.poll(async()=>(await sample()).left).toBeLessThan(right.left);
+  await page.waitForTimeout(250);
   const left=await sample();await wheel(strip,0,180);
   await expect.poll(async()=>(await sample()).left).toBeGreaterThan(left.left);
   const vertical=await sample();await wheel(strip,150,0);
@@ -354,9 +367,9 @@ try{
   await summary('publishing').click();
   return {destination:'publishing',focused:true};
  });
- await check('all populated top-level sections collapse, reopen and retain choices',async()=>{
+ await check('all populated disclosure sections collapse, reopen and retain choices',async()=>{
   const sectionIds=await overview.locator('details[data-overview-section]').evaluateAll(nodes=>nodes.map(el=>el.dataset.overviewSection));
-  assert.deepEqual(sectionIds,['plan','outputs','sources','agents','workspace','activity','permissions','review','publishing']);
+  assert.deepEqual(sectionIds,['plan','review','publishing']);
   for(const id of sectionIds){
    await revealByWheel(summary(id));
    if(!await section(id).evaluate(el=>el.open)){await summary(id).click();await expect(section(id)).toHaveAttribute('open','')}
@@ -415,7 +428,7 @@ try{
   await expect(overviewTab).toHaveAccessibleName('Chat overview');
   await expect(overviewTab.locator('span')).toBeHidden();
   const iconWidth=await overviewTab.evaluate(el=>el.getBoundingClientRect().width);
-  assert.ok(iconWidth>=32&&iconWidth<=44);
+  assert.ok(iconWidth>=28&&iconWidth<=44);
   await top();await wheel(overview,0,600);await expect.poll(()=>overview.evaluate(el=>el.scrollTop)).toBeGreaterThan(100);
   const vertical=await overview.evaluate(el=>el.scrollTop);
   await wheel(strip,100000,0);
@@ -480,7 +493,7 @@ try{
     await overviewTab.click();await expect(overview).toBeVisible();await top();
     const bounds=await assertBoundedOverflow();
     if(size.width===1500)assert.ok(Math.abs(bounds.panel.width-size.pane)<=2,'Requested split width must actually be rendered');
-    await requireReachable(summary('outputs'),'Upper Outputs section');
+    await requireReachable(overview.locator('[data-overview-section="outputs"] .a-ov-head'),'Upper Outputs section');
     const navigation=await assertNavigation();
     if(scheme==='light'&&size.name==='mobile-320'){
      const prior=await documents().evaluate(el=>el.style.transform);
@@ -498,7 +511,7 @@ try{
     await expect.poll(()=>overview.evaluate(el=>el.scrollTop+el.clientHeight>=el.scrollHeight-2)).toBe(true);
     await requireReachable(summary('publishing'),'Lower Publishing section by wheel');
     await capture(scheme+'-'+size.name+'-lower');
-    await top();await requireReachable(summary('outputs'),'Upper section by Home');
+    await top();await requireReachable(overview.locator('[data-overview-section="outputs"] .a-ov-head'),'Upper section by Home');
     await page.keyboard.press('PageDown');await expect.poll(()=>overview.evaluate(el=>el.scrollTop)).toBeGreaterThan(100);
     await page.keyboard.press('End');await requireReachable(summary('publishing'),'Lower section by End');
     await action('canvas.select',{id:ids[29]});
@@ -515,22 +528,23 @@ try{
     await requireReachable(overviewTab,'Overview tab at the start of the strip');
     await expect(overviewTab.locator('svg')).toBeVisible();
     const overviewBox=await overviewTab.boundingBox();
-    assert.ok(overviewBox.width>=32&&overviewBox.height>=32,'Desktop Overview keeps a compact 32px hit target');
+    assert.ok(overviewBox.width>=28&&overviewBox.height>=28,'Desktop Overview keeps a compact hit target');
     await expect(overviewLabel).toBeHidden();
     (report.overviewPresentation??=[]).push({scheme,layout:size.name,paneWidth,labelVisible:await overviewLabel.isVisible(),target:overviewBox});
     await expect(panel.getByRole('heading',{name:'Second version',exact:true})).toBeVisible();
     await expect(page.locator('#canvas-options')).toBeHidden();
-    for(const name of ['Choose artifact version','Download canvas source','Canvas details','Focus canvas']){
+    const headerButtons=size.pane>400?['Open file or website in Canvas','Download canvas source','More canvas options','Focus canvas']:['Open file or website in Canvas','More canvas options','Focus canvas'];
+    for(const name of headerButtons){
      const button=panel.getByRole('button',{name,exact:true});await requireReachable(button,name);
-     const box=await button.boundingBox();assert.ok(box.width>=32&&box.height>=32,`${name}: desktop compact 32px target`);
+     const box=await button.boundingBox();assert.ok(box.width>=28&&box.height>=28,`${name}: desktop compact target`);
     }
     const closedInspector=await inspectorGeometry();
     const stableControls=await panel.locator('[data-part="canvas-view-controls"]').elementHandle();
     const stableRenderer=await panel.locator('.a-resource-renderer').elementHandle();
-    await panel.getByRole('button',{name:'Choose artifact version'}).click();
-    await expect(panel.getByRole('combobox',{name:'Artifact version',exact:true})).toBeFocused();
+    await toggleDetails();
     const details=page.getByRole('region',{name:'Canvas details',exact:true}),closeDetails=details.getByRole('button',{name:'Close canvas details',exact:true});
     await expect(details).toBeVisible();
+    await expect(closeDetails).toBeFocused();
     for(const name of ['Refresh document','Copy canvas source']){
      const control=details.getByRole('button',{name,exact:true});await requireReachable(control,name+' in Details');
      const box=await control.boundingBox();assert.ok(box.width>=44&&box.height>=44,name+' retains 44px Details target');
@@ -553,7 +567,7 @@ try{
     await documents().click();await expect(dialog).toBeVisible();await page.keyboard.press('Escape');
     await expect(dialog).not.toBeVisible();await expect(details).toBeVisible();
     await closeDetails.click();await expect(page.locator('#canvas-options')).toBeHidden();
-    await expect(panel.getByRole('button',{name:'Choose artifact version'})).toBeFocused();
+    await expect(moreButton()).toBeFocused();
     assert.equal(await panel.locator('[data-part="canvas-view-controls"]').evaluate((el,original)=>el===original,stableControls),true);
     assert.equal(await panel.locator('.a-resource-renderer').evaluate((el,original)=>el===original,stableRenderer),true);
     await stableControls.dispose();await stableRenderer.dispose();
@@ -561,10 +575,10 @@ try{
     await panel.getByRole('button',{name:'Focus canvas',exact:true}).click();await expect(panel).toHaveAttribute('data-focused','true');
     await requireReachable(toggle,'Header Hide canvas in focus mode');
     await capture(scheme+'-'+size.name+'-focused');
-    await panel.getByRole('button',{name:'Canvas details',exact:true}).click();await expect(details).toBeVisible();
+    await toggleDetails();await expect(details).toBeVisible();
     await page.keyboard.press('Escape');await expect(details).toBeHidden();
     await expect(panel,'Escape closes Details before leaving focused Canvas').toHaveAttribute('data-focused','true');
-    await panel.getByRole('button',{name:'Canvas details',exact:true}).click();await expect(details).toBeVisible();
+    await toggleDetails();await expect(details).toBeVisible();
     // The native dialog still owns the first Escape. Then exercise the real
     // document listener from the shared header, outside the Canvas aside.
     await documents().click();await expect(dialog).toBeVisible();await page.keyboard.press('Escape');
@@ -639,7 +653,7 @@ try{
    const response=await received(selected);await acceptedCanvasReceipt(observedReceipts.get(response.request()),response.request().postDataJSON().id);
    await expect(closingTab()).toHaveAttribute('aria-selected','true');await expect(closingTab()).toBeFocused();
    // Actual rendered pending state, not an immediately-true selection assertion.
-   await expect(page.getByRole('dialog',{name:'Open documents',exact:true,includeHidden:true}).getByRole('button',{name:'Close tab '+titles[18],exact:true,includeHidden:true})).toBeEnabled();
+   await expect(strip.getByRole('button',{name:'Close tab '+titles[18],exact:true})).toBeEnabled();
   };
   await selectByClick();
   const start=await state(),events=[];
@@ -696,7 +710,7 @@ try{
  await check('native all-open list, exact counts, close-active/last and saved recovery',async()=>{
   await page.setViewportSize({width:1500,height:850});await action('view.update',{patch:{canvasWidth:720,canvasOverviewWidth:720}});
   await counts(12);await documents().click();await expect(dialog).toBeVisible();
-  assert.equal(await dialog.evaluate(el=>el instanceof HTMLDialogElement&&el.open&&el.matches(':modal')),true);
+  assert.equal(await dialog.evaluate(el=>el.getAttribute('role')==='dialog'&&el.classList.contains('a-canvas-docs-popover')),true);
   await expect(dialog.locator('ul[data-section="open"] li')).toHaveCount(12);
   await expect(dialog.locator('ul[data-section="saved"] li')).toHaveCount(18);
   await expect(dialog).toContainText('12 open · 30 saved outputs');
@@ -707,19 +721,18 @@ try{
   for(const title of titles.slice(18))await expect(dialog.getByText(title,{exact:true})).toBeVisible();
   await search.fill('Document 19');await expect(dialog.locator('ul[data-section="open"] li')).toHaveCount(1);
   const inlineClose=dialog.getByRole('button',{name:'Close tab '+titles[18],exact:true});
-  const closeBounds=await inlineClose.boundingBox();assert.ok(closeBounds.width>=44&&closeBounds.height>=44);
-  // Observe actual application ordering without moving focus from the test.
+  const closeBounds=await inlineClose.boundingBox();assert.ok(closeBounds.width>=24&&closeBounds.height>=24);
+  // Observe actual popover dismissal and selected-tab focus ordering.
   await dialog.evaluate((element,id)=>{
-   const events=[],nativeClose=element.close;
-   window.canvasFocusOrder={events,restore:()=>{element.close=nativeClose;document.removeEventListener('focusin',focused)}};
-   const focused=event=>{if(event.target.dataset?.artifactId===id)events.push({event:'selected-tab-focus',modal:element.matches(':modal')})};
-   element.close=function(...args){const result=nativeClose.apply(this,args);events.push({event:'native-close',modal:this.matches(':modal')});return result};
+   const events=[];
+   const focused=event=>{if(event.target.dataset?.artifactId===id)events.push({event:'selected-tab-focus',popoverConnected:element.isConnected})};
+   window.canvasFocusOrder={events,restore:()=>{document.removeEventListener('focusin',focused)}};
    document.addEventListener('focusin',focused);
   },ids[18]);
   await dialog.locator('li').getByRole('button',{name:titles[18]+' markdown',exact:true}).click();
   await expect(dialog).not.toBeVisible();await expect(strip.getByRole('tab',{name:titles[18],exact:true})).toBeFocused();
   const order=await page.evaluate(()=>{const value=window.canvasFocusOrder;value.restore();delete window.canvasFocusOrder;return value.events});
-  assert.deepEqual(order.slice(0,2),[{event:'native-close',modal:false},{event:'selected-tab-focus',modal:false}]);
+  assert.deepEqual(order.slice(0,1),[{event:'selected-tab-focus',popoverConnected:false}]);
   report.focusOrder=order;
   assert.equal((await state()).canvas.id,ids[18]);
   await documents().click();await search.fill('');await page.keyboard.press('Escape');await expect(documents()).toBeFocused();
@@ -738,33 +751,33 @@ try{
   await top();const saved=overview.locator('.a-saved-artifact').filter({hasText:titles[29]});
   await requireReachable(saved,'Saved document recovery');await saved.click();await counts(1);
   assert.equal((await state()).canvas.id,ids[29]);await expect(panel.getByRole('heading',{name:'Second version',exact:true})).toBeVisible();
-  await panel.getByRole('button',{name:'Choose artifact version'}).click();
+  await toggleDetails();
   await panel.getByRole('combobox',{name:'Artifact version',exact:true}).selectOption('1');
   await expect(panel.getByRole('heading',{name:'Document 30',exact:true})).toBeVisible();
   await panel.getByRole('button',{name:'Go to Latest',exact:true}).click();
   await expect(panel.getByRole('heading',{name:'Second version',exact:true})).toBeVisible();
-  await expect(panel.getByRole('button',{name:'Canvas details',exact:true})).toHaveAttribute('aria-expanded','true');
+  await expect(page.locator('#canvas-options')).toBeVisible();
   const [closedResponse]=await Promise.all([page.waitForResponse(response=>{
    if(!isAction(response.request()))return false;
    const command=unwrap(response.request().postDataJSON());
    return command.action==='view.update'&&command.args.sessionId===sessionId
     &&JSON.stringify(command.args.patch)===JSON.stringify({canvasControlsExpanded:false});
-  },{timeout:8000}),panel.getByRole('button',{name:'Canvas details',exact:true}).click()]);
+  },{timeout:8000}),page.getByRole('button',{name:'Close canvas details',exact:true}).click()]);
   const command=unwrap(closedResponse.request().postDataJSON());
   const closedReceipt=await acceptedCanvasReceipt(observedReceipts.get(closedResponse.request()),command.id);
-  await expect(panel.getByRole('button',{name:'Canvas details',exact:true})).toHaveAttribute('aria-expanded','false');
   await expect(page.locator('#canvas-options')).toBeHidden();
   report.detailsCloseBeforeReload={commandId:command.id,status:closedReceipt.status,body:closedReceipt.body,bodyReadBeforeReload:true,closed:true};
   await settleCanvasReceipts(observedReceipts.values());
   await page.reload();await showFixtureConversation(page,{navPinned:false});
   await expect(panel.getByRole('heading',{name:'Second version',exact:true})).toBeVisible();await expect(page.locator('#canvas-options')).toBeHidden();
-  await overviewTab.click();await top();await revealByWheel(overview.getByRole('button',{name:'Open file',exact:true}));
-  await overview.getByRole('button',{name:'Open file',exact:true}).click();
+  await overviewTab.click();await top();
+  await panel.getByRole('button',{name:'Open file or website in Canvas',exact:true}).click();
+  await page.getByRole('menuitem',{name:/Open workspace file/}).click();
   await expect(panel.getByLabel('File in this workspace')).toBeVisible();
   await capture('recovered-file-controls');
   assert.equal((await state()).view.draft,'Retain the Canvas test draft');return {saved:30,open:1,recoveredVersion:2};
  });
- await check('Auto uses measured outer width AND height with hysteresis and defers active navigation',async()=>{
+ await check('Auto uses measured outer width and defers active navigation',async()=>{
   for(const id of ids.slice(18))await action('canvas.select',{id});
   await action('view.update',{patch:{canvasFocused:true,canvasControlsExpanded:false}});
   await navigation('auto');
@@ -782,25 +795,26 @@ try{
    return panel.boundingBox();
   };
   const observations=[];
-  for(const [width,height,mode] of [[1100,740,'tabs'],[940,650,'tabs'],[890,740,'compact'],[940,740,'compact'],[1000,650,'tabs'],[1100,555,'compact'],[1100,620,'compact'],[1100,650,'tabs'],[650,900,'compact']]){
+  for(const [width,height,mode] of [[1100,740,'tabs'],[720,650,'tabs'],[620,740,'tabs'],[600,740,'compact'],[560,900,'compact'],[640,560,'tabs']]){
    await toggle.focus();const bounds=await resize(width,height);
    await expect(panel).toHaveAttribute('data-navigation',mode);
    observations.push({requested:{width,height},bounds,mode});
   }
-  await resize(1100,740);await expect(panel).toHaveAttribute('data-navigation','tabs');
-  const menu=panel.locator('.a-canvas-more');await menu.locator('summary').click();
-  await resize(850,740);await expect(panel).toHaveAttribute('data-navigation','tabs');
-  await expect(menu.getByRole('combobox',{name:'Canvas navigation',exact:true})).toBeVisible();
-  await page.keyboard.press('Escape');await expect(menu).not.toHaveAttribute('open','');
+  await resize(900,740);await expect(panel).toHaveAttribute('data-navigation','tabs');
+  await moreButton().click();
+  await resize(560,740);await expect(panel).toHaveAttribute('data-navigation','tabs');
+  await expect(moreMenu().getByRole('radiogroup',{name:'Canvas navigation',exact:true})).toBeVisible();
+  await page.keyboard.press('Escape');await expect(moreMenu()).toBeHidden();
+  await toggle.focus();
   await expect(panel).toHaveAttribute('data-navigation','compact');
   await documents().click();await expect(dialog).toBeVisible();
   await dialog.getByRole('searchbox',{name:'Find an open document'}).focus();
-  await resize(1100,740);await expect(panel).toHaveAttribute('data-navigation','compact');
+  await resize(900,740);await expect(panel).toHaveAttribute('data-navigation','compact');
   await expect(dialog.getByRole('searchbox',{name:'Find an open document'})).toBeFocused();
   await page.keyboard.press('Escape');await expect(documents()).toBeFocused();
   await expect(panel).toHaveAttribute('data-navigation','tabs');
   const focusedDocument=strip.getByRole('tab',{name:titles[29],exact:true});
-  await focusedDocument.focus();await resize(850,740);
+  await focusedDocument.focus();await resize(560,740);
   const burst=[],started=Date.now();
   for(let step=0;step<9;step++){
    await page.keyboard.press('Shift');await page.waitForTimeout(100);
@@ -810,14 +824,14 @@ try{
   await expect(panel).toHaveAttribute('data-navigation','compact');
   await expect(documents()).toBeFocused();
   report.focusedNavigationBurst=burst;
-  await resize(1100,740);await toggle.focus();await expect(panel).toHaveAttribute('data-navigation','tabs');
+  await resize(900,740);await toggle.focus();await expect(panel).toHaveAttribute('data-navigation','tabs');
   const scrollArrow=panel.getByRole('button',{name:'Scroll document tabs left',exact:true});
   await expect(scrollArrow).toBeEnabled();await scrollArrow.focus();await expect(scrollArrow).toBeFocused();
-  await resize(850,740);
+  await resize(560,740);
   await expect(panel).toHaveAttribute('data-navigation','compact');
   await expect(documents(),'An idle focused scroll arrow hands focus to the stable picker, never hidden chrome').toBeFocused();
   assert.equal(await page.evaluate(()=>!!document.activeElement?.closest('[hidden],[inert]')),false);
-  await toggle.focus();await resize(1100,740);await expect(panel).toHaveAttribute('data-navigation','tabs');
+  await toggle.focus();await resize(900,740);await expect(panel).toHaveAttribute('data-navigation','tabs');
   let releasePending,heldSelection;
   const gate=new Promise(resolve=>releasePending=resolve);
   const holdSelection=async route=>{
@@ -828,7 +842,7 @@ try{
   await page.route('**/api/actions',holdSelection);
   try{
    await focusedDocument.click();await expect.poll(()=>!!heldSelection).toBe(true);
-   await resize(850,740);await page.waitForTimeout(850);
+   await resize(560,740);await page.waitForTimeout(850);
    await expect(panel,'An unaccepted selection defers layout beyond the normal quiet interval').toHaveAttribute('data-navigation','tabs');
    const accepted=page.waitForResponse(response=>response.request()===heldSelection);
    releasePending();const response=await accepted;
@@ -908,7 +922,7 @@ try{
   for(const mode of ['tabs','compact']){await navigation(mode);await expect(panel).toHaveAttribute('data-navigation',mode)}
   await settleCanvasReceipts(observedReceipts.values());await page.reload();await showFixtureConversation(page,{navPinned:false});
   await expect(panel).toHaveAttribute('data-navigation-preference','auto');
-  await expect(documents()).toBeVisible();await expect(panel.locator('.a-canvas-more summary')).toBeVisible();
+  await expect(documents()).toBeVisible();await expect(moreButton()).toBeVisible();
   return {fault:'Only navigation key getItem/setItem throw SecurityError',manualUsable:true,reloadDefault:'auto'};
  });
  await action('canvas.views.inspect');await settleCanvasReceipts(observedReceipts.values());

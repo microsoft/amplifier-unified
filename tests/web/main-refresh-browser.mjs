@@ -23,13 +23,13 @@ try{
  page.on('pageerror',e=>errors.push(e.message));
  const action=(name,args)=>page.evaluate(([name,args])=>window.amplifier.dispatch(name,args),[name,args]);
  const patch=values=>action('view.update',{patch:values});
- const panel=page.locator('#workspace-canvas'),overview=panel.getByRole('button',{name:'Chat overview',exact:true});
+ const panel=page.locator('#workspace-canvas'),overview=panel.getByRole('button',{name:'Chat overview',exact:true}).or(panel.getByRole('tab',{name:'Chat overview',exact:true}));
  await page.goto(url);await showFixtureConversation(page);await expect(page.getByText('Lead with what someone can do here.',{exact:true})).toBeVisible();
  await updateAppearance(page,{scheme:'light'});await expect(page.locator('#amp-one')).toHaveAttribute('data-theme-scheme','light');
  await page.mouse.move(700,20);await page.screenshot({path:join(output,'main-refresh-conversation.png')});
  await page.getByRole('button',{name:'Open Website refresh brief in canvas',exact:true}).click();await expect(panel).toHaveAttribute('data-mode','artifact');
- await expect(panel).toHaveAttribute('data-navigation','compact');
- await overview.click();await expect(overview).toHaveAttribute('aria-pressed','true');await expect(panel).toHaveAttribute('data-mode','overview');
+ await expect(panel).toHaveAttribute('data-navigation','tabs');
+ await overview.click();await expect(panel).toHaveAttribute('data-navigation','compact');await expect(overview).toHaveAttribute('aria-pressed','true');await expect(panel).toHaveAttribute('data-mode','overview');
  await expect.poll(async()=>Math.round((await panel.boundingBox()).width)).toBe(320);
  await expect(page.getByRole('heading',{name:'Outputs',exact:true})).toBeVisible();
  await page.mouse.move(700,20);await page.screenshot({path:join(output,'main-refresh-overview.png')});

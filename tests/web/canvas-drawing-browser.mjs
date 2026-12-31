@@ -52,10 +52,10 @@ try{
  await expect(frame().locator('#count')).toHaveText('2 saved strokes');
  // The compact Canvas header and Tabs share the same open-document inventory.
  await page.locator('#workspace-canvas .a-open-documents').click();
- const documents=page.getByRole('dialog',{name:'Open documents',exact:true});
+ const documents=page.getByRole('dialog',{name:'Documents in this chat',exact:true});
  const sketchEntry=documents.locator('li').filter({has:page.getByRole('button',{name:'Close tab Shared sketch',exact:true})});
  await expect(sketchEntry).toHaveCount(1);await expect(sketchEntry).toHaveAttribute('aria-current','true');
- await documents.getByRole('button',{name:'Close open documents',exact:true}).click();
+ await page.keyboard.press('Escape');await expect(documents).toBeHidden();
  assert.equal(await page.evaluate(()=>window.amplifier.getState().canvas.id),id);
  await page.reload();await frame().getByRole('heading',{name:'Sketch, refined'}).waitFor();await expect(frame().locator('#count')).toHaveText('2 saved strokes');await expect(page.getByRole('textbox',{name:'Message Amplifier'})).toHaveDraft(draft);
  assert.deepEqual(errors,[]);assert.ok((await inspect()).views.every(v=>v.renderStatus?.status!=='error'));

@@ -750,9 +750,13 @@ async def test_completion_failure_notice_stays_generic(app, network):
 
 def test_settings_catalog_points_agents_at_delivery_actions():
     nav._load_catalog.cache_clear()
-    [entry] = [row for row in nav.settings_catalog('telegram')['entries']]
-    assert entry['pageId'] == 'notifications'
+    matches = {row['id']: row for row in nav.settings_catalog('telegram')['entries']}
+    assert {'notifications', 'notifications.telegram', 'notifications.send-test', 'notifications.delivery-actions'} <= set(matches)
+    for key in ('notifications', 'notifications.telegram', 'notifications.send-test', 'notifications.delivery-actions'):
+        assert matches[key]['pageId'] == 'notifications'
+    entry = matches['notifications.delivery-actions']
     assert entry['writeActions'] == ['notifications.save', 'notifications.configure', 'notifications.test']
+    assert 'no Settings control' not in entry['guidance']
     fallback = {row['id']: row for row in nav._fallback_entries()}
     assert 'notifications.test' in fallback['notifications.delivery-actions']['writeActions']
     assert 'notifications.test' in fallback['notifications']['writeActions']

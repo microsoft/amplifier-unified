@@ -667,7 +667,7 @@ body,
 }
 
 /* Native choice inputs must not inherit full-width text-field geometry. */
-#amp-one :where(.a-dialog) label:has(> input:is([type="checkbox"], [type="radio"])) {
+#amp-one :where(.a-dialog) label:not(.a-suggestion-switch):has(> input:is([type="checkbox"], [type="radio"])) {
   display: flex;
   flex-direction: row;
   align-items: flex-start;
@@ -676,7 +676,7 @@ body,
   overflow-wrap: anywhere;
 }
 
-#amp-one :where(.a-dialog) label:has(> input:is([type="checkbox"], [type="radio"])) > input {
+#amp-one :where(.a-dialog) label:not(.a-suggestion-switch):has(> input:is([type="checkbox"], [type="radio"])) > input {
   margin-block-start: .15em;
 }
 

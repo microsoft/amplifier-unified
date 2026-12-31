@@ -9,7 +9,7 @@ import assert from 'node:assert/strict';
 import {openSettingsPage} from '../../.build/web-client/tests/browser-settings.mjs';
 import {ownFixture,finishFixture} from './fixture-lifecycle.mjs';
 import {startFixture} from './fixture-readiness.mjs';
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {openChatActionsMenu,showFixtureConversation} from './browser-chat-pages.mjs';
 import {readComposerDraft} from './composer-test-helpers.mjs';
 
 // The ordinary journey below remains the default. This focused installed-wheel
@@ -168,8 +168,8 @@ async function installedPr36(){
   const archiveActions=()=>evidence.actions.filter(row=>row.action==='session.archive');
   const frames=()=>page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   async function archive(){
-   await page.getByRole('button',{name:'Chat',exact:true}).click();
-   await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
+   const menu=await openChatActionsMenu(page);
+   await menu.getByRole('button',{name:'Archive',exact:true}).click();
    await expect(notice()).toContainText('Chat archived');
   }
   async function selectRestored(){
@@ -584,13 +584,13 @@ try{
   await route.fulfill({response});
  });
  async function headerArchive(){
-  await page.getByRole('button',{name:'Chat',exact:true}).click();
-  await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
+  const menu=await openChatActionsMenu(page);
+  await menu.getByRole('button',{name:'Archive',exact:true}).click();
  }
  await headerArchive();
  await expect(page.locator('[data-archive-notice]')).toContainText('Archiving…');
  assert.equal((await state()).view.workSurface||'chat','chat');
- await expect(page.getByRole('button',{name:'Chat',exact:true})).toBeFocused();
+ await expect(page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true})).toBeFocused();
  await page.screenshot({path:output+'/pending.png'});
  await expect.poll(()=>!!release).toBe(true);release();release=null;mode='normal';
  await expect(page.locator('[data-archive-notice]')).toContainText('Chat archived');
@@ -636,7 +636,7 @@ try{
  mode='reject';await headerArchive();
  await expect(page.locator('[data-archive-notice]')).toContainText('Synthetic archive rejection');
  assert.equal((await state()).view.workSurface||'chat','chat');
- await expect(page.getByRole('button',{name:'Chat',exact:true})).toBeFocused();
+ await expect(page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true})).toBeFocused();
  mode='reject200';await headerArchive();
  await expect(page.locator('[data-archive-notice][role="alert"]')).toContainText('Synthetic archive rejection');
  assert.equal((await state()).view.workSurface||'chat','chat');

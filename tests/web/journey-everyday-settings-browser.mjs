@@ -65,8 +65,8 @@ await runJourney({name:'everyday-settings',fixture:'settings_ui_server.py'},asyn
   await checkbox('Response badge').click();
   await expect(checkbox('Response badge')).toBeChecked();
   await expect(content.getByText('Notification preferences saved.',{exact:true})).toBeVisible();
-  await checkbox('Include a response preview').click();
-  await expect(checkbox('Include a response preview')).toBeChecked();
+  await radio('Include a response preview').click();
+  await expect(radio('Include a response preview')).toBeChecked();
   await expect(content.getByText('Notification preferences saved.',{exact:true})).toBeVisible();
  });
  await step('Make the Enter key start a new line',async()=>{
@@ -115,7 +115,7 @@ await runJourney({name:'everyday-settings',fixture:'settings_ui_server.py'},asyn
   await shows('Density','Compact');
   await tab('Appearance & notifications pages','Notifications');
   await expect(checkbox('Response badge')).toBeChecked();
-  await expect(checkbox('Include a response preview')).toBeChecked();
+  await expect(radio('Include a response preview')).toBeChecked();
  });
  await step('Start another change and leave Settings: Amplifier asks, then shows the change again',async()=>{
   await section('General','Chat & input');

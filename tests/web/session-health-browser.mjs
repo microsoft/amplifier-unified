@@ -1,6 +1,6 @@
 import {fixturePython} from './fixture-python.mjs';
 import {showFixtureConversation} from './browser-chat-pages.mjs';
-import {openChatAdvancedPage} from './browser-chat-pages.mjs';
+import {openChatActionsMenu,openChatAdvancedPage} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import {mkdir,readdir,writeFile} from 'node:fs/promises';
@@ -216,8 +216,8 @@ try{
   await expect(dialog.locator('summary').filter({hasText:'Runtime message'})).toHaveCount(0);
  }else if(contextLimit) await expect(dialog.getByText('The conversation exceeded the model context limit.',{exact:true})).toBeVisible();
  else await expect(dialog.getByText('Recorded problem',{exact:true})).toBeVisible();
- const copy=dialog.getByRole('button',{name:'Copy session ID',exact:true});
- assert.equal(await copy.textContent(),'');await copy.click();assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),ready.sessionId);
+ const copy=dialog.getByRole('button',{name:'Copy session link',exact:true});
+ assert.equal(await copy.textContent(),'');await copy.click();assert.match(await page.evaluate(()=>navigator.clipboard.readText()),new RegExp('^amplifier://sessions/[^/]+/'+ready.sessionId+'$'));
  await dialog.getByRole('button',{name:'Copy diagnostics',exact:true}).click();
  await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toContain('"capturedAt"');
  if(!moduleFailure&&!contextLimit)await expect(dialog.getByText('The provider rejected an image or computer-tool result in the conversation context.',{exact:true})).toBeVisible();
@@ -230,8 +230,9 @@ try{
  assert.deepEqual(inspected.source.selection,original.source.selection);assert.equal(inspected.source.bundle,original.source.bundle);
  // Naming is its own everyday chat page; it no longer lives in diagnostics.
  await dialog.getByRole('button',{name:'Close panel',exact:true}).click();await expect(dialog).toBeHidden();
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Rename',exact:true}).click();
+ const actionsMenu=await openChatActionsMenu(page);
+ await actionsMenu.getByRole('menuitem',{name:'Rename',exact:true}).click();
+ if(actionsMenu._openedCanvas)await action('canvas.visibility',{open:false});
  dialog=page.getByRole('dialog',{name:'Rename',exact:true});
  const automatic=dialog.getByRole('checkbox',{name:'Automatic chat naming'});
  const refresh=dialog.getByRole('button',{name:'Regenerate chat name'});

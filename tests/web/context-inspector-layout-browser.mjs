@@ -87,9 +87,9 @@ try{
    await capture('reading-'+width+'-end');
   }
   await page.getByRole('button',{name:/Open documents, /}).click();
-  await page.getByRole('dialog',{name:'Open documents',exact:true}).getByRole('button',{name:/Keep this document markdown/}).click();
+  await page.getByRole('dialog',{name:'Documents in this chat',exact:true}).getByRole('button',{name:/Keep this document markdown/}).click();
   await page.getByRole('button',{name:/Open documents, /}).click();
-  await page.getByRole('dialog',{name:'Open documents',exact:true}).getByRole('button',{name:/Context inspector context-inspector/}).click();
+  await page.getByRole('dialog',{name:'Documents in this chat',exact:true}).getByRole('button',{name:/Context inspector context-inspector/}).click();
   await expect(panel).toHaveAttribute('data-selected-call',call);
   await expect(showSummary()).toBeVisible();
   await panel.getByRole('button',{name:'Back to items'}).click();
@@ -212,10 +212,10 @@ try{
   report.checks.push('320/390 mobile has one active content scroll, explicit Back, and retained search');
   // The exact selection survives an unrelated document visit.
   await page.getByRole('button',{name:/Open documents, /}).click();
-  await page.getByRole('dialog',{name:'Open documents',exact:true}).getByRole('button',{name:'Keep this document markdown',exact:false}).click();
+  await page.getByRole('dialog',{name:'Documents in this chat',exact:true}).getByRole('button',{name:'Keep this document markdown',exact:false}).click();
   await expect(page.locator('.a-canvas-workspace')).toContainText('Preserve other Canvas readers.');
   await page.getByRole('button',{name:/Open documents, /}).click();
-  await page.getByRole('dialog',{name:'Open documents',exact:true}).getByRole('button',{name:/Context inspector context-inspector/}).click();
+  await page.getByRole('dialog',{name:'Documents in this chat',exact:true}).getByRole('button',{name:/Context inspector context-inspector/}).click();
   await expect(panel).toHaveAttribute('data-selected-call',call);
   await expect(panel.locator('.a-context-reader h3')).toContainText('source-01.md');
   await capture('mobile-returned-inspector');

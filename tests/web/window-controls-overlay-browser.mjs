@@ -284,19 +284,35 @@ try{
   samePaint(await page.screenshot({clip:band}),expectedBand,'Native strip changed when Canvas focused');
   await reference.close();await action('view.update',{patch:{canvasFocused:false}});await cancelPreview();
   const rect={x:80,y:0,width:1200,height:32};await geometry(rect);
-  const chatActions=page.getByRole('button',{name:'Chat',exact:true});
-  await expect(chatActions.locator('.lucide-message-square-more')).toHaveCount(0);
-  await expect(chatActions.locator('.lucide-info')).toHaveCount(1);
+  await expect(page.getByRole('banner').getByRole('button',{name:'Chat',exact:true})).toHaveCount(0);
+  const wcoCanvas=page.locator('#workspace-canvas'),wcoCanvasWasOpen=await wcoCanvas.isVisible();
+  const wcoCanvasWasOverview=wcoCanvasWasOpen&&await wcoCanvas.getAttribute('data-mode')==='overview';
+  if(!wcoCanvasWasOpen){
+   await page.getByRole('button',{name:'Open canvas',exact:true}).click();
+   await page.waitForFunction(()=>!window.amplifier.getState().canvas?.visibilityPending&&!!window.amplifier.getState().canvas?.open);
+  }
+  await wcoCanvas.waitFor({state:'visible'});
+  if(await wcoCanvas.getAttribute('data-mode')!=='overview'){
+   await wcoCanvas.getByRole('button',{name:'Chat overview',exact:true}).or(wcoCanvas.getByRole('tab',{name:'Chat overview',exact:true})).click();
+   await expect(wcoCanvas).toHaveAttribute('data-mode','overview');
+  }
+  const chatActions=wcoCanvas.getByRole('button',{name:'Chat actions',exact:true});
   await chatActions.focus();await page.keyboard.press('Enter');
-  const menu=page.getByRole('group',{name:'Chat',exact:true});await expect(menu).toBeVisible();
-  await expect(menu.getByRole('button',{name:'Copy session ID',exact:true})).toBeFocused();
+  const menu=page.getByRole('menu',{name:'Chat actions',exact:true});await expect(menu).toBeVisible();
+  await expect(menu.getByRole('menuitem',{name:'Rename',exact:true})).toBeFocused();
   await page.keyboard.press('Escape');await expect(menu).toHaveCount(0);await expect(chatActions).toBeFocused();
   await chatActions.click();await expect(menu).toBeVisible();
   assert.equal(await menu.evaluate(el=>getComputedStyle(el).getPropertyValue('-webkit-app-region')),'no-drag');
-  await menu.getByRole('button',{name:'Chat info',exact:true}).click();
+  await menu.getByRole('menuitem',{name:'Chat info',exact:true}).click();
   await expect(page.locator('.a-overlay')).toBeVisible();assert.ok((await page.locator('.a-overlay').boundingBox()).y>=48);
   await expect(page.locator('.a-work-header')).toHaveAttribute('inert','');
   await action('view.update',{patch:{panel:null}});
+  if(!wcoCanvasWasOpen){
+   await page.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
+  }else if(!wcoCanvasWasOverview){
+   await action('view.update',{patch:{canvasDraft:{library:false}}});
+   await expect(wcoCanvas).toHaveAttribute('data-mode','artifact');
+  }
   const palette=await action('theme.list');
   for(const id of ['builtin:default','builtin:atelier','builtin:aurora','builtin:graphite']){
     assert.ok(palette.result.items.some(row=>row.id===id));

@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {openChatActionsMenu,showFixtureConversation} from './browser-chat-pages.mjs';
 import {readComposerDraft} from './composer-test-helpers.mjs';
 // Uses the real chat UI and isolated runtime. No model or existing user data.
 // Vite serves source directly, so this regression does not rebuild static assets.
@@ -82,31 +82,34 @@ try{
   await expect.poll(()=>unanswered.size).toBe(0);
   await page.waitForFunction(revision=>window.amplifier.getState().revision>=revision&&!document.querySelector('.a-management-status'),answeredRevision);
  };
- const openChat=async label=>{await page.getByRole('button',{name:'Chat',exact:true}).click();await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:label,exact:true}).click()};
+ const openChat=async label=>{const menu=await openChatActionsMenu(page);await menu.getByRole('menuitem',{name:label,exact:true}).click()};
  const close=async()=>{await page.getByRole('button',{name:'Close panel',exact:true}).click();await expect(page.getByRole('dialog')).toHaveCount(0)};
  await expect(page.getByRole('button',{name:'Chat controls',exact:true})).toHaveCount(0);
- await expect(page.getByRole('button',{name:'Chat actions',exact:true})).toHaveCount(0);
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await expect(page.getByRole('group',{name:'Chat',exact:true}).getByRole('button')).toHaveText(['Copy session ID','Rename','Pin','Share or save','Chat info','Help & diagnostics','Advanced','Archive','Delete']);
- await page.keyboard.press('Escape');await expect(page.getByRole('button',{name:'Chat',exact:true})).toBeFocused();
+ await expect(page.getByRole('banner').getByRole('button',{name:'Chat',exact:true})).toHaveCount(0);
+ const actionsMenu=await openChatActionsMenu(page);
+ const actionTexts=await actionsMenu.getByRole('menuitem').allInnerTexts();
+ assert.deepEqual(actionTexts.slice(0,9),['Rename','Pin','Share or save','Chat info','Help & diagnostics','Advanced','Copy link','Copy session ID','Copy working directory']);
+ await expect(actionsMenu.getByRole('button',{name:'Archive',exact:true})).toBeVisible();
+ await expect(actionsMenu.getByRole('menuitem',{name:'Delete',exact:true})).toBeVisible();
+ await page.keyboard.press('Escape');await expect(page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true})).toBeFocused();
  await openChat('Chat info');
  const info=page.locator('.a-chat-info');
  // Chat info opens with the everyday facts. The session ID and the other
  // technical identifiers are in the group "Locations & identifiers", which
  // starts closed; the session ID is the first entry of that group.
  const locations=info.locator('details').filter({has:page.getByText('Locations & identifiers',{exact:true})});
- const copySession=info.getByRole('button',{name:'Copy session id',exact:true});
+ const copySession=info.getByRole('button',{name:'Copy session link',exact:true});
  await expect(info.locator(':scope > :first-child')).toContainText('Status');
  await expect(locations).not.toHaveAttribute('open','');await expect(copySession).not.toBeVisible();
  await info.getByText('Locations & identifiers',{exact:true}).click();
  const firstIdentifier=locations.locator(':scope > :nth-child(2)');
- await expect(firstIdentifier).toContainText('Session ID');
+ await expect(firstIdentifier).toContainText('Session link');
  const sid=await page.evaluate(()=>{const s=window.amplifier.getState();const row=s.sessions.find(row=>row.id===s.selectedSessionId);return row.runtimeSessionId||row.nativeIdentity||row.id});
  await expect(firstIdentifier).toContainText(sid);
  await expect(info).not.toContainText('Not reported');await expect(info).not.toContainText('partial');
  await page.context().grantPermissions(['clipboard-read','clipboard-write']);
  await copySession.click();
- assert.equal(await page.evaluate(()=>navigator.clipboard.readText()),sid);
+ assert.match(await page.evaluate(()=>navigator.clipboard.readText()),new RegExp('^amplifier://sessions/[^/]+/'+sid+'$'));
  await expect(info.getByText('History folder on disk',{exact:true})).toBeVisible();
  await expect(info.getByText('Execution folder',{exact:true})).toBeVisible();
  await info.getByText('Call receipts & provider quota',{exact:true}).first().click();
@@ -159,10 +162,11 @@ try{
  // moves under the pointer. Wait until the page's own actions are answered
  // and their state is shown before pointing at Close.
  await settled();await close();
- await page.getByRole('button',{name:'Open canvas',exact:true}).click();
- await expect(page.locator('.a-canvas-delivery summary').filter({hasText:'Outputs & review'})).toBeVisible();
- await expect(page.locator('.a-canvas-delivery summary').filter({hasText:/^Publishing$/})).toBeVisible();
- await page.locator('[data-overview-section="review"] > summary').click();
+ await action('view.update',{patch:{canvasDraft:{library:true,delivery:'outputs'}}});
+ if(!await page.locator('#workspace-canvas').isVisible())await page.getByRole('button',{name:'Open canvas',exact:true}).click();
+ await expect(page.locator('[data-overview-section="review"] > summary')).toContainText('Outputs & review');
+ await expect(page.locator('[data-overview-section="publishing"] > summary')).toContainText('Publishing');
+ if(!await page.locator('[data-overview-section="review"]').evaluate(el=>el.open))await page.locator('[data-overview-section="review"] > summary').click();
  await expect(page.getByRole('button',{name:'Inspect outputs',exact:true})).toBeVisible();
  const outputLast=page.locator('[data-overview-section="review"] button').last();await outputLast.scrollIntoViewIfNeeded();await expect(outputLast).toBeInViewport();
  await page.locator('[data-overview-section="publishing"] > summary').click();

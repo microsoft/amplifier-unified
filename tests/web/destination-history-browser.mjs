@@ -562,6 +562,9 @@ try{
  // Back alone supersedes an older archive browse; Undo/Dismiss must not mask this race.
  await action('session.select',{id:b});await action('session.select',{id:c});
  const beforeArchive=await saved(),archiveGate=gate();let archiveHeld=false,workspaceRequests=0;
+ // Open Canvas overview before holding view.update so Chat actions is ready to archive.
+ if(!await page.locator('#workspace-canvas').isVisible())await page.getByRole('button',{name:'Open canvas',exact:true}).click();
+ if(await page.locator('#workspace-canvas').getAttribute('data-mode')!=='overview')await page.locator('#workspace-canvas').getByRole('button',{name:'Chat overview',exact:true}).or(page.locator('#workspace-canvas').getByRole('tab',{name:'Chat overview',exact:true})).click();
  await page.route('**/api/actions',async route=>{
   const body=route.request().postDataJSON();
   if(body?.action==='view.update'&&body.args.patch?.workSurface==='workspace')workspaceRequests++;
@@ -570,8 +573,8 @@ try{
  });
  await page.evaluate(()=>{window.archiveQueueBarrier=window.amplifier.dispatch('view.update',{patch:{workSurface:'chat'}})});
  await expect.poll(()=>archiveHeld).toBe(true);
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
+ await page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true}).click();
+ await page.getByRole('menu',{name:'Chat actions',exact:true}).getByRole('button',{name:'Archive',exact:true}).click();
  await expect(page.locator('[data-archive-notice]')).toContainText('Chat archived');
  await expect(page.locator('#amp-one')).toHaveAttribute('data-work-surface','workspace');
  await back.click();archiveGate.release();await page.evaluate(()=>window.archiveQueueBarrier);
@@ -582,6 +585,10 @@ try{
  await page.locator('[data-archive-notice]').getByRole('button',{name:'Undo',exact:true}).click();
  await expect(page.locator('[data-archive-notice]')).toContainText('Chat restored');
  assert.equal((await state()).selectedSessionId,b);
+ // Close the overview opened solely to click Archive so later raw canvas.select
+ // assertions observe the default document surface rather than overview mode.
+ await action('view.update',{patch:{canvasDraft:{library:false}}});
+ await action('canvas.visibility',{open:false,sessionId:b,canvasId:(await state()).canvas?.id??null});
  // Raw archive changes organization only, not selection, workspace or visits.
  const rawState=await state(),rawTrail=await saved(),rawArchive=await action('session.archive',{id:b});
  assert.equal(rawArchive.accepted,true);assert.equal(rawArchive.result.id,b);assert.equal(rawArchive.result.archived,true);
@@ -674,10 +681,17 @@ try{
  // owns Delete for the active document; preserve the exact close/guard receipt.
  const canvas=page.locator('#workspace-canvas'),documentPicker=canvas.locator('.a-open-documents');
  const settingsTab=canvas.locator(`.a-canvas-document-tab[data-artifact-id="${closingId}"]`);
- await expect(canvas).toHaveAttribute('data-navigation','compact');
- await expect(documentPicker).toBeVisible();
- await expect(documentPicker).toHaveAccessibleName(/^Open documents, \d+ open, Settings$/);
- await documentPicker.press('Delete');
+ const navMode=await canvas.getAttribute('data-navigation');
+ assert.ok(['compact','tabs'].includes(navMode));
+ if(navMode==='compact'){
+  await expect(documentPicker).toBeVisible();
+  await expect(documentPicker).toHaveAccessibleName(/^Open documents, \d+ open, Settings$/);
+  await documentPicker.press('Delete');
+ }else{
+  await expect(settingsTab).toBeVisible();
+  await settingsTab.focus();
+  await settingsTab.press('Delete');
+ }
  await page.getByRole('button',{name:'Discard changes',exact:true}).click();
  const closeResponse=await closedResponse,closeReceipt=await closeResponse.json();
  const closeCommandId=closeResponse.request().postDataJSON().id;
@@ -711,8 +725,11 @@ try{
  assert.equal((await action('canvas.select',{id:closingId})).accepted,true);
  await expect.poll(async()=>(await state()).canvas.id).toBe(closingId);
  await expect(settingsTab).toHaveCount(1);await expect(settingsTab).toHaveAttribute('aria-selected','true');
+ const reopenedNavMode=await canvas.getAttribute('data-navigation');
+ assert.ok(['compact','tabs'].includes(reopenedNavMode));
+ if(reopenedNavMode==='tabs')await expect(settingsTab).toBeVisible();
  await expect(documentPicker).toBeVisible();
- await expect(documentPicker).toHaveAccessibleName(/^Open documents, \d+ open, Settings$/);
+ await expect(documentPicker).toHaveAccessibleName(reopenedNavMode==='compact'?/^Open documents, \d+ open, Settings$/:/^Open documents, \d+ open$/);
  const reopened=await state();assert.equal(reopened.canvas.kind,'settings');
  assert.equal(reopened.canvasArtifacts.find(row=>row.id===closingId).tabOpen,true);
  assert.equal((await action('canvas.tabClose',{id:closingId})).accepted,true);

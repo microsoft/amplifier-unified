@@ -14,6 +14,27 @@ export async function showFixtureConversation(page,{navPinned=true}={}){
  },navPinned);
 }
 
+// Open the Chat actions popover in Canvas -> Chat overview.
+export async function openChatActionsMenu(page){
+ const canvas=page.locator('#workspace-canvas');
+ const wasOpen=await canvas.isVisible();
+ if(!wasOpen){
+  await page.getByRole('button',{name:'Open canvas',exact:true}).click();
+  await page.waitForFunction(()=>!window.amplifier.getState().canvas?.visibilityPending&&!!window.amplifier.getState().canvas?.open);
+ }
+ await canvas.waitFor({state:'visible'});
+ if(await canvas.getAttribute('data-mode')!=='overview'){
+  await canvas.getByRole('button',{name:'Chat overview',exact:true}).or(canvas.getByRole('tab',{name:'Chat overview',exact:true})).click();
+ }
+ const trigger=canvas.getByRole('button',{name:'Chat actions',exact:true});
+ await trigger.waitFor({state:'visible'});
+ await trigger.click();
+ const menu=page.getByRole('menu',{name:'Chat actions',exact:true});
+ await menu.waitFor({state:'visible'});
+ menu._openedCanvas=!wasOpen;
+ return menu;
+}
+
 // Enter the selected chat's current public controls, not a removed Settings page.
 export async function openChatAdvancedPage(page,title){
  await page.waitForFunction(()=>window.amplifier?.getState()?.client?.id);
@@ -29,10 +50,13 @@ export async function openChatAdvancedPage(page,title){
  // Settings can be opened from Home. Advanced controls belong to the selected
  // conversation; enter it without changing selection or sidebar preference.
  await showFixtureConversation(page,{navPinned:await page.evaluate(()=>window.amplifier.getState().view.navPinned)});
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Advanced',exact:true}).click();
+ const menu=await openChatActionsMenu(page);
+ await menu.getByRole('menuitem',{name:'Advanced',exact:true}).click();
  await page.getByRole('navigation',{name:'Advanced chat options'}).getByRole('button',{name:new RegExp('^'+title.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))}).click();
  await current.waitFor({state:'visible'});
+ if(menu._openedCanvas){
+  await page.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
+ }
 }
 
 // Older messages use the conversation's ordinary scroll surface. One upward

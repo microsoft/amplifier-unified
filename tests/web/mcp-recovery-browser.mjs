@@ -160,7 +160,11 @@ try{
  assert.equal(await mutations(),1);
  assert.deepEqual(await snapshot(),before);
  // Ordinary Latest reopen and deliberately selected history are distinct.
- await page.getByRole('button',{name:'Canvas details',exact:true}).click();
+ const toggleCanvasDetails=async()=>{
+  await page.locator('#workspace-canvas').getByRole('button',{name:'More canvas options',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Document details & metadata',exact:true}).click();
+ };
+ await toggleCanvasDetails();
  await page.getByLabel('Artifact version',{exact:true}).selectOption('1');
  await expect(page.getByRole('status').filter({hasText:'Saved version · Read only'})).toBeVisible();
  await expect(page.getByRole('button',{name:'Open live view',exact:true})).toBeVisible();
@@ -205,8 +209,7 @@ try{
  await expect(frame.locator('#error')).toContainText('action schemas changed');
  assert.equal(await mutations(),2);
  // Required review remains visible even when optional Canvas controls are closed.
- const options=page.getByRole('button',{name:'Canvas details',exact:true});
- if(await options.getAttribute('aria-expanded')==='true')await options.click();
+ if(await page.getByRole('region',{name:'Canvas details',exact:true}).isVisible())await page.getByRole('button',{name:'Close canvas details',exact:true}).click();
  await expect(page.getByRole('button',{name:'Review tool changes',exact:true})).toBeVisible();
  await expect(page.locator('#canvas-options .a-mcp-contract-review')).toHaveCount(0);
  // A second independently attached client holds the original saved document.
@@ -238,7 +241,7 @@ try{
  assert.match(ungranted,/not granted|not available to the App/);
  // A healthy tool keeps optional review in Canvas details, leaving its view clear.
  await expect(page.getByRole('button',{name:'Review tool changes',exact:true})).toBeHidden();
- await options.click();
+ await toggleCanvasDetails();
  await expect(page.locator('#canvas-options .a-mcp-contract-review')).toBeVisible();
  await page.getByRole('button',{name:'Review tool changes',exact:true}).click();
  await review.getByRole('checkbox',{name:/Open updated live view/}).check();

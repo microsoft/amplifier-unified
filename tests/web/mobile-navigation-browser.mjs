@@ -86,7 +86,7 @@ const workReady=()=>page.waitForFunction(()=>{
    assert.ok(metrics.actions.every(row=>separate(metrics.title,row)&&(row.label==='Home'||separate(metrics.home,row))));
    assert.ok(metrics.actions.every((row,i)=>metrics.actions.slice(i+1).every(other=>separate(row,other))));
    assert.notEqual(metrics.home.display,'none');assert.ok(metrics.home.width>=44&&metrics.home.height>=44);
-   assert.deepEqual(metrics.actions.map(row=>row.label),[width<=640?'Open navigation':'Close navigation','Amplifier Home','Home','Back in navigation history','Forward in navigation history','Recent places','Settings','Chat','Open canvas']);
+   assert.deepEqual(metrics.actions.map(row=>row.label),[width<=640?'Open navigation':'Close navigation','Amplifier Home','Home','Back in navigation history','Forward in navigation history','Recent places','Settings','Open canvas']);
    // The header no longer offers computer control. Computer access lives inside
    // the composer's Add attachments menu, which keeps the same phone target rule.
    const addTrigger=page.locator('.a-composer').getByRole('button',{name:'Add attachments',exact:true});
@@ -167,11 +167,14 @@ const workReady=()=>page.waitForFunction(()=>{
  await expect(toggle).toBeFocused();assert.equal(await page.locator('.a-conversation').evaluate(el=>el.inert),false);
  focusChecks.push({check:'reopened drawer close returns focus to its header opener',passed:true,state:await focusSample()});
  if(!focusOnly){
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Chat info',exact:true}).waitFor();
+ await page.getByRole('button',{name:'Open canvas',exact:true}).click();
+ await page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true}).click();
+ const chatActionsMenu=page.getByRole('menu',{name:'Chat actions',exact:true});
+ await chatActionsMenu.getByRole('menuitem',{name:'Chat info',exact:true}).waitFor();
  await page.screenshot({path:`${out}/more.png`});
- assert.ok(await page.getByRole('group',{name:'Chat',exact:true}).evaluate(el=>el.contains(document.activeElement)));
+ assert.ok(await chatActionsMenu.evaluate(el=>el.contains(document.activeElement)));
  await page.keyboard.press('Escape');
+ await page.getByRole('button',{name:'Hide canvas',exact:true}).click();
  for(const scheme of ['dark','light']){
   await updateAppearance(page,{scheme});await expect(page.locator('#amp-one')).toHaveAttribute('data-theme-scheme',scheme);
   await page.setViewportSize({width:320,height:740});await responsiveReady();

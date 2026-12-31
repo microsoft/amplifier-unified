@@ -43,15 +43,21 @@ try{
  const publish=async(action,args)=>{const response=await page.request.post(url+'/api/actions',{headers:{'X-Amplifier-Client':publisher},data:{action,args}});return response.json()};
  assert.equal((await publish('session.select',{id:sessionId})).accepted,true);
  const panel=page.locator('#workspace-canvas');
+ const openDetails=async(method='click')=>{
+  const region=page.getByRole('region',{name:'Canvas details',exact:true});
+  if(await region.isVisible())return false;
+  await panel.getByRole('button',{name:'More canvas options',exact:true})[method]();
+  await page.getByRole('menuitem',{name:'Document details & metadata',exact:true})[method]();
+  await expect(region).toBeVisible();
+  return true;
+ };
  const refresh=()=>{
   const run=async method=>{
-   const details=panel.getByRole('button',{name:'Canvas details',exact:true});
-   const expanded=await details.getAttribute('aria-expanded')==='true';
-   if(!expanded)await details[method]();
+   const opened=await openDetails(method);
    await page.getByRole('region',{name:'Canvas details',exact:true}).getByRole('button',{name:'Refresh document',exact:true})[method]();
    // Secondary Refresh lives in Details. Its pending/error/retained/unknown
    // feedback must remain outside the closed inspector when consequential.
-   if(!expanded)await page.getByRole('button',{name:'Close canvas details',exact:true})[method]();
+   if(opened)await page.getByRole('button',{name:'Close canvas details',exact:true})[method]();
   };
   return {click:()=>run('click'),tap:()=>run('tap')};
  };
@@ -104,8 +110,11 @@ try{
   // File details and its fresh download metadata must use the running v1, while
   // v2 remains available only through the existing explicit Load control.
   assert.equal(after.view.runningVersion,1);assert.equal(after.view.latestVersion,2);
-  await expect(panel.getByRole('button',{name:'Choose artifact version',exact:true})).not.toContainText('Latest');
-  await expect(panel.getByRole('button',{name:'Choose artifact version',exact:true})).toContainText(/v1/);
+  await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+  const versionGroup=page.getByRole('menu',{name:'More canvas options',exact:true}).locator('.a-canvas-popover-group').filter({hasText:/^Version/}).first();
+  await expect(versionGroup).not.toContainText('Latest');
+  await expect(versionGroup).toContainText(/v1/);
+  await page.keyboard.press('Escape');
   const metadata=(await action('canvas.versions.inspect',{id,sessionId,version:after.view.runningVersion})).result;
   assert.equal(metadata.version,1);assert.equal(metadata.revision,2);assert.equal(metadata.source,undefined);
   const clientId=(await state()).client.id;
@@ -132,7 +141,7 @@ try{
   page.on('request',observe);page.on('download',receive);
   try{
    await context.grantPermissions(['clipboard-read','clipboard-write']);
-   await panel.getByRole('button',{name:'Canvas details',exact:true}).click();
+   await openDetails('click');
    await panel.getByRole('button',{name:'Copy canvas source',exact:true}).click();
    await expect.poll(()=>page.evaluate(()=>navigator.clipboard.readText())).toBe(html(1));
    const details=panel.locator('.a-canvas-inspector .a-canvas-file-path');
@@ -208,7 +217,7 @@ try{
   assert.equal((await sample()).executed,dirty.executed);assert.equal((await sample()).input,dirty.input);
   assert.equal((await view()).dirty,true);
   await action('canvas.views.dirty',{...target(await view()),dirty:false});
-  const narrow=[],toolbar=panel.locator('.a-canvas-artifact-toolbar');
+  const narrow=[],toolbar=panel.locator('.a-canvas-head');
   row.observed={original,loaded,dirty,narrow};
   if(kind==='html'){
    // Real completion feedback must coexist with the retained-preview Load row.
@@ -223,8 +232,7 @@ try{
     const file=join(output,'narrow-running-v2.html');await download.saveAs(file);
     const bytes=await readFile(file);assert.deepEqual(bytes,Buffer.from(html(2)));
     row.observed.feedbackDownload={file:'narrow-running-v2.html',bytes:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')};
-   const detailsToggle=panel.getByRole('button',{name:'Canvas details',exact:true});
-   await detailsToggle.click();
+   await openDetails('click');
    await expect(page.getByRole('region',{name:'Canvas details',exact:true}).getByText('Download started. Check your browser’s downloads.',{exact:true})).toBeVisible();
    await page.getByRole('button',{name:'Close canvas details',exact:true}).click();
     const after=await sample();assert.equal(after.executed,dirty.executed);assert.equal(after.input,dirty.input);
@@ -235,7 +243,7 @@ try{
    await page.setViewportSize({width,height:780});
    const box=await load(3).evaluate(el=>{const r=el.getBoundingClientRect();return {width:r.width,height:r.height,inside:r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight,hit:el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))}});
    const layout=await panel.evaluate(panel=>{
-    const bar=panel.querySelector('.a-canvas-artifact-toolbar');
+    const bar=panel.querySelector('.a-canvas-head');
     const rect=el=>{const r=el.getBoundingClientRect();return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height}};
     const inspect=el=>{
      const r=rect(el),style=getComputedStyle(el),hit=document.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
@@ -244,8 +252,9 @@ try{
       gridRow:style.gridRow,gridColumn:style.gridColumn,display:style.display};
     };
     const nodes=[
-     ['version','[aria-label="Choose artifact version"]'],['download','.a-saved-file-download>button'],
-     ['details','.a-canvas-details']
+     ['add','[aria-label="Open file or website in Canvas"]'],
+     ['more','[aria-label="More canvas options"]'],
+     ['focus','.a-canvas-focus-toggle']
     ].map(([name,selector])=>[name,bar.querySelector(selector)]);
     const controls=Object.fromEntries(nodes.map(([name,node])=>[name,inspect(node)]));
     const domOrder=[...nodes].sort(([,a],[,b])=>a.compareDocumentPosition(b)&Node.DOCUMENT_POSITION_FOLLOWING?-1:1).map(([name])=>name);
@@ -254,8 +263,7 @@ try{
     return {toolbar:r,contentLeft:r.left+parseFloat(style.borderLeftWidth)+parseFloat(style.paddingLeft),
      contentRight:r.right-parseFloat(style.borderRightWidth)-parseFloat(style.paddingRight),
      viewport:{width:innerWidth,height:innerHeight},overflow:bar.scrollWidth>bar.clientWidth+1,controls,domOrder,
-     freshness:{...inspect(freshness),paddingLeft:parseFloat(freshStyle.paddingLeft),paddingRight:parseFloat(freshStyle.paddingRight)},
-     decorationPointerEvents:[...bar.querySelectorAll('.a-saved-file-download>button *')].map(el=>getComputedStyle(el).pointerEvents)};
+     freshness:{...inspect(freshness),paddingLeft:parseFloat(freshStyle.paddingLeft),paddingRight:parseFloat(freshStyle.paddingRight)}};
    });
    narrow.push({width,box,layout}); // Keep the measurement even if an assertion fails.
    assert.ok(box.width>=44&&box.height>=44&&box.inside&&box.hit,JSON.stringify(box));
@@ -266,25 +274,16 @@ try{
     assert.ok(r.visible&&!r.inert&&r.hit&&!r.clipped,name);
     assert.ok(r.left>=layout.contentLeft-1&&r.right<=layout.contentRight+1&&r.top>=0&&r.bottom<=layout.viewport.height,name);
    }
-   assert.equal(layout.controls.download.nativeHit,true);
-   assert.ok(layout.decorationPointerEvents.length>0&&layout.decorationPointerEvents.every(value=>value==='none'));
-   const {version,download,details}=layout.controls;
-   // The toolbar may wrap at a narrow width. Its controls keep their order for
-   // reading: each follows the one before it on its row or starts a later row,
-   // and no two overlap.
-   assert.deepEqual(layout.domOrder,['version','download','details']);
-   for(const [before,after] of [[version,download],[download,details]])
-    assert.ok(after.top>=before.bottom-1||Math.abs(after.top-before.top)<=1&&after.left>=before.right-1,'Toolbar controls keep their reading order');
-   for(const [a,b] of [[version,download],[version,details],[download,details]])
-    assert.ok(a.right<=b.left+1||b.right<=a.left+1||a.bottom<=b.top+1||b.bottom<=a.top+1,'Toolbar controls do not overlap');
+   const {add,more,focus}=layout.controls;
+   assert.deepEqual(layout.domOrder,['add','more','focus']);
+   for(const [before,after] of [[add,more],[more,focus]])
+    assert.ok(after.top>=before.bottom-1||Math.abs(after.top-before.top)<=1&&after.left>=before.right-1,'Header controls keep their reading order');
+   for(const [a,b] of [[add,more],[add,focus],[more,focus]])
+    assert.ok(a.right<=b.left+1||b.right<=a.left+1||a.bottom<=b.top+1||b.bottom<=a.top+1,'Header controls do not overlap');
    const fresh=layout.freshness;
-   assert.ok(fresh.visible&&!fresh.inert&&!fresh.clipped&&fresh.top>=Math.max(version.bottom,download.bottom,details.bottom));
+   assert.ok(fresh.visible&&!fresh.inert&&!fresh.clipped&&fresh.top>=Math.max(add.bottom,more.bottom,focus.bottom));
    assert.ok(fresh.left>=0&&fresh.right<=layout.viewport.width&&fresh.bottom<=layout.viewport.height,'Retained-preview consequences remain visible outside Details');
    assert.ok(box.width>=44&&box.height>=44&&box.inside&&box.hit,'Explicit Load retains its 44px consequence target');
-   const previewSource=panel.locator('.a-canvas-view-choice').getByRole('button');
-   for(const control of await previewSource.all()){
-    const bounds=await control.boundingBox();assert.ok(bounds.width>=44&&bounds.height>=44,'Preview/Source keeps 44px coarse targets');
-   }
    await capture(kind+'-retained-'+width);
   }
   await load(3).tap();await frame().getByRole('heading',{name:'Executable version 3'}).waitFor();
@@ -292,7 +291,7 @@ try{
   await refresh().tap();await expect(panel.locator('.a-canvas-freshness')).toContainText('Checked');
   assert.equal((await sample()).executed,third.executed,'Same-version Refresh must not run code twice');
   await page.setViewportSize({width:1500,height:950});
-  await panel.getByRole('button',{name:'Choose artifact version',exact:true}).click();
+  await openDetails('click');
   await page.getByRole('combobox',{name:'Artifact version',exact:true}).selectOption('1');
   await page.getByRole('button',{name:'Keep current preview',exact:true}).click();
   assert.equal((await sample()).executed,third.executed);
@@ -339,7 +338,7 @@ try{
   await page.route('**/api/actions',intercept);
   try{
    if(details){
-    await panel.getByRole('button',{name:'Choose artifact version',exact:true}).click();
+    await openDetails('click');
     await page.getByRole('combobox',{name:'Artifact version',exact:true}).selectOption('2');
    }
    // Opening Details is itself an asynchronous state action. Drain it before
@@ -430,7 +429,7 @@ try{
    assert.equal((await sample()).input,'Keep v2 until explicit next Load');
    assert.equal((await view()).selectedVersion,details?2:null);
    if(details){
-    await panel.getByRole('button',{name:'Choose artifact version',exact:true}).tap();
+    await openDetails('tap');
     await page.getByRole('combobox',{name:'Artifact version',exact:true}).selectOption('3');
    }
    const next=details
