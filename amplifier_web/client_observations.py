@@ -28,7 +28,7 @@ MAX_SNAPSHOTS = 8  # Per collection: one busy resource cannot starve another.
 MAX_TRAVERSALS = 64  # Per collection, shared snapshots within a generation.
 RETRY_SECONDS = 30
 MAX_COMPLETED = 64  # Terminal-response retries, not retained catalogs.
-MAX_RESPONSE_CACHE = 64  # Bounded immutable single-page HTTP responses by semantic revision.
+MAX_RESPONSE_CACHE = 64  # Bounded immutable single-page HTTP responses by query + physical stamp.
 CAPABILITIES = {
     'observations': {'version': 1, 'sessions': '/api/sessions?view=observation',
                      'attention': '/api/attention', 'activity': '/api/activity',
@@ -680,16 +680,10 @@ class Observations:
                 hit = self._lookup_response_cache(cache_key, validator)
                 if hit is not None:
                     return hit[0], hit[1], 200
-                existing = self.snapshots.get(revision)
-                stale_snapshot_pins = (
-                    collection == 'attention'
-                    and existing is not None
-                    and isinstance(existing['rows'], DirectoryFacts)
-                    and existing['rows'].pins != saved_pins
-                )
+                leased_snapshot = revision in self.snapshots
                 value = self.page(collection, params)
                 etag, raw = self._encode_response(value)
-                if (not stale_snapshot_pins
+                if (not leased_snapshot
                         and value.get('nextCursor') is None
                         and value.get('revision') == revision
                         and self._can_cache_response()
@@ -716,10 +710,12 @@ class Observations:
                 hit = self._lookup_response_cache(cache_key, validator)
                 if hit is not None:
                     return hit[0], hit[1], 200
+                leased_snapshot = revision in self.snapshots
                 value = self.activity(scope, cursor)
                 status = 202 if value['status'] == 'collecting' else 200
                 etag, raw = self._encode_response(value)
-                if (status == 200
+                if (not leased_snapshot
+                        and status == 200
                         and value.get('nextCursor') is None
                         and value.get('revision') == revision
                         and self._can_cache_response()

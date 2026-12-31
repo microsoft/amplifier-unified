@@ -371,16 +371,17 @@ async def test_observation_http_cache_guards_multipage_transactions_and_lru(
         _seed_session_with_notice(service, 's2', 'Beta')
         await _attach(client, 'client-a', kind='native')
 
-        # Multi-page responses (nextCursor != None) are never stored in response_cache.
+        # Warm single-page cache BEFORE opening a multipage traversal so no leased
+        # snapshot suppresses admission, then verify uncommitted transaction bypasses it.
         cache_before = len(obs.response_cache)
+        r_warm = await client.get('/api/sessions?view=observation&limit=50', headers={'X-Amplifier-Client': 'client-a'})
+        assert r_warm.status == 200
+        assert len(obs.response_cache) == cache_before + 1
+
+        # Multi-page responses (nextCursor != None) are never stored in response_cache.
         mp = await client.get('/api/sessions?view=observation&limit=1', headers={'X-Amplifier-Client': 'client-a'})
         assert mp.status == 200
         assert (await mp.json())['nextCursor'] is not None
-        assert len(obs.response_cache) == cache_before
-
-        # Warm single-page cache first, then verify uncommitted transaction bypasses it.
-        r_warm = await client.get('/api/sessions?view=observation&limit=50', headers={'X-Amplifier-Client': 'client-a'})
-        assert r_warm.status == 200
         assert len(obs.response_cache) == cache_before + 1
 
         page_calls = []
@@ -426,14 +427,15 @@ async def test_sqlite_mmap_size_configured_on_service_native_and_snapshot_connec
         main_row = service.db.execute('PRAGMA mmap_size').fetchone()
         assert (main_row[0] if main_row is not None else None) == expected
 
-        native_cache = getattr(getattr(service, 'history', None), 'native_cache', None)
-        if native_cache is not None and hasattr(native_cache, '_open_connection'):
-            ndb = native_cache._open_connection()
-            try:
-                nrow = ndb.execute('PRAGMA mmap_size').fetchone()
-                assert (nrow[0] if nrow is not None else None) == expected
-            finally:
-                ndb.close()
+        from amplifier_web.native_catalog import NativeCatalog
+
+        catalog = NativeCatalog(service.data_dir / 'native-catalog.sqlite3', service.history.index.home)
+        ndb = catalog._open_connection()
+        try:
+            nrow = ndb.execute('PRAGMA mmap_size').fetchone()
+            assert (nrow[0] if nrow is not None else None) == expected
+        finally:
+            ndb.close()
 
         reader = service.directory.read_snapshot(service._state)
         try:
@@ -444,5 +446,148 @@ async def test_sqlite_mmap_size_configured_on_service_native_and_snapshot_connec
                 assert (hn_row[0] if hn_row is not None else None) == expected
         finally:
             reader.close()
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_leased_snapshot_never_poisons_response_cache_on_mark_unread_or_native_rename(
+    authenticated_client, tmp_path,
+):
+    from amplifier_web.native_catalog import NativeCatalog
+
+    app, client = await _make_client(authenticated_client, tmp_path)
+    try:
+        service = app['service']
+        await _attach(client, 'client-a', kind='native')
+        await _attach(client, 'client-b', kind='native')
+
+        # Case 1 (P1): session.markUnread during another client's chatStatus=1 multipage traversal.
+        for sid, title in (('idle-1', 'Idle One'), ('idle-2', 'Idle Two')):
+            service.state['sessions'].append({
+                'id': sid,
+                'title': title,
+                'status': 'idle',
+                'workspace': service.default_workspace,
+                'sessionKind': 'root',
+                'createdAt': time.time(),
+                'recentActivityAt': time.time(),
+            })
+        service._publish_changes(sessions={'idle-1', 'idle-2'})
+
+        walk = await client.get(
+            '/api/sessions?view=observation&chatStatus=1&limit=1',
+            headers={'X-Amplifier-Client': 'client-a'},
+        )
+        assert walk.status == 200
+        walk_body = await walk.json()
+        assert walk_body['nextCursor'] is not None
+
+        # Mark idle-1 unread while client-a holds the leased snapshot.
+        idle_row = next(r for r in service.state['sessions'] if r['id'] == 'idle-1')
+        idle_row['manualUnread'] = 'u-lease'
+        service._publish_changes(sessions={'idle-1'})
+
+        # Single-page poll during lease must NOT poison cache under the new physical stamp.
+        during = await client.get(
+            '/api/sessions?view=observation&chatStatus=1&limit=50',
+            headers={'X-Amplifier-Client': 'client-b'},
+        )
+        assert during.status == 200
+        during_etag = during.headers['ETag']
+
+        # Finish client-a's traversal so the leased snapshot closes.
+        cursor = walk_body['nextCursor']
+        while cursor:
+            step = await client.get(
+                f'/api/sessions?view=observation&chatStatus=1&limit=1&cursor={cursor}',
+                headers={'X-Amplifier-Client': 'client-a'},
+            )
+            assert step.status == 200
+            cursor = (await step.json())['nextCursor']
+
+        after = await client.get(
+            '/api/sessions?view=observation&chatStatus=1&limit=50',
+            headers={'X-Amplifier-Client': 'client-b', 'If-None-Match': during_etag},
+        )
+        assert after.status == 200
+        after_idle = next(item for item in (await after.json())['items'] if item['id'] == 'idle-1')
+        assert after_idle['chatStatus']['kind'] == 'unread'
+
+        # Case 2 (P3): Native CLI rename during an active attention traversal.
+        import uuid
+        from amplifier_web.native_catalog import CatalogPatchRows, CatalogRows
+        from amplifier_web.session_files import project_slug
+
+        cli_ws = tmp_path / 'cli-ws'
+        cli_ws.mkdir()
+        proj = project_slug(cli_ws)
+        wid = uuid.uuid5(uuid.NAMESPACE_URL, str(cli_ws)).hex
+        summary = {
+            'id': wid, 'nativeProject': proj, 'path': str(cli_ws), 'name': cli_ws.name,
+            'available': True, 'sessionCount': 1, 'workerSessionCount': 0, 'internalSessionCount': 0,
+        }
+        catalog = NativeCatalog(service.data_dir / 'native-catalog.sqlite3', service.history.index.home)
+        before = {'workspace': summary, 'sessions': CatalogRows(catalog, proj)}
+        initial_row = {
+            'id': uuid.uuid5(uuid.NAMESPACE_URL, f'amplifier-session:{proj}/cli-1').hex,
+            'nativeProject': proj, 'nativeIdentity': 'cli-1', 'workspaceId': wid,
+            'workspace': str(cli_ws), 'title': 'Old Name', 'description': '', 'sessionKind': 'root',
+            'parentId': None, 'createdAt': 1, 'updatedAt': 1, 'recentActivityAt': 1, 'turnCount': 1,
+        }
+        catalog.save({proj: {**before, 'sessions': CatalogPatchRows(before['sessions'], [initial_row])}}, {}, {}, set())
+        service.directory.bind(catalog)
+
+        service.state['sessions'].append({
+            'id': 'cli-1',
+            'nativeIdentity': 'cli-1',
+            'nativeProject': proj,
+            'historyManaged': True,
+            'title': 'Old Name',
+            'status': 'idle',
+            'workspace': str(cli_ws),
+            'sessionKind': 'root',
+            'createdAt': 1,
+            'recentActivityAt': 1,
+            'approvals': [
+                {'id': 'ap-1', 'title': 'bash', 'status': 'pending', 'createdAt': 1},
+                {'id': 'ap-2', 'title': 'bash', 'status': 'pending', 'createdAt': 2},
+            ],
+        })
+        service._publish_changes(sessions={'cli-1'})
+
+        att_walk = await client.get('/api/attention?limit=1', headers={'X-Amplifier-Client': 'client-a'})
+        assert att_walk.status == 200
+        att_cursor = (await att_walk.json())['nextCursor']
+        assert att_cursor is not None
+
+        # Rename in native catalog while att_walk holds the leased attention snapshot.
+        before_edit = {'workspace': summary, 'sessions': CatalogRows(catalog, proj)}
+        renamed_row = {**catalog.get(proj, 'cli-1'), 'title': 'Renamed CLI', 'name': 'Renamed CLI', 'nameRevision': 1}
+        catalog.save(
+            {proj: {**before_edit, 'sessions': CatalogPatchRows(before_edit['sessions'], [renamed_row])}},
+            {proj: before_edit}, {}, set(),
+        )
+
+        b_during = await client.get('/api/attention?limit=50', headers={'X-Amplifier-Client': 'client-b'})
+        assert b_during.status == 200
+        b_during_etag = b_during.headers['ETag']
+
+        while att_cursor:
+            step = await client.get(
+                f'/api/attention?limit=1&cursor={att_cursor}',
+                headers={'X-Amplifier-Client': 'client-a'},
+            )
+            assert step.status == 200
+            att_cursor = (await step.json())['nextCursor']
+
+        b_after = await client.get(
+            '/api/attention?limit=50',
+            headers={'X-Amplifier-Client': 'client-b', 'If-None-Match': b_during_etag},
+        )
+        assert b_after.status == 200
+        cli_items = [item for item in (await b_after.json())['items'] if item['target']['sessionId'] == 'cli-1']
+        assert cli_items
+        assert all(item['title'] == 'Renamed CLI' for item in cli_items)
     finally:
         await client.close()
