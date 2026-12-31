@@ -3621,12 +3621,12 @@ class AppService:
             if is_external_guarded_action(action):
                 external_target = checked_session or args.get('sessionId') or (args.get('id') if action.startswith('session.') else None) or self.state.get('selectedSessionId')
                 if external_target:
-                    target_session = self._session(external_target, hydrate=False)
-                    target_caps = capabilities_for(target_session)
+                    guarded_row = self._session(external_target, hydrate=False)
+                    target_caps = capabilities_for(guarded_row)
                     if not target_caps.native_runtime:
                         self.external_conversations.guard(self._session(external_target), action, args)
                     else:
-                        reason = unsupported_action_error(target_session, action, args, capabilities=target_caps)
+                        reason = unsupported_action_error(guarded_row, action, args, capabilities=target_caps)
                         if reason is not None:
                             raise AppError(reason, 409)
             if recovery_operation == 'context.recovery.request':

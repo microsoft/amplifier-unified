@@ -422,29 +422,34 @@ class ExternalConversations:
             external.pop('activeAgentId', None)
 
     def guard(self, session, action, args, *, admitted=False):
-        if not is_external(session):
-            from .participant_capabilities import (
-                capabilities_for,
-                unsupported_action_error,
-                validated_explicit_participants,
-            )
-            if validated_explicit_participants(session) is not None:
-                caps = capabilities_for(session)
-                if not caps.native_runtime:
-                    reason = unsupported_action_error(session, action, args, capabilities=caps)
-                    if reason is not None:
-                        raise AppError(reason, 409)
-                    raise AppError('This external participant has no configured ACP binding.', 409)
-            return
         from .participant_capabilities import (
             EXTERNAL_DIRECT_CAPABILITIES,
             EXTERNAL_SHARED_CAPABILITIES,
+            capabilities_for,
             unsupported_action_error,
+            validated_explicit_participants,
         )
-        caps = EXTERNAL_SHARED_CAPABILITIES if is_shared(session) else EXTERNAL_DIRECT_CAPABILITIES
-        reason = unsupported_action_error(session, action, args, capabilities=caps)
-        if reason is not None:
-            raise AppError(reason, 409)
+        explicit = validated_explicit_participants(session)
+        if explicit is not None:
+            caps = capabilities_for(session)
+            if not caps.native_runtime:
+                reason = unsupported_action_error(session, action, args, capabilities=caps)
+                if reason is not None:
+                    raise AppError(reason, 409)
+                external = session.get('externalAgent')
+                if not isinstance(external, dict) or not (
+                    isinstance(external.get('participants'), list) or external.get('id')
+                ):
+                    raise AppError('This external participant has no configured ACP binding.', 409)
+            if not is_external(session):
+                return
+        elif not is_external(session):
+            return
+        else:
+            caps = EXTERNAL_SHARED_CAPABILITIES if is_shared(session) else EXTERNAL_DIRECT_CAPABILITIES
+            reason = unsupported_action_error(session, action, args, capabilities=caps)
+            if reason is not None:
+                raise AppError(reason, 409)
         if action == 'conversation.retry':
             from .message_delivery import find_message
             message = find_message(session, args['inputId'])

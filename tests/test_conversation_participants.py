@@ -823,5 +823,30 @@ async def test_live_service_transports_and_mixed_and_explicit_external_guards(tm
             await app.dispatch('call.start', {'sessionId': sid})
         with pytest.raises(AppError, match='no configured ACP binding'):
             await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'hello'})
+
+        # Explicit external-only row with empty externalAgent: {} also fails closed (never KeyError: 'id').
+        mixed_row['externalAgent'] = {}
+        with pytest.raises(AppError, match='no configured ACP binding'):
+            await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'hello'})
+
+        # Explicit shared external roster overrides stale legacy direct externalAgent for retry guard.
+        mixed_row['externalAgent'] = {'id': 'foo', 'label': 'Foo'}
+        mixed_row['participants'] = [
+            make_external_participant('foo', 'Foo', shared=True),
+            make_external_participant('bar', 'Bar', shared=True),
+        ]
+        with pytest.raises(AppError, match='shared external conversations'):
+            await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'in-1'})
+
+        # detail_facts() and chat_agents.summaries() both observe explicit participants[].
+        from amplifier_web import chat_agents
+        from amplifier_web.state_projections import detail_facts
+
+        facts_two = detail_facts(mixed_row)
+        mixed_row['participants'] = [make_external_participant('soren', 'Soren', execution_session_id='rem-1')]
+        assert detail_facts(mixed_row) != facts_two
+        mixed_row.pop('externalAgent', None)
+        summaries = chat_agents.summaries(app.state, [mixed_row])
+        assert summaries[sid][0]['primary'] == {'id': 'external:soren', 'label': 'Soren'}
     finally:
         await app.close()
