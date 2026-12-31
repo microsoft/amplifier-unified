@@ -103,7 +103,7 @@ def _update_selection_revision(selection: Path, uri: str, bindings: dict, revisi
     bindings[uri]["resolved_commit"] = revision
 
 
-@pytest.mark.parametrize("compact_roots", [None, True, False], ids=["default", "compact", "legacy"])
+@pytest.mark.parametrize("compact_roots", [False, True])
 def test_capture_sources_rollout_roots_and_prunes_non_runtime_trees(tmp_path, compact_roots):
     source, selection, uri, wheel, bindings = source_input(tmp_path)
     deep_live_module = (
@@ -149,23 +149,23 @@ def test_capture_sources_rollout_roots_and_prunes_non_runtime_trees(tmp_path, co
     _update_selection_revision(selection, uri, bindings, revision)
 
     payload = tmp_path / "payload"
-    kwargs = {} if compact_roots is None else {"compact_roots": compact_roots}
+    kwargs = {"compact_roots": True} if compact_roots else {}
     descriptor, _reqs = source_builder.capture_sources(
         selection, payload, {"packaged-example": wheel}, bindings, **kwargs
     )
     assert descriptor["sources"] == "runtime/sources.json"
     sources_doc = json.loads((payload / "runtime/sources.json").read_text())
     root_rel = sources_doc["sources"][0]["root"]
-    if compact_roots is False:
-        # Explicit legacy compatibility mode: runtime/sources/<24 hex>.
-        assert root_rel.startswith("runtime/sources/") and len(root_rel) == len("runtime/sources/") + 24
-    else:
-        # Step 2 default and explicit compact_roots=True: compact runtime/<8 hex>.
+    if compact_roots:
         assert root_rel.startswith("runtime/") and len(root_rel) == len("runtime/") + 8
         assert not root_rel.startswith("runtime/sources/")
         file_len, folder_len = source_builder.windows_packaged_path_lengths(f"{root_rel}/{deep_live_module}")
         assert file_len == 257 < source_builder.WINDOWS_FILE_MAX_PATH
         assert folder_len == 230 <= source_builder.WINDOWS_FOLDER_MAX_PATH
+    else:
+        # Step 1 default: backward-compatible runtime/sources/<24 hex> so existing
+        # v0.145.x hosts validate and upgrade cleanly to the dual-format reader.
+        assert root_rel.startswith("runtime/sources/") and len(root_rel) == len("runtime/sources/") + 24
 
     root_dir = payload / root_rel
     for rel in live_files:
@@ -217,14 +217,13 @@ def test_capture_sources_detects_short_identity_collision(tmp_path, monkeypatch,
         )
 
 
-@pytest.mark.parametrize("compact_roots", [None, True, False], ids=["default", "compact", "legacy"])
+@pytest.mark.parametrize("compact_roots", [False, True])
 @pytest.mark.parametrize("kind", ["file-over", "folder-over", "exact-fit"])
 def test_capture_sources_enforces_windows_max_path_budget(tmp_path, compact_roots, kind):
     source, selection, uri, wheel, bindings = source_input(tmp_path)
     # Worst-case Windows payload root (114) + '\' (1) + 'runtime/<8>' (16) + '\' (1) = 132.
     # Remaining budget: file <= 127 (259 - 132), parent folder <= 115 (247 - 132).
-    # Enforced strictly on actual emitted paths by default / compact_roots=True, and on the
-    # compact projection when compact_roots=False.
+    # Enforced in both compact_roots=True and compact_roots=False (compact projection).
     if kind == "file-over":
         # 128-char relative path -> worst-case file len 260 > 259 (folder len 190 <= 247).
         rel = "modules/" + "m" * 50 + "/" + "f" * 66 + ".py"
@@ -242,27 +241,17 @@ def test_capture_sources_enforces_windows_max_path_budget(tmp_path, compact_root
     _update_selection_revision(selection, uri, bindings, revision)
 
     payload = tmp_path / "payload"
-    kwargs = {} if compact_roots is None else {"compact_roots": compact_roots}
     if kind == "exact-fit":
         source_builder.capture_sources(
-            selection, payload, {"packaged-example": wheel}, bindings, **kwargs
+            selection, payload, {"packaged-example": wheel}, bindings, compact_roots=compact_roots
         )
         sources_doc = json.loads((payload / "runtime/sources.json").read_text())
         root_rel = sources_doc["sources"][0]["root"]
-        if compact_roots is False:
-            assert root_rel.startswith("runtime/sources/") and len(root_rel) == len("runtime/sources/") + 24
-        else:
-            assert root_rel.startswith("runtime/") and len(root_rel) == len("runtime/") + 8
         assert (payload / root_rel / rel).is_file()
     else:
-        expected_error = (
-            "compact Windows MAX_PATH budget"
-            if compact_roots is False
-            else "exceeds Windows MAX_PATH budget"
-        )
-        with pytest.raises(ValueError, match=expected_error):
+        with pytest.raises(ValueError, match="Windows MAX_PATH budget"):
             source_builder.capture_sources(
-                selection, payload, {"packaged-example": wheel}, bindings, **kwargs
+                selection, payload, {"packaged-example": wheel}, bindings, compact_roots=compact_roots
             )
 
 

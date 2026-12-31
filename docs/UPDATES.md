@@ -490,19 +490,20 @@ reaches it first. It also needs that version's probe as the new frozen fixture,
 and the new version in `UPDATE_FLOOR` of `scripts/release.py`, which the refusal
 names.
 
-### Packaged runtime source layout floor: 0.145.31
+### Packaged runtime source layout floor: `bootstrap/python` 0.145.31
 
-Packaged consumer hosts also validate candidate runtime-source manifests during
-update staging. Release 0.145.31 introduced the dual-format reader that accepts
-both legacy `runtime/sources/<24-hex>` and compact `runtime/<8-hex>` roots
-(needed for Windows `MAX_PATH` headroom under `LongPathsEnabled=0`). Once a
-rebuilt native runtime archive is published using compact `runtime/<8-hex>`
-roots, packaged hosts still running `0.145.30` or earlier cannot stage that
-runtime through the self-updater: their running host is retained safely, and
-recovering requires reinstalling (or updating to a dual-format legacy-root
-release such as `0.145.31`–`0.145.34` before compact-root archives publish).
-Routine releases that reuse an existing legacy runtime archive remain unaffected
-until the next native runtime rebuild.
+Packaged consumer hosts validate candidate runtime-source manifests during
+`bootstrap-artifact-compatibility` and startup using their permanent on-disk
+`bootstrap/python` launcher (installed by the native installer and not replaced
+by ordinary application self-updates). Release 0.145.31 added the dual-format
+reader accepting both legacy `runtime/sources/<24-hex>` and compact
+`runtime/<8-hex>` roots (`#3230`). However, any host whose on-disk
+`bootstrap/python` predates `0.145.31` still enforces
+`runtime/sources/[a-f0-9]{24}` and rejects compact-root runtime archives with
+`ValueError: Duplicate or invalid runtime source identity` even if its running
+application generation is `0.145.31+`. Keep `DEFAULT_COMPACT_ROOTS = False` in
+`scripts/consumer_runtime_sources.py` until existing launchers migrate to a
+`0.145.31+` `bootstrap/python`.
 
 Available updates are listed immediately at the top of Settings. The application has its own card showing the installed version even before the first check, plus the latest published release after a successful check. The complete source inventory is behind **Show all sources**; failed checks are called out separately. Successfully installed application releases are removed from the pending count on restart. An installation newer than the published release is identified explicitly; application updates follow stable GitHub Releases, not every commit on main.
 
