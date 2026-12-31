@@ -1,10 +1,12 @@
 """Linux remote-install prerequisites: linger, fresh rollback, remote origins, offer CLI."""
 import asyncio
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import socket
 import sqlite3
 import subprocess
@@ -15,7 +17,7 @@ from aiohttp import web
 
 from amplifier_web import cli, consumer_setup as entry, consumer_setup_operations as operations
 from amplifier_web import consumer_installation as installation, consumer_setup_discovery as discovery
-from amplifier_web import consumer_online, deployment, deployment_service as services, tls
+from amplifier_web import consumer_online, deployment, deployment_service as services, reset, tls
 from amplifier_web.errors import AppError
 from amplifier_web.linked_instances import LinkedInstances, _parse_offer
 from amplifier_web.server import create_app
@@ -99,23 +101,137 @@ def test_other_platforms_are_unaffected(monkeypatch):
     assert calls == []
 
 
+def refuse_linger():
+    raise ValueError("sudo loginctl enable-linger someone")
+
+
 async def test_headless_refusal_happens_before_any_installation_write(selected, monkeypatch):
     root, request, calls = selected
-    def refuse():
-        raise ValueError("sudo loginctl enable-linger someone")
-    monkeypatch.setattr(operations, "ensure_linger", refuse)
+    monkeypatch.setattr(operations, "ensure_linger", refuse_linger)
     with pytest.raises(ValueError, match="enable-linger"):
-        await operations.request({**request, "headless": True})
+        await operations.request({**request, "startup": True, "headless": True})
     assert not root.exists() and not calls
 
 
-@pytest.mark.parametrize("choice", [{}, {"headless": False}, {"headless": True}])
-async def test_only_an_explicit_headless_setup_checks_linger(selected, monkeypatch, choice):
+@pytest.mark.parametrize("choice", [
+    {"startup": True}, {"startup": True, "headless": False}, {"startup": True, "headless": True},
+    {"startup": False, "headless": True},
+], ids=str)
+async def test_only_a_headless_background_start_checks_linger(selected, monkeypatch, choice):
     _, request, _ = selected
     checked = []
     monkeypatch.setattr(operations, "ensure_linger", lambda: checked.append(True))
     assert (await operations.request({**request, **choice}))["status"] == "prepared"
-    assert len(checked) == int(choice.get("headless", False))
+    assert len(checked) == int(choice.get("headless", False) and choice["startup"])
+
+
+def test_missing_user_record_is_a_plain_refusal(monkeypatch):
+    calls = loginctl(monkeypatch)
+    import pwd
+    def missing(uid):
+        raise KeyError(uid)
+    monkeypatch.setattr(pwd, "getpwuid", missing)
+    with pytest.raises(ValueError, match="--foreground or --no-start.*sudo loginctl enable-linger"):
+        operations.ensure_linger()
+    assert calls == []
+
+
+@pytest.mark.parametrize("replies, executable", [([NO, (1, ""), NO], "/usr/bin/loginctl"), ([], None)],
+                         ids=["no-systemd", "no-loginctl"])
+def test_linger_refusal_offers_modes_which_need_no_systemd(monkeypatch, replies, executable):
+    loginctl(monkeypatch, *replies, executable=executable)
+    with pytest.raises(ValueError) as refused:
+        operations.ensure_linger()
+    for advice in ("--foreground", "--no-start", "sudo loginctl enable-linger 'remote user'"):
+        assert advice in str(refused.value)
+
+
+def linux_installer(monkeypatch, action):
+    setup = runpy.run_path(str(Path(__file__).parents[1] / "packaging/consumer/linux/setup.py"))
+    monkeypatch.setitem(setup["perform_setup"].__globals__, "setup_action", action)
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    return setup["perform_setup"]
+
+
+def installer_args(**flags):
+    return SimpleNamespace(**{"headless": False, "foreground": False, "no_start": False, "port": None,
+                              "continue_setup": False, "adopt_existing": False, **flags})
+
+
+RELEASE = {"delivery": {}, "revision": "r", "version": "v", "target": "t"}
+
+
+@pytest.mark.parametrize("service, startup, expected", [
+    ("stopped", None, 0), ("running", None, 1), ("stopped", True, 1), ("running", False, 0),
+])
+async def test_an_existing_installation_checks_linger_only_if_it_will_run(
+        selected, monkeypatch, service, startup, expected):
+    """A stopped migration or repair stays stopped, so --headless asks nothing."""
+    root, request, _ = selected
+    witness = request["selection"]
+    monkeypatch.setattr(discovery, "discover", lambda path: {
+        "schemaVersion": 1, "ok": True, "kind": "consumer", "status": "installed", "selection": witness,
+        "root": str(path), "operation": None, "service": {"state": service}})
+    checked = []
+    def linger():
+        checked.append(True)
+        raise ValueError("linger was checked")
+    monkeypatch.setattr(operations, "ensure_linger", linger)
+    class Past(Exception):
+        pass
+    def resolve(*args, **kwargs):
+        raise Past  # The first step after the preflight.
+    monkeypatch.setattr(discovery, "resolve", resolve)
+    root.mkdir(mode=0o700)
+    value = {key: item for key, item in request.items() if key != "startup"}
+    value.update({"headless": True} if startup is None else {"headless": True, "startup": startup})
+    with pytest.raises(ValueError if expected else Past):
+        await operations.request(value)
+    assert len(checked) == expected
+
+
+def test_stopped_migration_installer_request_never_invokes_loginctl(tmp_path, monkeypatch):
+    requests = []
+    def action(python, base, request):
+        requests.append(request)
+        if request["action"] == "discover":
+            return {"ok": True, "kind": "script", "selection": {}, "service": {"state": "stopped"}}
+        return {"ok": False, "status": "failed"}
+    perform = linux_installer(monkeypatch, action)
+    perform("python", tmp_path, RELEASE, installer_args(headless=True, adopt_existing=True), tmp_path / "root")
+    # No start choice is sent, so the owner retains the stopped state (above).
+    assert requests[-1]["action"] == "prepare" and "startup" not in requests[-1]
+
+
+async def test_continued_headless_setup_enforces_linger_before_activation(selected, monkeypatch, tmp_path):
+    root, request, _ = selected
+    prepared = await operations.request({**request, "startup": True})
+    requests = []
+    def action(python, base, value):
+        requests.append(value)
+        if value["action"] == "discover":
+            return {"ok": True, "kind": "fresh", "operation": prepared["operation"]}
+        return {"ok": True, "status": "prepared", "canActivate": True}
+    perform = linux_installer(monkeypatch, action)
+    perform("python", tmp_path, RELEASE, installer_args(headless=True, continue_setup=True), root)
+    resume = requests[-1]
+    assert resume == {"schemaVersion": 1, "action": "activate", "operation": prepared["operation"],
+                      "headless": True}
+    monkeypatch.setattr(operations, "ensure_linger", refuse_linger)
+    monkeypatch.setattr(entry, "_start", lambda *a: pytest.fail("Started without linger"))
+    before = (root / operations.RECORD).read_bytes()
+    with pytest.raises(ValueError, match="enable-linger"):
+        await operations.request(resume)
+    assert (root / operations.RECORD).read_bytes() == before
+
+
+async def test_continued_setup_which_stays_stopped_needs_no_linger(selected, monkeypatch):
+    _, request, _ = selected
+    prepared = await operations.request(request)
+    monkeypatch.setattr(operations, "ensure_linger", refuse_linger)
+    result = await operations.request({"schemaVersion": 1, "action": "activate",
+                                       "operation": prepared["operation"], "headless": True})
+    assert result["status"] == "installed"
 
 
 async def test_headless_must_be_boolean(selected):
@@ -180,11 +296,14 @@ def user(tmp_path, monkeypatch):
     calls, state = [], {"value": "running"}
     def systemctl(*args, **kwargs):
         calls.append(args)
-        if args[0] == "stop" or args[:2] == ("disable", "--now"):
+        if args[0] == "stop" and state["value"] != "failed":
+            state["value"] = "stopped"
+        if args[0] == "reset-failed":
             state["value"] = "stopped"
     monkeypatch.setattr(services, "_systemctl", systemctl)
-    monkeypatch.setattr(discovery, "_manager", lambda path: state["value"])
-    return type("Account", (), {"home": account, "calls": calls})
+    monkeypatch.setattr(discovery, "_manager",
+                        lambda path: state["value"] if os.path.lexists(path) else "absent")
+    return type("Account", (), {"home": account, "calls": calls, "state": state})
 
 
 @pytest.fixture
@@ -209,10 +328,18 @@ def register(root):
     return services.unit_path()
 
 
+def observation(ready, service):
+    async def observe(_):
+        return {"ok": ready, "service": {"requested": True, "registered": True, "ready": ready,
+                                         "health": {"ok": ready, "service": service}}}
+    return observe
+
+
 async def failed_start(request, monkeypatch):
     async def start(_):
         raise TimeoutError("manager result was lost")
     monkeypatch.setattr(entry, "_start", start)
+    monkeypatch.setattr(entry, "_observe", observation(False, "failed"))
     prepared = await operations.request({**request, "startup": True})
     assert (await operations.activate(prepared["operation"]))["status"] == "unknown"
     return prepared["operation"]
@@ -233,6 +360,7 @@ async def run_host(root, monkeypatch):
 
 @linux_only
 async def test_a_host_which_started_but_was_never_used_can_be_removed(fresh, user, monkeypatch):
+    """Fake runtime: a real host which also provisions tools is kept, by design."""
     root, request = fresh
     operation = await failed_start(request, monkeypatch)
     register(root)
@@ -250,14 +378,14 @@ async def test_unfinished_fresh_install_removes_its_unit_and_root(fresh, user, m
     # Runtime files are commonly hardlinked from a package cache or symlinked.
     cached = tmp_path / "package-cache"
     cached.write_text("shared bytes")
-    os.link(cached, root / "app/hardlinked")
-    (root / "app/linked").symlink_to(tmp_path / "package-cache")
+    os.link(cached, root / "bootstrap/hardlinked")
+    (root / "bootstrap/linked").symlink_to(cached)
     result = await operations.request({"schemaVersion": 1, "action": "rollback", "operation": operation})
     assert result["ok"] and result["status"] == "rolled-back" and not result["canActivate"]
     assert result["serviceRemoved"] and result["rootRemoved"]
     assert not root.exists() and not unit.exists() and cached.read_text() == "shared bytes"
     assert ("stop", services.UNIT_NAME) in user.calls
-    assert ("disable", "--now", services.UNIT_NAME) in user.calls
+    assert ("disable", services.UNIT_NAME) in user.calls
     # The same destination is a fresh installation again.
     assert (await operations.request(request))["status"] == "prepared"
 
@@ -371,6 +499,214 @@ async def test_a_start_after_completed_setup_keeps_rollback_refused(fresh, user,
     assert tree(root) == before
 
 
+def place(root, work):
+    """One piece of saved work, where a used installation keeps it."""
+    if work == "server-settings":
+        path = root / "app/config/server.yaml"
+        path.write_text(path.read_text().replace("linked_instances: false", "linked_instances: true"))
+        return
+    if work == "link-offer":
+        path = root / "app/config/linked-instances/v1.json"
+        ledger = json.loads(path.read_text())
+        ledger["commands"]["cli-one"] = {"offer": {}}
+        path.write_text(json.dumps(ledger))
+        return
+    path = root / work
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("keep me")
+
+
+@linux_only
+@pytest.mark.parametrize("work", [
+    "app/workspaces/proj/file.txt", "app/backups/snap", "app/reset-backups/one/app.sqlite3",
+    "app/artifacts/result.html", "app/attachments/one/photo.png", "app/unrecognized",
+    "app/config/password.json", "app/config/services/instance-branding-a.json", "server-settings",
+    "link-offer", "shared/routing/mine.yaml", "shared/bundles/mine/bundle.md", "shared/registry.json",
+    "ownership/owner.json", "bin/my-script",
+    "shared/projects/p/sessions/native/context-intelligence/events.jsonl",
+])
+async def test_any_unrecognized_file_keeps_the_whole_installation(fresh, user, monkeypatch, work):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    unit = register(root)
+    await run_host(root, monkeypatch)
+    place(root, work)
+    user.calls.clear()
+    before = tree(root)
+    with pytest.raises(ValueError, match="saved work or settings"):
+        operations.rollback(operation)
+    assert tree(root) == before and unit.exists() and user.calls == []
+
+
+@linux_only
+async def test_a_link_among_the_data_folders_keeps_everything(fresh, user, monkeypatch, tmp_path):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    (tmp_path / "elsewhere").mkdir()
+    (root / "workspace/project").symlink_to(tmp_path / "elsewhere")
+    before = tree(root)
+    with pytest.raises(ValueError, match="saved work or settings"):
+        operations.rollback(operation)
+    assert tree(root) == before
+
+
+@linux_only
+@pytest.mark.parametrize("statement", [
+    "INSERT INTO commands VALUES ('one', 'f', '{}')",
+    "INSERT INTO client_views VALUES ('one', '{}')",
+    "INSERT INTO state_records (kind, id, value) VALUES ('runtime', 'one', '{}')",
+    """INSERT INTO state_records (kind, id, value) VALUES ('global', 'unheardOf', '{"present": true, "value": 1}')""",
+    ("global", "workspaces", lambda value: value + [{"id": "two", "name": "mine", "path": "/srv/mine"}]),
+    ("global", "settings", lambda value: {**value, "updates": {**value["updates"], "autoInstall": False}}),
+    ("global", "settings", lambda value: {**value, "bundle": "mine"}),
+    ("global", "view", lambda value: {**value, "draft": "an unsent message"}),
+    ("global", "conversationOrganization", lambda value: {**value, "collections": [{"name": "mine"}]}),
+    ("global", "notificationSettings", lambda value: {**value, "topicConfigured": True}),
+], ids=["command", "client-view", "record-kind", "unknown-global", "workspace-registration",
+        "update-setting", "bundle-setting", "draft", "collection", "notifications"])
+async def test_saved_database_rows_are_never_deleted(fresh, user, monkeypatch, statement):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    unit = register(root)
+    await run_host(root, monkeypatch)
+    with closing(sqlite3.connect(root / "app/app.sqlite3")) as db, db:
+        if isinstance(statement, str):
+            db.execute(statement)
+        else:
+            kind, name, change = statement
+            record = json.loads(db.execute("SELECT value FROM state_records WHERE kind=? AND id=?",
+                                           (kind, name)).fetchone()[0])
+            record["value"] = change(record["value"])
+            db.execute("UPDATE state_records SET value=? WHERE kind=? AND id=?",
+                       (json.dumps(record), kind, name))
+    user.calls.clear()
+    before = tree(root)
+    with pytest.raises(ValueError, match="saved work or settings"):
+        operations.rollback(operation)
+    assert tree(root) == before and unit.exists() and user.calls == []
+
+
+@linux_only
+async def test_a_failed_unit_is_reset_before_its_exact_registration_is_removed(fresh, user, monkeypatch):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    unit = register(root)
+    user.state["value"] = "failed"
+    user.calls.clear()
+    digests = []
+    uninstall = services.uninstall
+    def exact(home, *, expected_registration_sha256=None):
+        digests.append(expected_registration_sha256)
+        uninstall(home, expected_registration_sha256=expected_registration_sha256)
+    monkeypatch.setattr(services, "uninstall", exact)
+    expected = hashlib.sha256(unit.read_bytes()).hexdigest()
+    assert operations.rollback(operation)["rootRemoved"] and not unit.exists()
+    assert digests == [expected] and ("reset-failed", services.UNIT_NAME) in user.calls
+
+
+@linux_only
+@pytest.mark.parametrize("swap", ["folder", "root", "link", "new-work"])
+async def test_a_path_changed_after_validation_is_not_deleted(fresh, user, monkeypatch, tmp_path, swap):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    register(root)
+    elsewhere = tmp_path / "moved"
+    def interfere(*args, **kwargs):
+        """Runs after the service stopped and the locks were taken."""
+        if swap == "root":
+            root.rename(elsewhere)
+            shutil.copytree(elsewhere, root, symlinks=True)
+        elif swap == "new-work":
+            (root / "workspace/late.txt").write_text("keep me")
+        else:
+            (root / "workspace").rename(elsewhere)
+            if swap == "folder":
+                (root / "workspace").mkdir(mode=0o700)
+            else:
+                (root / "workspace").symlink_to(elsewhere)
+    monkeypatch.setattr(reset, "assert_no_processes", interfere)
+    with pytest.raises(ValueError, match="kept|redirected"):
+        operations.rollback(operation)
+    assert (root / "app/app.sqlite3").exists() or (root / "app/config/server.yaml").exists()
+    assert (root / operations.RECORD).exists() and services.unit_path().exists()
+
+
+@linux_only
+async def test_deletion_follows_the_validated_folder_not_its_name(fresh, user, monkeypatch, tmp_path):
+    """A swap after the last check cannot redirect removal."""
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    register(root)
+    outside = tmp_path / "outside"
+    def uninstall(home, **kwargs):
+        (root / "workspace").rename(outside)
+        (root / "workspace").mkdir(mode=0o700)
+        (root / "workspace/precious").write_text("keep me")
+    monkeypatch.setattr(services, "uninstall", uninstall)
+    with pytest.raises(ValueError, match="replacement was kept"):
+        operations.rollback(operation)
+    assert (root / "workspace/precious").read_text() == "keep me" and outside.is_dir()
+
+
+# Completion ends rollback authority
+
+async def unknown_start(fresh, monkeypatch):
+    root, request = fresh
+    operation = await failed_start(request, monkeypatch)
+    register(root)
+    return root, operation
+
+
+@linux_only
+@pytest.mark.parametrize("ready, service", [(True, "running"), (False, "stopped")], ids=["ready", "installed"])
+@pytest.mark.parametrize("through", ["observe", "discover"])
+async def test_an_observed_installation_refuses_destructive_rollback(
+        fresh, user, monkeypatch, ready, service, through):
+    root, operation = await unknown_start(fresh, monkeypatch)
+    monkeypatch.setattr(entry, "_observe", observation(ready, service))
+    observed = await (operations.observe(operation) if through == "observe" else operations.discover(root))
+    assert observed["status"] == ("ready" if ready else "installed") and not observed["canStart"]
+    assert installation._read(root / operations.RECORD)["installCompleted"] is True
+    monkeypatch.setattr(entry, "_observe", observation(False, "failed"))  # Later trouble changes nothing.
+    user.calls.clear()
+    before = tree(root)
+    with pytest.raises(ValueError, match="unfinished new installation"):
+        operations.rollback(operation)
+    assert tree(root) == before and user.calls == []
+
+
+@linux_only
+@pytest.mark.parametrize("phase", ["unknown", "activating"])
+@pytest.mark.parametrize("evidence", ["ready", "healthy-unregistered", "unobservable"])
+async def test_rollback_itself_looks_for_a_finished_installation(fresh, user, monkeypatch, phase, evidence):
+    root, operation = await unknown_start(fresh, monkeypatch)
+    saved = installation._read(root / operations.RECORD)
+    installation._write(root / operations.RECORD, {**saved, "phase": phase})
+    async def observe(_):
+        if evidence == "unobservable":
+            raise ValueError("no answer")
+        return {"ok": evidence == "ready", "service": {"health": {"ok": True, "service": "running"}}}
+    monkeypatch.setattr(entry, "_observe", observe)
+    user.calls.clear()
+    before = tree(root)
+    with pytest.raises(ValueError, match="kept"):
+        operations.rollback(operation)
+    assert tree(root) == before and user.calls == []
+    completed = installation._read(root / operations.RECORD).get("installCompleted", False)
+    assert completed is (evidence != "unobservable")
+
+
+@linux_only
+async def test_confirmed_activation_is_saved_as_complete(fresh, user, monkeypatch):
+    root, request = fresh
+    async def start(_):
+        return {"requested": True, "registered": True, "ready": True}
+    monkeypatch.setattr(entry, "_start", start)
+    prepared = await operations.request({**request, "startup": True})
+    assert (await operations.activate(prepared["operation"]))["status"] == "ready"
+    assert installation._read(root / operations.RECORD)["installCompleted"] is True
+
+
 # Remote public origins
 
 REMOTE = ["https://box.tailnet.ts.net:8941", "https://192.168.1.20:8941"]
@@ -478,6 +814,24 @@ async def test_cli_offer_is_accepted_once_by_a_real_running_host(tmp_path, monke
     finally:
         await runner.cleanup()
         sock.close()
+
+
+@pytest.mark.parametrize("override", [
+    ["--public-origin", "https://spoof.example"],
+    ["--public-origin", "https://spoof.example", "--port", "9999"],
+], ids=["origin", "origin-and-port"])
+def test_serving_overrides_cannot_widen_the_offered_origins(tmp_path, monkeypatch, capsys, override):
+    root = tmp_path / "host"
+    linked_host(root, "https://box.tailnet.ts.net:8941")
+    before = files(root)
+    capsys.readouterr()
+    monkeypatch.setattr(sys, "argv", ["amplifier", "--data-dir", str(root), *override, "linked-instances",
+                                      "offer", "--origin", "https://spoof.example", "--json"])
+    with pytest.raises(SystemExit) as refused:
+        cli.main()
+    result = json.loads(capsys.readouterr().out)
+    assert refused.value.code == 1 and result["code"] == "link_unsupported" and "amp-link" not in str(result)
+    assert files(root) == before
 
 
 def test_cli_offer_prints_only_the_code_without_json(tmp_path, monkeypatch, capsys):

@@ -75,8 +75,10 @@ def perform_setup(python, base, selected, args, destination):
             if not confirmed and sys.stdin.isatty():
                 confirmed = input("Continue saved setup? [y/N] ").strip().lower() in {"y", "yes"}
             if confirmed:
-                return setup_action(python, base, {"schemaVersion": 1, "action": "activate",
-                                                   "operation": discovered["operation"]})
+                resume = {"schemaVersion": 1, "action": "activate", "operation": discovered["operation"]}
+                if getattr(args, "headless", False) and not os.environ.get("WSL_DISTRO_NAME"):
+                    resume["headless"] = True  # The saved start choice still decides.
+                return setup_action(python, base, resume)
             return {**observed, "message": (observed.get("message") or "Setup is waiting.") +
                     " Run with --continue-setup when you are ready to continue."}
         return observed

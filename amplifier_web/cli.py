@@ -346,8 +346,9 @@ def _linked_instances_offer(args, data_dir: Path) -> None:
     from .linked_instances import LinkedInstances, _origin
     try:
         _origin(args.origin)
-        links = LinkedInstances(data_dir, load_server_config(data_dir, overrides=_server_overrides(args),
-                                                             create=False))
+        # Only saved settings: a serving override here could mint an offer for an
+        # address this installation was never configured to publish.
+        links = LinkedInstances(data_dir, load_server_config(data_dir, create=False))
         links.require_enabled()
         offer = links.offer({"commandId": "cli-" + uuid.uuid4().hex, "origin": args.origin})
     except (AppError, OSError, ValueError) as error:

@@ -7,7 +7,8 @@ from __future__ import annotations
 
 import hashlib
 import asyncio
-from contextlib import closing, nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager, nullcontext, suppress
 import copy
 import json
 import os
@@ -21,7 +22,7 @@ import subprocess
 import sys
 import uuid
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 from . import consumer_installation as installation
 
@@ -443,11 +444,19 @@ def ensure_linger():
     if sys.platform != "linux":
         return
     import pwd
-    user = pwd.getpwuid(os.getuid()).pw_name
+    instead = "run setup with --foreground or --no-start"
+    try:
+        user = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        uid = os.getuid()
+        raise ValueError(f"This account (user id {uid}) has no user record, so setup cannot keep Amplifier "
+                         f"running after you disconnect. Instead, {instead}, or ask an administrator to run: "
+                         f"sudo loginctl enable-linger {uid}") from None
     executable = shutil.which("loginctl")
     if not executable:
-        raise ValueError("Headless setup needs systemd's loginctl to keep Amplifier running "
-                         "after you disconnect, and it was not found.")
+        raise ValueError("Headless setup needs systemd's loginctl to keep Amplifier running after you "
+                         f"disconnect, and it was not found. Instead, {instead}. On a computer with systemd, "
+                         f"run: sudo loginctl enable-linger {shlex.quote(user)}")
 
     def run(*args):
         try:
@@ -465,7 +474,8 @@ def ensure_linger():
     # --no-ask-password: a remote install must never wait on a polkit prompt.
     run("--no-ask-password", "enable-linger", user)
     if not lingering():
-        raise ValueError("Amplifier would stop when you disconnect. Run this, then run setup again: "
+        raise ValueError("Amplifier would stop when you disconnect. Without systemd (for example in a "
+                         f"container), {instead}. Otherwise run this, then run setup again: "
                          f"sudo loginctl enable-linger {shlex.quote(user)}")
 
 
@@ -506,7 +516,11 @@ async def prepare(value):
     if found.get("selection") != value["selection"]:
         raise ValueError("The installation changed. Check it again before continuing.")
     _require_online(value.get("onlineConfirmation"), found)
-    if value.get("headless"):
+    # The choice activation will use: a new installation starts by default; an
+    # existing one keeps its running or stopped state unless asked otherwise.
+    startup = (payload["startup"] if found["kind"] == "fresh"
+               else value.get("startup", found.get("service", {}).get("state") == "running"))
+    if value.get("headless") and startup:
         # Before any installation write: a refusal leaves nothing to clean up.
         await _settled_thread(ensure_linger)
     if found["kind"] == "consumer":
@@ -525,7 +539,7 @@ async def prepare(value):
             # another live operation or an instruction to replay old effects.
             saved = {"schemaVersion": 1, "id": uuid.uuid4().hex, "root": str(root),
                      "requestSha256": fingerprint, "kind": "consumer", "phase": "preparing",
-                     "startup": value.get("startup", found.get("service", {}).get("state") == "running"),
+                     "startup": startup,
                      "version": payload["version"], "revision": payload["revision"],
                      "home": found["home"], "launcher": found["launcher"],
                      **({"releaseChannel": value["releaseChannel"]} if "releaseChannel" in value else {})}
@@ -581,8 +595,6 @@ async def prepare(value):
             fresh["root"] = _create_root(root, fresh_parent=fresh["parent"])
         else:
             _create_root(root)
-    startup = (value.get("startup", found.get("service", {}).get("state") == "running")
-               if locations else payload["startup"])
     saved = {"schemaVersion": 1, "id": uuid.uuid4().hex, "root": str(root),
              "requestSha256": fingerprint, "kind": found["kind"], "phase": "preparing",
              "startup": startup, "version": payload["version"],
@@ -654,7 +666,7 @@ async def prepare(value):
     return _result(saved)
 
 
-async def activate(operation, *, expected=None):
+async def activate(operation, *, expected=None, headless=False):
     from . import consumer_adoption as adoption, installation_health
     from .consumer_setup import _start
     root, saved = _handle(operation)
@@ -662,7 +674,10 @@ async def activate(operation, *, expected=None):
         root, saved = _handle(operation)
         _require_online(expected, saved)
         if saved["phase"] not in {"prepared", "waiting"}:
-            return await observe(operation)
+            return await observe(operation, locked=True)
+        if headless and saved["startup"]:
+            # A continued headless setup may be hours after its preparation.
+            await _settled_thread(ensure_linger)
         if saved["kind"] in {"script", "consumer"} and not saved.get("reinstall"):
             state = installation_health.service_state(Path(saved["home"]))
             if state == "running" or (saved["kind"] == "consumer" and state == "starting"):
@@ -711,15 +726,41 @@ async def activate(operation, *, expected=None):
                 saved.update(phase="installed", message="Amplifier is installed. Start it when you are ready.")
             else:
                 saved.update(phase="unknown", message="Check progress to see whether Amplifier started. Setup will not repeat the start.")
+            if saved["kind"] == "fresh" and saved["phase"] in {"ready", "installed"}:
+                saved["installCompleted"] = True
         except Exception as error:
             saved.update(phase="unknown", message=f"Setup could not confirm the result: {error} Check progress before recovery.")
         _save(root, saved)
     return _result(saved)
 
 
-async def observe(operation):
-    from . import consumer_adoption as adoption
+def _observed_status(saved, service, ready):
+    health = service.get("health", {})
+    if ready or health.get("ok") is True:
+        return "ready"
+    return "installed" if health.get("service") == "stopped" or not saved["startup"] else "unknown"
+
+
+async def _observe_launcher(saved):
     from .consumer_setup import _observe
+    installed = installation.record(Path(saved["home"]))
+    current = await _observe(installed["launcher"])
+    return current["service"], current["ok"]
+
+
+def _record_completion(root, saved, *, locked):
+    """Success was observed: a later restore must never delete this installation."""
+    lock = nullcontext() if locked else FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600)
+    try:
+        with lock:
+            if read(root / RECORD) == saved:
+                _save(root, {**saved, "installCompleted": True})
+    except Timeout:
+        pass  # The operation holding the lock records its own outcome.
+
+
+async def observe(operation, *, locked=False):
+    from . import consumer_adoption as adoption
     root, saved = _handle(operation)
     if saved.get("operationType") == "remove":
         from .consumer_uninstall import result, retained
@@ -739,52 +780,248 @@ async def observe(operation):
             service = {"requested": saved["startup"], "registered": True,
                        "ready": ready, "health": current["health"]}
         else:
-            installed = installation.record(Path(saved["home"]))
-            current = await _observe(installed["launcher"])
-            service, ready = current["service"], current["ok"]
-        stopped = service.get("health", {}).get("service") == "stopped"
-        return _result(saved, status="ready" if ready else "installed" if stopped or not saved["startup"] else "unknown",
-                       service=service)
+            service, ready = await _observe_launcher(saved)
+        status = _observed_status(saved, service, ready)
+        if saved["kind"] == "fresh" and status != "unknown" and not saved.get("installCompleted"):
+            _record_completion(root, saved, locked=locked)
+        return _result(saved, status=status, service=service)
     except (OSError, ValueError, RuntimeError) as error:
         return _result(saved, status="unknown", message=f"Could not confirm the installation: {error}")
 
 
-def _require_no_user_data(root):
-    """A fresh journal can outlive a used install; saved work always wins."""
+# Fresh-install rollback is deny-by-default. These are the only files recognized
+# in the folders it deletes: what setup writes, and the empty records of a host
+# which stopped before provisioning anything. Anything else is kept, including
+# what a longer-running host installs for itself. Empty folders hold no data.
+_GENERATED_FILES = re.compile(
+    r"app/config/(\.consumer-network\.lock|\.shared-settings-migration\.lock|shared-settings-[a-f0-9]{16}\.json"
+    r"|consumer-installation\.json|consumer-network\.json|linked-instances/v1\.lock"
+    r"|auth/(control-token|session-secret)(\.lock)?|tls/(ca|leaf)\.(crt|key))"
+    r"|app/\.reset\.lock|app/portability/(\.lock|identity\.json)|app/publishing/owner\.lock"
+    r"|shared/projects/[^/]+/sessions/unified-[^/]+/context-intelligence/"
+    r"(\.unified-append\.lock|events\.jsonl|metadata\.json)")
+# Database -> tables which may hold rows before any use. None: host diagnostics
+# and caches derived from the (separately checked) shared history.
+_DATABASES = {
+    "app/app.sqlite3": {"state", "state_records", "shell_records", "client_presentation_revision",
+                        "history_directory_layout", "history_local_epoch", "history_directory_order",
+                        "history_observation_revisions", "navigation_fact_versions", "storage_layout"},
+    "app/native-catalog.sqlite3": None,
+    "app/diagnostics/events.sqlite3": None,
+    "app/observations.sqlite3": {"observation_lease"},
+    "app/operations.sqlite3": set(),
+    "app/recall.sqlite3": {"message_fts_data", "message_fts_config", "sqlite_sequence"},
+    "app/schedules.sqlite3": {"scheduler_lease"},
+    "app/publishing/state.sqlite3": set(),
+    "app/portability/receipts.sqlite3": {"metadata"},
+    "app/workspace-resources/reservations.sqlite3": set(),
+}
+
+
+def _pristine_server(root):
+    """Whether the server settings are still exactly the ones setup generated."""
+    import yaml
+    from .consumer_network import _TLS
+    from .deployment import validate_server
+    home = root / "app"
+    allowed = [validate_server({})]  # Saved before an interrupted first TLS preparation.
+    source = home / "config/consumer-network.json"
+    record = root / installation.RECORD
+    # An interrupted teardown may have removed either copy of the identity.
+    network = (installation._read(source) if os.path.lexists(source) else
+               installation._read(record).get("network") if os.path.lexists(record) else None)
+    if network:
+        port = network["port"]
+        allowed.append(validate_server({"bind": ["0.0.0.0", "::"], "port": port, "tls": _TLS,
+            "public_origins": [f"https://localhost:{port}", f"https://{network['stableName']}:{port}"]}))
+    return yaml.safe_load((home / "config/server.yaml").read_text()) in allowed
+
+
+def _pristine_global(root, saved, name, value):
+    """Whether one application record still holds only what a new host writes."""
+    workspace = str(root / "workspace")
+    if name in {"schemaVersion", "releaseNoticeStartVersion", "updates", "runtime", "voice", "events",
+                "diagnostics", "sharedHistory", "sharedVoiceMigration", "defaultBundleMigration",
+                "canvasLibraryMigration", "selectedWorkspaceId"}:
+        return True  # Runtime observations and migration markers, not saved work.
+    if name == "selectedSessionId":
+        return value is None
+    if name in {"canvasArtifacts", "pinnedSessionIds", "devices"}:
+        return not value
+    if name == "conversationOrganization":
+        return not any(value.values())
+    if name == "smartTools":
+        return not any(value.values())
+    if name == "canvas":
+        return value.get("open") is False and not value.get("events") and set(value) <= {"open", "events", "id"}
+    if name == "feedback":
+        return not value.get("requests") and not value.get("followups")
+    if name == "portability":
+        return not value.get("receipts")
+    if name == "instanceBranding":
+        return (value.get("customIcon") is False and value.get("name") == value.get("defaultName")
+                and value.get("color") == value.get("defaultColor"))
+    if name in {"newChatDefaults", "bundleDefaults"}:
+        return all(value.get(key) is None for key in ("app", "workspace"))
+    if name == "workspaceDefaults":
+        return value.get("root") == str(root / "app/workspaces")
+    if name == "workspaces":
+        return len(value) <= 1 and all(row.get("path") == workspace and row.get("name") == "workspace"
+                                       for row in value)
+    if name == "theme":
+        from .service import AppService
+        return value == {"name": "Amplifier", "css": AppService.default_theme(None)}
+    if name == "view":
+        return value.items() <= {"setupJourney": "welcome", "mode": "chat", "panel": None, "draft": "",
+                                 "scheme": "system", "layout": "balanced", "navChatScope": "workspace"}.items()
+    if name == "notificationSettings":
+        defaults = {"needsInput": False, "desktop": True, "preview": False, "completionBadge": False,
+                    "enabled": False, "server": "https://ntfy.sh", "telegramEnabled": False,
+                    "quietHoursEnabled": False, "quietHoursStart": "22:00", "quietHoursEnd": "07:00",
+                    "quietHoursTimezone": "", "topicConfigured": False, "tokenConfigured": False,
+                    "telegramBotTokenConfigured": False, "telegramChatIdConfigured": False}
+        return value.items() <= defaults.items()
+    if name == "settings":
+        channels = {"recommended", saved.get("releaseChannel", "recommended")}
+        updates = dict(value.get("updates", {}))
+        if (updates.pop("channel", "recommended") not in channels
+                or updates.pop("channelSetupOperation", saved["id"]) != saved["id"]
+                or not updates.items() <= {"autoCheck": True, "autoInstall": True, "intervalHours": 4}.items()):
+            return False
+        helpers = value.get("chatHelpers", {})
+        if any(helpers.get(key, default) != default for key, default in
+               (("autoName", True), ("continuousRenaming", False), ("suggestedMessages", True), ("mode", "auto"),
+                ("provider", None), ("model", None), ("effort", None), ("suggestionPrompt", None))):
+            return False
+        rest = {key: item for key, item in value.items() if key not in {"updates", "chatHelpers"}}
+        return rest.items() <= {"preferredVoice": "gpt-live-1", "fallbackVoice": "gpt-realtime-2.1",
+            "bundle": "work", "workspace": workspace, "workspaces": {}, "newChatDefault": None,
+            "fallbackVoiceName": "", "voiceName": "marin", "voiceInterruptions": True,
+            "voiceLanguage": "en"}.items()
+    return False
+
+
+def _pristine_database(root, saved, relative):
     from . import consumer_adoption as adoption
+    from .cold_display import load
+    allowed = _DATABASES[relative]
+    if allowed is None:
+        return True
+    path = installation._root(root / relative)
+    application = relative == "app/app.sqlite3"
+    with closing(adoption._database(root / "app") if application else
+                 sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        for (table,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall():
+            quoted = '"' + table.replace('"', '""') + '"'
+            if table not in allowed and db.execute(f"SELECT 1 FROM {quoted} LIMIT 1").fetchone():
+                return False
+        if not application:
+            return True
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "shell_records" in tables and db.execute(
+                "SELECT 1 FROM shell_records WHERE kind!='appearance-identity' LIMIT 1").fetchone():
+            return False
+        if "state" in tables:
+            for (raw,) in db.execute("SELECT value FROM state").fetchall():
+                value = json.loads(raw)
+                if (set(value) - {"revision", "sessions", "runtimeControl"}
+                        or value.get("sessions") or value.get("runtimeControl")):
+                    return False
+        if "state_records" in tables:
+            for kind, name, raw in db.execute("SELECT kind, id, value FROM state_records").fetchall():
+                if kind == "revision":
+                    continue
+                if kind != "global":
+                    return False  # Chats and every other saved object.
+                value = json.loads(raw)
+                if isinstance(value, dict) and "$resource" in value:
+                    value = load(db, value)
+                if isinstance(value, dict) and value.get("present") is True:
+                    value = value["value"]
+                if not _pristine_global(root, saved, name, value):
+                    return False
+    return True
+
+
+def _generated(root, saved, path):
+    """Whether one file beneath a deletable folder is provably not user data."""
+    if not stat.S_ISREG(path.lstat().st_mode):
+        return False  # No link or special file is ever setup's own here.
+    relative = path.relative_to(root).as_posix()
+    if relative == "bin/amplifier":
+        return path.read_bytes() == installation._launcher(root)
+    if relative == "app/config/server.yaml":
+        return _pristine_server(root)
+    if relative == "app/config/linked-instances/v1.json":
+        ledger = installation._read(path)
+        return not ledger.get("links") and not ledger.get("commands")
+    if _GENERATED_FILES.fullmatch(relative):
+        return True
+    database = re.sub(r"-(wal|shm|journal)$", "", relative)
+    if database not in _DATABASES:
+        return False
+    return database != relative or _pristine_database(root, saved, relative)
+
+
+def _require_no_user_data(root, saved):
+    """A fresh journal can outlive a used install; saved work always wins.
+
+    The program slot (``bootstrap``) is setup's own. Every file or link in the
+    other deletable folders must be positively recognized, or nothing is removed.
+    """
+    import yaml
     from .consumer_ownership import require_unused
-    locations = installation.paths(root)
-    home, shared = locations["home"], locations["shared"]
-    refusal = "This installation already holds saved work or settings. Its files were kept."
-    for folder in (locations["workspace"], home / "chats"):
-        if os.path.lexists(folder) and any(folder.iterdir()):
-            raise ValueError(refusal)
-    if any(os.path.lexists(shared / name) for name in ("keys.env", "settings.yaml")):
-        raise ValueError(refusal)
-    require_unused(home, shared)
-    if os.path.lexists(home / "app.sqlite3"):
-        try:
-            with closing(adoption._database(home)) as db:
-                used = db.execute("SELECT 1 FROM state_records WHERE kind='session' LIMIT 1").fetchone()
-        except sqlite3.Error as error:
-            raise ValueError("The application database could not be checked. Its files were kept.") from error
-        if used:
-            raise ValueError(refusal)
+    require_unused(root / "app", root / "shared")
+    refusal = ("This installation holds saved work or settings, or other files setup did not create. "
+               "Its files were kept.")
+
+    def fail(error):
+        raise error
+
+    try:
+        for name in ("bin", "app", "shared", "ownership", "workspace"):
+            if not os.path.lexists(root / name):
+                continue
+            for current, folders, files in os.walk(root / name, onerror=fail):
+                links = [item for item in folders if os.path.islink(os.path.join(current, item))]
+                for item in (*files, *links):
+                    path = Path(current, item)
+                    if not _generated(root, saved, path):
+                        raise ValueError(f"{refusal} Found: {path.relative_to(root)}")
+    except (sqlite3.Error, yaml.YAMLError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError("The installation's saved records could not be checked. Its files were kept.") from error
 
 
 def _fresh_service(root):
-    """Whether the user unit is exactly this fresh installation's own."""
+    """The digest of this fresh installation's own user unit, or None."""
     from . import deployment_service as services
     locations = installation.paths(root)
     home = locations["home"]
     path = services.unit_path()
     if not os.path.lexists(path) or str(home) not in path.read_text(errors="replace"):
-        return False  # Another installation's service is never touched.
+        return None  # Another installation's service is never touched.
     _, raw = services.registration(home)
     if not services.registration_targets(raw, home=home, launcher=installation._launcher_path(root),
             workspace=locations["workspace"], ownership=locations["ownership"]):
         raise ValueError("The service was changed after setup. It and the installation were kept.")
-    return True
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _require_unfinished(root, saved):
+    """An interrupted or unconfirmed activation may have succeeded; look first."""
+    record = root / installation.RECORD
+    if (saved["phase"] not in {"activating", "unknown"} or not os.path.lexists(record)
+            or installation._read(record).get("phase") != "complete"):
+        return  # Activation was never reached.
+    try:
+        # A thread of its own: rollback is synchronous but has async callers.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            service, ready = worker.submit(asyncio.run, _observe_launcher(saved)).result()
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError, TimeoutError) as error:
+        raise ValueError("Could not confirm whether this installation finished setup. Its files were kept.") from error
+    if _observed_status(saved, service, ready) != "unknown":
+        _record_completion(root, saved, locked=True)
+        raise ValueError("This installation finished setup and will not be rolled back. Its files were kept.")
 
 
 def _require_one_filesystem(path, mount):
@@ -803,6 +1040,34 @@ def _require_one_filesystem(path, mount):
             os.close(descriptor)
 
 
+@contextmanager
+def _directory_fd(name, expected, *, parent=None):
+    """Open a folder only while it is still the exact one that was validated."""
+    from .consumer_uninstall import _identity
+    descriptor = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        if expected is not None and _identity(os.fstat(descriptor)) != expected:
+            raise ValueError("A folder changed during rollback. The replacement was kept.")
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _remove_entry(parent, name, mount, expected=None):
+    """Delete through a pinned parent. A link is unlinked, never followed."""
+    from .consumer_uninstall import _identity, _mount
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if expected is None and not stat.S_ISDIR(info.st_mode):
+        os.unlink(name, dir_fd=parent)  # Shared hardlinks (package caches) stay intact.
+        return
+    with _directory_fd(name, expected or _identity(info), parent=parent) as descriptor:
+        if _mount(descriptor) != mount:
+            raise ValueError("The installation contains a mounted folder. Its files were kept.")
+        for child in os.listdir(descriptor):
+            _remove_entry(descriptor, child, mount)
+    os.rmdir(name, dir_fd=parent)
+
+
 def _teardown_fresh(root, saved):
     """Remove an unfinished new Linux installation. Caller holds the operation lock.
 
@@ -817,55 +1082,70 @@ def _teardown_fresh(root, saved):
             or saved.get("installCompleted")
             or saved.get("phase") not in {"preparing", "prepared", "waiting", "failed", "activating", "unknown"}):
         raise ValueError("Only an unfinished new installation can be rolled back. Its files were kept.")
-    _stamp(root)
     changed = "This folder no longer matches the new installation. Its files were kept."
     record = root / installation.RECORD
-    if os.path.lexists(record):
-        value = installation._read(record)
-        if value.get("root") != str(root) or "paths" in value or "adoption" in value:
-            raise ValueError(changed)
     home = root / "app"
-    if saved.get("home", str(home)) != str(home) or os.path.lexists(root / "wsl-startup.json"):
-        raise ValueError(changed)
-    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        mount = _mount(descriptor)
-    finally:
-        os.close(descriptor)
-    folders = [root / name for name in ("bootstrap", "bin", "app", "shared", "ownership", "workspace")
-               if os.path.lexists(root / name)]
-    for folder in folders:
-        _stamp(folder)  # Refuses a redirected or foreign folder.
-        if not folder.is_dir():
+
+    def validate():
+        """Check ownership, links and mounts; return the identities to delete."""
+        identity = _stamp(root)
+        if os.path.lexists(record):
+            value = installation._read(record)
+            if value.get("root") != str(root) or "paths" in value or "adoption" in value:
+                raise ValueError(changed)
+        if saved.get("home", str(home)) != str(home) or os.path.lexists(root / "wsl-startup.json"):
             raise ValueError(changed)
-        _require_one_filesystem(folder, mount)
-    _require_no_user_data(root)
+        with _directory_fd(root, identity) as descriptor:
+            mount = _mount(descriptor)
+        folders = {}
+        for name in ("bootstrap", "bin", "app", "shared", "ownership", "workspace"):
+            if os.path.lexists(root / name):
+                folders[name] = _stamp(root / name)  # Refuses a redirected or foreign folder.
+                if not (root / name).is_dir():
+                    raise ValueError(changed)
+                _require_one_filesystem(root / name, mount)
+        return identity, mount, folders
+
+    validated = validate()
+    _require_no_user_data(root, saved)
+    _require_unfinished(root, saved)
     try:
-        service = _fresh_service(root)
-        if service and discovery._manager(services.unit_path()) not in {"stopped", "absent"}:
-            services._systemctl("stop", services.UNIT_NAME, timeout=60)
+        registration = _fresh_service(root)
+        if registration:
+            path = services.unit_path()
+            if discovery._manager(path) not in {"stopped", "absent"}:
+                services._systemctl("stop", services.UNIT_NAME, timeout=60)
+                if discovery._manager(path) == "failed":
+                    services._systemctl("reset-failed", services.UNIT_NAME, timeout=30)
         with repair_lock(home) if home.is_dir() else nullcontext(), installation._install_lock(root):
             assert_no_processes(root / "bootstrap", home)
-            _require_no_user_data(root)  # Again, now that nothing can write.
-            if service:
-                services.uninstall(home)
-            # rmtree unlinks: it follows no symlink and leaves shared hardlinks
-            # (the runtime's package cache) intact.
-            for folder in folders:
-                shutil.rmtree(folder)
-            # The journal goes last, so an interrupted teardown can be repeated.
-            record.unlink(missing_ok=True)
-            (root / RECORD).unlink()
+            # Again, now that the service is stopped and the locks are held.
+            identity, mount, folders = validate()
+            if ((identity, mount, folders) != validated or read(root / RECORD) != saved
+                    or _fresh_service(root) != registration):
+                raise ValueError(changed)
+            _require_no_user_data(root, saved)
+            if registration:
+                services.uninstall(home, expected_registration_sha256=registration)
+            with _directory_fd(root, identity) as descriptor:
+                for name, witness in folders.items():
+                    _remove_entry(descriptor, name, mount, witness)
+                # The journal goes last, so an interrupted teardown can be repeated.
+                for name in (installation.RECORD, RECORD):
+                    with suppress(FileNotFoundError):
+                        os.unlink(name, dir_fd=descriptor)
     except subprocess.SubprocessError as error:
         raise RuntimeError("The background service could not be removed. Check it, then try again.") from error
-    for name in (".consumer-install.lock", ".consumer-setup-operation.lock"):
-        (root / name).unlink(missing_ok=True)
-    kept = sorted(path.name for path in root.iterdir())
+    with _directory_fd(root, identity) as descriptor:
+        for name in (".consumer-install.lock", ".consumer-setup-operation.lock"):
+            with suppress(FileNotFoundError):
+                os.unlink(name, dir_fd=descriptor)
+        kept = sorted(os.listdir(descriptor))
     if not kept:
-        root.rmdir()
+        root.rmdir()  # Only ever an empty folder.
     saved.update(phase="rolled-back", message="The unfinished installation was removed."
                  + (f" Other files in {root} were kept." if kept else ""))
-    return _result(saved, serviceRemoved=service, rootRemoved=not kept)
+    return _result(saved, serviceRemoved=bool(registration), rootRemoved=not kept)
 
 
 def rollback(operation):
@@ -895,7 +1175,7 @@ async def start(operation):
     with FileLock(root / ".consumer-setup-operation.lock", timeout=0, mode=0o600):
         root, saved = _handle(operation)
         if saved["phase"] not in {"installed", "ready"}:
-            return await observe(operation)
+            return await observe(operation, locked=True)
         current = installation.record(Path(saved["home"]))
         # Only a completed install reaches Start; its rollback authority ends here.
         saved.update(phase="starting", startup=True, installCompleted=True)
@@ -1131,6 +1411,10 @@ async def request(value):
         return await discover(value["destination"])
     if action == "prepare":
         return await prepare(value)
+    if action == "activate" and set(value) == {"schemaVersion", "action", "operation", "headless"}:
+        if type(value["headless"]) is not bool:
+            raise ValueError("The headless selection must be true or false.")
+        return await activate(value["operation"], headless=value["headless"])
     if action in {"activate", "observe", "rollback", "start"} and set(value) == {"schemaVersion", "action", "operation"}:
         if action == "rollback":
             return rollback(value["operation"])
