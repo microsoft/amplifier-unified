@@ -1005,10 +1005,12 @@ async def test_provider_count_diagnostics_reach_real_context_intelligence_captur
                      for _ in outcomes]
         assert transport_violations == [], transport_violations
         assert decisions[:3] == [None, None, None]
-        assert decisions[3] == {
+        decision = dict(decisions[3])
+        # provider-anthropic#162 adds this key; the locked host pin predates it.
+        assert decision.pop('context_window_tokens', LIMIT) == LIMIT
+        assert decision == {
             'estimated_input_tokens': 123 + 4096,
             'input_limit_tokens': LIMIT,
-            'context_window_tokens': LIMIT,
             'context_token_budget': 200_000,
             'max_output_tokens': 1000,
             'measurement': {
