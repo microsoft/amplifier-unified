@@ -2255,41 +2255,6 @@ class AppService:
                 409,
             )
 
-    def _validate_execution_session_id(self, args, *, workspace=None, managed=False):
-        exec_id = args.get('executionSessionId')
-        if exec_id is None:
-            return None
-        if args.get('externalAgentId') or args.get('externalAgentIds'):
-            raise ValueError('External chats bind their remote execution session automatically.')
-        from .session_files import validate_id
-        validate_id(exec_id)
-        if managed:
-            from .managed_deletion import shared_identity
-            if not shared_identity(exec_id):
-                raise ValueError('Use a valid execution session ID for a managed chat.')
-        from .conversation_participants import native_execution_id
-        for existing in self.state.get('sessions', ()):
-            if exec_id in {
-                existing.get('id'),
-                existing.get('runtimeSessionId'),
-                existing.get('nativeIdentity'),
-                native_execution_id(existing),
-            }:
-                raise ValueError('This execution session ID is already in use.')
-        if getattr(self, 'directory', None) is not None and self.directory.resolve(exec_id) is not None:
-            raise ValueError('This execution session ID is already in use.')
-        target_workspace = workspace
-        if target_workspace is None and not managed:
-            try:
-                target_workspace = self._session_destination(args)
-            except (ValueError, OSError):
-                target_workspace = None
-        if target_workspace and Path(target_workspace).is_dir():
-            from .host.storage import SessionStore
-            if (SessionStore.for_app(self.data_dir, target_workspace).directory(exec_id) / 'transcript.jsonl').exists():
-                raise ValueError('A saved native transcript already exists for this execution session ID.')
-        return exec_id
-
     def _new_session(self, args, *, new_root=False):
         from .shared_settings import read_settings
         workspace = self._session_destination(args)
@@ -2489,6 +2454,8 @@ class AppService:
         # retries on the same creation command behind its durable receipt, so a
         # conflicting retry cannot create a second folder during that interval.
         reservation = None
+        exec_reservation_token = object()
+        reserved_exec_id = (args or {}).get('executionSessionId') if action == 'session.create' else None
         if action == 'session.create':
             from .managed_chats import is_managed
             if not (command_id and self.db.execute('SELECT 1 FROM commands WHERE id=?', (command_id,)).fetchone()):
@@ -2507,9 +2474,12 @@ class AppService:
             if action in {'session.create', 'coordination.create', 'workspace.setup.reconcile'} and command_id:
                 lock = self._creation_locks.setdefault(command_id, asyncio.Lock())
                 async with lock:
-                    return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check)
-            return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check)
+                    return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check, _exec_reservation_token=exec_reservation_token)
+            return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check, _exec_reservation_token=exec_reservation_token)
         finally:
+            if reserved_exec_id and getattr(self, '_reserved_execution_ids', None):
+                if self._reserved_execution_ids.get(reserved_exec_id) is exec_reservation_token:
+                    self._reserved_execution_ids.pop(reserved_exec_id, None)
             self.worktrees.release_creation(reservation)
 
     def _reset_preference_records(self, manager, expected, command_id, operation, notification_settings, *, scope='preferences'):
@@ -2569,7 +2539,7 @@ class AppService:
         except Exception:
             logging.getLogger(__name__).warning('Transient suggestion cleanup after preference reset failed')
 
-    async def _dispatch(self, action, args=None, origin="ui", command_id=None, expected_revision=None, *, include_state=True, caller_session_id=None, admission_check=None):
+    async def _dispatch(self, action, args=None, origin="ui", command_id=None, expected_revision=None, *, include_state=True, caller_session_id=None, admission_check=None, _exec_reservation_token=None):
         args = dict(args or {})
         if action == 'conversation.send' and 'recoveryAllowance' in args:
             from .transition_allowance import valid_request
@@ -3440,10 +3410,9 @@ class AppService:
                     raise AppError('The app changed. Refresh its state and retry.', 409)
                 try:
                     selection(args.get('selection', {}))
-                    self._validate_execution_session_id(args, managed=managed_creation)
                     if managed_creation:
                         prepared_identity = creation_identity(self.data_dir, args, command_id)
-                    prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity)
+                    prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity, reserved_token=_exec_reservation_token)
                 except ValueError as exc:
                     raise AppError(str(exc), 409) from None
                 if args.get('select', True):
@@ -3452,6 +3421,12 @@ class AppService:
                         prepared_draft_id = self.clients.attachment_draft_id()
                         if args.get('expectedDraftId', prepared_draft_id) != prepared_draft_id:
                             raise AppError('The original new-chat draft changed. Nothing was sent.', 409)
+                if args.get('executionSessionId') and _exec_reservation_token is not None:
+                    reserved_map = getattr(self, '_reserved_execution_ids', None)
+                    if reserved_map is None:
+                        reserved_map = {}
+                        self._reserved_execution_ids = reserved_map
+                    reserved_map[args['executionSessionId']] = _exec_reservation_token
             # Opening/editing a draft never creates directories. First submit
             # creates only its explicit path, away from the event loop and lock.
             if managed_creation:
@@ -4085,8 +4060,7 @@ class AppService:
                     raise AppError('Choose a workspace folder before starting this chat.')
                 from .session_creation import prepare, apply
                 try:
-                    self._validate_execution_session_id(args, workspace=prepared_workspace, managed=managed_creation)
-                    inherited = prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity)
+                    inherited = prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity, reserved_token=_exec_reservation_token)
                     session = self._new_session({**args, 'workspace': prepared_workspace} if prepared_workspace else args,
                                                 new_root=True)
                     if args.get('id') or prepared_identity: session['id'] = args.get('id') or prepared_identity
@@ -4424,12 +4398,10 @@ class AppService:
                 # loop-live checkpoints before publishing idle. Fork that full
                 # context (including tool receipts), never reconstruct a running
                 # session from the visible assistant bubbles alone.
-                from .conversation_participants import native_execution_id
                 from .session_store import fork_session
                 media_origins = {} if source.get('nativeProject') else None
                 try:
-                    target_exec_id = native_execution_id(session, include_native_identity=False) or session["id"]
-                    session.update(fork_session(self.data_dir,source,target_exec_id,turn=args.get("turn"),after_message_id=args.get('afterMessageId'),
+                    session.update(fork_session(self.data_dir,source,session["id"],turn=args.get("turn"),after_message_id=args.get('afterMessageId'),
                                                 recovery=action == "session.recover", media_origins=media_origins))
                 except ValueError as exc:
                     raise AppError(str(exc),409) from exc

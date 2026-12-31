@@ -494,22 +494,76 @@ def template(service, source):
                     'selection': public_config(selection), 'configurationHash': fingerprint(config)}
 
 
-def prepare(service, args, origin, caller_session_id, *, prepared_identity=None):
+def _require_fresh_identity(
+    service,
+    identity,
+    *,
+    workspace=None,
+    label='conversation',
+    reserved_token=None,
+):
+    """Ensure a newly supplied conversation or execution ID is a fresh canonical UUID."""
+    from .managed_deletion import removed
+    if removed(service.db, identity, workspace):
+        if label == 'conversation':
+            raise ValueError('This conversation was permanently deleted. Start a new chat instead.')
+        raise ValueError('This execution session ID was permanently deleted. Choose a new ID instead.')
+    if not identity:
+        return
+    try:
+        canonical = isinstance(identity, str) and str(uuid.UUID(identity)) == identity
+    except ValueError:
+        canonical = False
+    if not canonical:
+        if label == 'conversation':
+            raise ValueError('Use a canonical UUID for a new conversation')
+        raise ValueError('Use a canonical UUID for executionSessionId')
+    reserved = getattr(service, '_reserved_execution_ids', None)
+    if isinstance(reserved, dict) and identity in reserved and reserved[identity] is not reserved_token:
+        raise ValueError('This execution session ID is already in use.')
+    from .session_files import amplifier_home
+    native_exists = any((amplifier_home() / 'projects').glob('*/sessions/' + identity))
+    resident_exists = any(
+        identity in {
+            row.get('id'),
+            row.get('runtimeSessionId'),
+            row.get('nativeIdentity'),
+            native_execution_id(row),
+        }
+        for row in service.state['sessions']
+    )
+    directory_exists = getattr(service, 'directory', None) is not None and service.directory.contains(identity)
+    if native_exists or (service.data_dir / 'sessions' / identity).exists() or resident_exists or directory_exists:
+        if label == 'conversation':
+            raise ValueError('This conversation identity already exists; reuse the original creation command receipt')
+        raise ValueError('This execution session ID is already in use.')
+
+
+def prepare(service, args, origin, caller_session_id, *, prepared_identity=None, reserved_token=None):
     from .collaboration import CREATION
     if creation := CREATION.get():
         receipt = service.collaboration.receipt(creation[4]['requestId'])
         if reason := service.collaboration.creation_guard(receipt):
             raise ValueError(reason)
     identity = args.get('id') or prepared_identity
-    from .managed_deletion import removed
-    if removed(service.db, identity, args.get('workspace')):
-        raise ValueError('This conversation was permanently deleted. Start a new chat instead.')
-    if identity:
-        if str(uuid.UUID(identity)) != identity: raise ValueError('Use a canonical UUID for a new conversation')
-        from .session_files import amplifier_home
-        native_exists = any((amplifier_home() / 'projects').glob('*/sessions/' + identity))
-        if native_exists or (service.data_dir / 'sessions' / identity).exists() or any(row['id'] == identity for row in service.state['sessions']) or (getattr(service, 'directory', None) is not None and service.directory.contains(identity)):
-            raise ValueError('This conversation identity already exists; reuse the original creation command receipt')
+    _require_fresh_identity(
+        service,
+        identity,
+        workspace=args.get('workspace'),
+        label='conversation',
+        reserved_token=reserved_token,
+    )
+    exec_id = args.get('executionSessionId')
+    if exec_id is not None:
+        if args.get('externalAgentId') or args.get('externalAgentIds'):
+            raise ValueError('External chats bind their remote execution session automatically.')
+        _require_fresh_identity(
+            service,
+            exec_id,
+            workspace=args.get('workspace'),
+            label='execution',
+            reserved_token=reserved_token,
+        )
     if any(row.get('_deleting') and not row.get('_deleting_preserve_workspace') and row.get('workspace') == args.get('workspace') for row in service.state['sessions']):
         raise ValueError('This chat folder is being deleted. Start a new chat instead.')
     scheduled = args.get('scheduledRun')

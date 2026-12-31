@@ -1089,8 +1089,7 @@ class HistoryDirectory:
         """Changed legacy name writes may reset revisions; re-read only conflicts."""
         from .conversation_participants import native_execution_id
         from .naming import has_native_metadata
-        from .session_identity import project
-        residents = {(project(row), native_execution_id(row, prefer_native_identity=True) or row['id']): row
+        residents = {(row.get('nativeProject'), native_execution_id(row, prefer_native_identity=True) or row['id']): row
                      for row in state.get('sessions', ()) if has_native_metadata(row)}
         pending = []
         for native in rows:
