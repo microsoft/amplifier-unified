@@ -33,12 +33,22 @@ def _unavailable_provider_ids(providers):
 
 def role_provider(providers, name):
     """Match a role target against mounted provider instances, including custom instance names."""
-    available = {key: value for key, value in providers.items() if not _is_unavailable(value)}
-    if name in available:
-        return name, available[name]
+    if name in providers:
+        if _is_unavailable(providers[name]):
+            raise ValueError('The selected naming provider is unavailable.')
+        return name, providers[name]
     if not isinstance(name, str) or not name.strip():
         raise ValueError('Naming role must identify a mounted provider instance.')
     target = name.strip().lower()
+    for key, value in providers.items():
+        key_lower = str(key).lower()
+        inst_id = getattr(value, 'instance_id', None)
+        inst_lower = str(inst_id).lower() if isinstance(inst_id, str) and inst_id else ''
+        if inst_id == name or target in {key_lower, inst_lower}:
+            if _is_unavailable(value):
+                raise ValueError('The selected naming provider is unavailable.')
+            return key, value
+    available = {key: value for key, value in providers.items() if not _is_unavailable(value)}
     bare = target.removeprefix('provider-')
     matches = []
     for index, (key, value) in enumerate(available.items()):

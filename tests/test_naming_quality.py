@@ -866,3 +866,77 @@ async def test_role_naming_skips_unavailable_candidate_and_uses_healthy_role_can
         assert calls[0][0].model == 'claude-haiku'
     finally:
         await namer.close()
+
+
+def test_role_provider_does_not_substitute_sibling_when_exact_instance_is_unavailable():
+    from types import SimpleNamespace
+    from amplifier_web.host.naming_provider import role_provider
+    from amplifier_web.provider_isolation import ProviderIsolation, UnavailableProvider
+
+    openai_spec = {'module': 'provider-openai', 'instance_id': 'openai', 'config': {'priority': 1}}
+    unavailable_openai = UnavailableProvider(
+        openai_spec, ProviderIsolation().record(openai_spec, 'provider_preparation_failed')
+    )
+    sibling_openai = SimpleNamespace(name='openai', module='provider-openai', priority=10)
+    providers = {'openai': unavailable_openai, 'openai-other': sibling_openai}
+
+    with pytest.raises(ValueError, match='unavailable'):
+        role_provider(providers, 'openai')
+    with pytest.raises(ValueError, match='unavailable'):
+        role_provider(providers, 'OpenAI')
+
+
+async def test_role_naming_advances_past_unavailable_exact_instance_instead_of_sibling_alias(native_home, community):
+    from types import SimpleNamespace
+    from amplifier_core import HookResult
+    from amplifier_web.provider_isolation import ProviderIsolation, UnavailableProvider
+
+    host = await mounted(community, native_home, 'role-no-sibling-hijack', count=0)
+    openai_spec = {'module': 'provider-openai', 'instance_id': 'openai', 'config': {'priority': 1}}
+    unavailable_openai = UnavailableProvider(
+        openai_spec, ProviderIsolation().record(openai_spec, 'provider_preparation_failed')
+    )
+    sibling_calls = []
+
+    class SiblingOpenAI:
+        name = 'openai'
+        module = 'provider-openai'
+        priority = 5
+
+        async def complete(self, request, **kwargs):
+            sibling_calls.append(request)
+            raise AssertionError('Sibling OpenAI instance must not be substituted for unavailable exact instance')
+
+    providers = {
+        'openai': unavailable_openai,
+        'openai-other': SiblingOpenAI(),
+        'anthropic': host.provider,
+    }
+    original_get = host.co.get
+    host.co.get = lambda key: providers if key == 'providers' else original_get(key)
+    calls = recorder(host, [{'action': 'set', 'name': 'Anthropic candidate used'}])
+    host.co.config['hooks'] = [{'module': 'hooks-session-naming', 'config': {'model_role': 'fast'}}]
+
+    async def handler(event, data):
+        return HookResult()
+
+    host.co.hooks.register('prompt:complete', handler, name='session-naming')
+    host.co.hooks.register('session:end', handler, name='session-naming-drain')
+
+    class Resolver:
+        async def resolve(self, role):
+            return [
+                SimpleNamespace(provider='openai', model='gpt-5-mini'),
+                SimpleNamespace(provider='anthropic', model='claude-haiku'),
+            ]
+
+    host.co.register_capability('model_role_resolver', Resolver())
+    namer = LiveSessionNaming(host.co, native_home / 'app', lambda _: None)
+    try:
+        result = await namer.suggest()
+        assert result['name'] == 'Anthropic candidate used'
+        assert not sibling_calls
+        assert len(calls) == 1
+        assert calls[0][0].model == 'claude-haiku'
+    finally:
+        await namer.close()
