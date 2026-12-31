@@ -767,8 +767,8 @@ def inspect_session(home, session):
     # An explicit cleared report must win over an older native diagnostic.
     report['moduleFailures'] = read_failures(current if (current / 'module-load-failures.json').exists() else directory)
     if session.get('failure') or session.get('error'):
-        from .external_conversation import is_external
-        if not session.get('failure') and is_external(session):
+        from .participant_capabilities import capabilities_for
+        if not session.get('failure') and not capabilities_for(session).native_runtime:
             report['failure'] = {
                 'category': 'external_agent',
                 'errorType': 'ExternalAgentError',

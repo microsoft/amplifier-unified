@@ -84,12 +84,18 @@ def materialize(service, session, item, captured, *, manual=False):
         delivery={'status': 'sending'}, interruptionRevision=session.get('interruptionRevision', 0),
         **({'queuedTurnOnly': True} if not manual else {}))
     promote_human_post(session, message, post)
-    if not manual:
-        from .execution import ensure_turn
-        ensure_turn(session, identity, item['text'])
-    service._activity(session, 'processing', 'Preparing your message',
-                      reset=session['status'] not in {'working', 'starting'})
-    session['status'] = 'working'
+    adapter = service.adapter_for(session)
+    if adapter.shared:
+        mention = item.get('recipientAgentId')
+        adapter.prepare_send(session, message, {'recipientAgentId': mention} if mention else {})
+        adapter.admit_send(session, message, item['text'], identity)
+    else:
+        if not manual:
+            from .execution import ensure_turn
+            ensure_turn(session, identity, item['text'])
+        service._activity(session, 'processing', 'Preparing your message',
+                          reset=session['status'] not in {'working', 'starting'})
+        session['status'] = 'working'
     snapshot = copy.deepcopy(session)
     # The native owner admits manual Send now into active work with its mounted
     # settings. If idle, ordinary preparation uses this input's queued choices;

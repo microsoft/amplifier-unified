@@ -4748,7 +4748,7 @@ class AppService:
                     instruction += "\nRequested worker bundle: " + args["bundle"]
                 input_id = command_id or str(uuid.uuid4())
                 self._message(session, "user", text, "worker request", inputId=input_id)
-                session["status"] = "working"
+                self._set_native_status(session, "working")
                 ensure_turn(session,input_id,text)
                 from .cold_display import cold_snapshot
                 pending.append((self._send, (cold_snapshot(session), instruction, input_id)))
@@ -6009,13 +6009,28 @@ class AppService:
             receipt['navigationPost'] = copy.deepcopy(message['navigationPost'])
             self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(receipt), message['inputId']))
 
+    def _native_status(self, session):
+        from .conversation_participants import is_mixed_conversation, native_participant
+        if is_mixed_conversation(session):
+            native = native_participant(session)
+            return native['status'] if native is not None else 'idle'
+        return session.get('status', 'idle')
+
+    def _set_native_status(self, session, status):
+        from .conversation_participants import is_mixed_conversation, set_native_participant_status
+        if is_mixed_conversation(session):
+            set_native_participant_status(session, status)
+            self.external_conversations.shared._status(session)
+        else:
+            session['status'] = status
+
     async def _send(self, session, text, input_id, previous_activity=None, preserve_draft=False, retry=False, known_undelivered=False):
         return await self.adapter_for(session).send(
             session, text, input_id, previous_activity=previous_activity,
             preserve_draft=preserve_draft, retry=retry, known_undelivered=known_undelivered,
         )
 
-    async def _send_native(self, session, text, input_id, previous_activity=None, preserve_draft=False, retry=False, known_undelivered=False):
+    async def _send_native(self, session, text, input_id, previous_activity=None, preserve_draft=False, retry=False, known_undelivered=False, *, runtime_text=None):
         if not self.runtime:
             raise AppError("The Amplifier runtime is unavailable.")
         from .message_delivery import find_message, receipt_delivery
@@ -6157,7 +6172,8 @@ class AppService:
                     self.handoffs.input_guard(sid, input_id)
             admission = ({'admission_check': admission_check}
                          if isinstance(runtime, RuntimeManager) or original.get('handoffOrigin') else {})
-            send_result = await sender(session, text, input_id, self.on_runtime_event, **admission)
+            prompt_text = runtime_text if runtime_text is not None else text
+            send_result = await sender(session, prompt_text, input_id, self.on_runtime_event, **admission)
         except UpdateDeferred:
             if retry:
                 raise
@@ -6241,13 +6257,23 @@ class AppService:
                     self._clear_sent_draft(current, rejected, text, preserve_draft)
                     self._publish_changes(sessions={session['id']}, globals={'view'})
                     return {'accepted': True, 'delivery': 'accepted', 'duplicate': True}
-                self._post_disposition(current, rejected, 'rejected')
-                current["messages"] = [
-                    row for row in current["messages"] if row.get("inputId") != input_id
-                ]
-                if not (rejected or {}).get('navigationPost') and previous_activity is not None and current.get('recentActivityAt') == session.get('recentActivityAt'):
-                    current['recentActivityAt'] = previous_activity
-                    current.pop('navigationActivityPending', None)
+                from .conversation_participants import is_mixed_conversation
+                mixed_broadcast = (
+                    is_mixed_conversation(current)
+                    and rejected is not None
+                    and 'roomSequence' in rejected
+                    and rejected.get('recipientAgentId') is None
+                )
+                if mixed_broadcast:
+                    self._delivery(current, input_id, 'failed')
+                else:
+                    self._post_disposition(current, rejected, 'rejected')
+                    current["messages"] = [
+                        row for row in current["messages"] if row.get("inputId") != input_id
+                    ]
+                    if not (rejected or {}).get('navigationPost') and previous_activity is not None and current.get('recentActivityAt') == session.get('recentActivityAt'):
+                        current['recentActivityAt'] = previous_activity
+                        current.pop('navigationActivityPending', None)
                 execution = current.get("execution", {})
                 execution["turns"] = [
                     row for row in execution.get("turns", []) if row.get("id") != input_id
@@ -6258,6 +6284,8 @@ class AppService:
                     )
                 from .session_ownership import blocked
                 blocked(current, exc.owner)
+                if is_mixed_conversation(current):
+                    self._set_native_status(current, 'idle')
                 self.db.execute("UPDATE commands SET receipt=? WHERE id=?", (
                     json.dumps({"accepted": False, "error": str(exc), "status": 409, "code": "session_busy",
                                 'sessionId': current['id'], 'inputId': input_id,
@@ -6269,7 +6297,7 @@ class AppService:
             async with self.lock:
                 current = self._session(session['id'], hydrate=False)
                 self._delivery(current, input_id, 'unknown')
-                needs_error = current['status'] != 'error'
+                needs_error = self._native_status(current) != 'error'
                 self._publish_changes(sessions={session['id']}, globals={'view'})
             if needs_error:
                 await self.on_runtime_event('runtime.error', {
@@ -6450,6 +6478,13 @@ class AppService:
 
     async def _stop(self, sid, boundary=None, current=None):
         if current is not None and not current():
+            try:
+                session = self._session(sid, hydrate=False)
+            except AppError:
+                return
+            if self.adapter_for(session).shared:
+                rev = boundary.get('interruptionRevision') if isinstance(boundary, dict) else None
+                await self.external_conversations.stop(sid, interruption_revision=rev)
             return
         return await self.adapter_for(self._session(sid, hydrate=False)).stop(sid, boundary=boundary, current=current)
 
@@ -6470,7 +6505,7 @@ class AppService:
             **({'stopBoundary': boundary} if boundary is not None else {})}, current)
         # Once the exact Stop has settled, ordinary queued input can be examined
         # by the existing stopped-recipient guard, never admitted to unstick it.
-        if (current is None or current()) and self._session(sid, hydrate=False)['status'] == 'stopped':
+        if (current is None or current()) and self._native_status(self._session(sid, hydrate=False)) == 'stopped':
             await self.collaboration.drain(sid)
 
     async def record_voice_usage(self,session_id,call_id,response_id,model,usage,phase='completed', *, transfer_id=None):
@@ -6923,7 +6958,7 @@ class AppService:
                         # Preparation and cleanup of an unadmitted worker belong to its attempt.
                         return
                 if (payload.get('event') in {'session.ready', 'session.idle'}
-                        and session.get('status') in {'stopped', 'interrupted', 'error', 'paused', 'pausing', 'resuming'}):
+                        and self._native_status(session) in {'stopped', 'interrupted', 'error', 'paused', 'pausing', 'resuming'}):
                     # A new worker emits both events when it boots an old session.
                     # Only an admitted input or generation can start another turn.
                     return
@@ -6931,26 +6966,21 @@ class AppService:
                 # recorded a terminal error. That report is not evidence that the
                 # failed turn recovered, and must not relabel its execution as
                 # completed.
-                if status in {"idle", "stopped"} and session.get("status") == "error" and session.get("error"):
+                if status in {"idle", "stopped"} and self._native_status(session) == "error" and session.get("error"):
                     return
-                from .conversation_participants import is_mixed_conversation, set_native_participant_status
-                if is_mixed_conversation(session):
-                    set_native_participant_status(session, status)
-                    self.external_conversations.shared._status(session)
-                else:
-                    session["status"] = status
+                self._set_native_status(session, status)
                 if status in {"starting", "ready"}:
                     session.pop("diagnosticReceipt", None)
                     if isinstance(session.get("health"), dict):
                         session["health"].pop("diagnosticReceipt", None)
-                if session["status"] == "idle":
+                if status == "idle":
                     self.schedules.idle(session)
                     self.recall.personalization.idle(session)
                     self._task(self.collaboration.drain(session["id"]))
                 # A successfully initialized session supersedes its old startup
                 # failure. Idle/stopped alone do not prove recovery (providers
                 # may report an error immediately before becoming idle).
-                if session["status"] == "ready":
+                if status == "ready":
                     from .session_health import current_terminal_failure
                     retained_failure = current_terminal_failure(session)
                     startup_recovered = (session.get('failure', {}).get('category') == 'worker_startup'
@@ -6969,17 +6999,18 @@ class AppService:
                     # retained guarded input; readiness never manufactures work.
                     self._task(self.collaboration.drain(session["id"]))
                 labels = {"starting": "Preparing your Amplifier session…", "working": "Waiting for the model response…", "ready": "Ready to work", "idle": "Ready", "stopped": "Stopped", "stopping": "Stopping work…"}
-                activity = self._activity(session, payload.get("phase", session["status"]), payload.get("detail") or labels.get(session["status"], session["status"]))
-                if session["status"] in {"idle", "stopped"}:
+                activity = self._activity(session, payload.get("phase", status), payload.get("detail") or labels.get(status, status))
+                if status in {"idle", "stopped"}:
                     settle_stream(session)
                     activity["activeTools"] = []
-                    finish_execution(session,"completed" if session["status"]=="idle" else "stopped")
-                    if session.get("configurationPending") and session["status"]=="idle":self._task(self.refresh_configuration(session["id"]))
+                    finish_execution(session, "completed" if status == "idle" else "stopped")
+                    if session.get("configurationPending") and status == "idle":
+                        self._task(self.refresh_configuration(session["id"]))
                 elif activity["activeTools"] and not payload.get("detail"):
                     activity.update({"phase": "tools", "label": "Running tools"})
                 if payload.get("phase") or payload.get("detail"):
                     session["progress"] = {key: payload[key] for key in ("phase", "detail", "elapsedSeconds") if key in payload}
-                elif session["status"] != "starting":
+                elif status != "starting":
                     session.pop("progress", None)
                 if payload.get("report"):
                     from .conversation_models import accept_report
@@ -7007,11 +7038,10 @@ class AppService:
                     # generation records independent of the Stop failure.
                     event['scope'] = 'runtime'
                     from .message_delivery import execution_boundary
-                    if (session.get('status') == 'stopping' and session.get('lastInterruption')
-                            and (stop_guard is not None
-                                 or payload.get('stopBoundary') == execution_boundary(session))):
+                    if (self._native_status(session) == 'stopping' or session.get('status') == 'stopping') and session.get('lastInterruption') and (
+                            stop_guard is not None or payload.get('stopBoundary') == execution_boundary(session)):
                         session['lastInterruption']['outcome'] = 'unconfirmed'
-                        session['status'] = 'error'
+                        self._set_native_status(session, 'error')
                         session['error'] = 'Stop could not be confirmed. Inspect the runtime details before continuing.'
                         session.pop('health', None)
                         self._activity(session, 'error', session['error'])
@@ -7021,10 +7051,10 @@ class AppService:
                     event['scope'] = 'runtime'
                     from .session_health import latest_root_event
                     latest = latest_root_event(session)
-                    if (session.get('status') not in {'stopped', 'stopping'}
+                    if (self._native_status(session) not in {'stopped', 'stopping'}
                             and latest.get('event') == 'generation.finished'
                             and event.get('generationId') == latest.get('generation_id')):
-                        session['status'] = 'idle'
+                        self._set_native_status(session, 'idle')
                         self._activity(session, 'idle', 'Response saved; runtime details are available.')
                     session.pop('health', None)
                     self._publish(session_ids={session['id']}, record_only=True)
@@ -7036,12 +7066,7 @@ class AppService:
                         return
                     session['failure'] = enriched
                 settle_stream(session)
-                from .conversation_participants import is_mixed_conversation, set_native_participant_status
-                if is_mixed_conversation(session):
-                    set_native_participant_status(session, 'error')
-                    self.external_conversations.shared._status(session)
-                else:
-                    session["status"] = "error"
+                self._set_native_status(session, 'error')
                 finish_execution(session,"error")
                 session["errorAt"] = time.time()
                 from .worker_diagnostics import receipt_path
@@ -7408,16 +7433,17 @@ class AppService:
                     session.pop(key, None)
             if (kind == 'runtime.generation' and root_generation and current_generation
                     and payload.get('event') == 'generation.failed'
-                    and session.get('status') not in {'stopped', 'stopping'}):
+                    and self._native_status(session) not in {'stopped', 'stopping'}):
                 from .session_health import current_terminal_failure
                 if current_terminal_failure(session):
                     # A confirmed failed root stays failed when its worker
                     # closes. Closure cannot erase the bound cause or make a
                     # later diagnostic supplement look like a user Stop.
                     failure = session['failure']
-                    session.update(status='error', errorType=failure.get('errorType'),
+                    session.update(errorType=failure.get('errorType'),
                                    errorAt=failure['recordedAt'],
                                    error=failure['summary'] + ' ' + failure['guidance'])
+                    self._set_native_status(session, 'error')
             from .conversation_steering import observe as observe_steering
             if kind != 'runtime.ended' or ended_foreground:
                 observe_steering(self, session, kind, payload)

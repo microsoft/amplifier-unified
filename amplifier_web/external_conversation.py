@@ -407,8 +407,6 @@ class ExternalConversations:
             sources[row['id']] = binding
         conv_id = str(uuid.uuid4())
         exec_id = execution_session_id or str(uuid.uuid4())
-        if exec_id == conv_id and execution_session_id is None:
-            exec_id = str(uuid.uuid4())
         now = time.time()
         from .naming import PLACEHOLDERS
         explicit_title = bool(args.get('title') and args['title'] not in PLACEHOLDERS)
@@ -1282,13 +1280,13 @@ class ExternalConversations:
             settle_activity(session)
             self.service._publish_changes(sessions={sid})
 
-    async def stop(self, sid):
+    async def stop(self, sid, *, interruption_revision=None):
         async with self.service.lock:
             session = self.service._session(sid)
             self.approvals.expire(session, resolve=False)
             self.service._publish_changes(sessions={sid})
         if is_shared(self.service._session(sid)):
-            return await self.shared.stop(sid)
+            return await self.shared.stop(sid, interruption_revision=interruption_revision)
         turn = self.turns.get(sid)
         if turn is None:
             async with self.service.lock:

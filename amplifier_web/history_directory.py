@@ -1099,7 +1099,8 @@ class HistoryDirectory:
             observations.extend(self.db.execute(
                 'SELECT name_revision,name_policy_revision,title FROM history_local_rows l '
                 'WHERE l.native_project=? AND l.native_id=? '
-                "AND CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent') END IS NULL",
+                "AND (CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent') END IS NULL "
+                "OR CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent.capabilities.nativeControls') END = 1)",
                 key))
             expected = {tuple(value) for value in observations if native.get('nameRevision', 0) < value[0]
                         or native.get('namePolicyRevision', 0) < value[1]}
@@ -1193,7 +1194,8 @@ class HistoryDirectory:
             "    AND COALESCE(l.title_source,'') = 'manual'"
             '    AND COALESCE(l.auto_name, 1) = 0'
             '  ) '
-            "  AND CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent') END IS NULL",
+            "  AND (CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent') END IS NULL "
+            "  OR CASE WHEN json_valid(l.summary) THEN json_extract(l.summary, '$.externalAgent.capabilities.nativeControls') END = 1)",
             (self._native_namespace,),
         ).fetchall()
         if not rows:

@@ -372,23 +372,48 @@ class MixedRoomAdapter(NativeLoopAdapter):
             self.service.external_conversations.admit(session, message)
 
     def prepare_stop(self, session: dict[str, Any]) -> None:
-        from .conversation_participants import set_native_participant_status
-        from .external_queue import clear
-        clear(self.service, session)
+        from .conversation_participants import native_participant, set_native_participant_status
         self.service.external_returns.cancel_pending_on_stop(session)
-        set_native_participant_status(session, 'stopping')
+        native = native_participant(session)
+        if native is not None and native['status'] in {'starting', 'working', 'running'}:
+            set_native_participant_status(session, 'stopping')
         session['status'] = 'stopping'
 
-    async def _mark_native_send_error(self, sid: str) -> None:
-        from .conversation_participants import set_native_participant_status
+    async def _record_broadcast_native_failure(
+        self, sid: str, input_id: str, exc: Exception,
+    ) -> dict[str, Any]:
+        import json as _json
+        from .runtime import RuntimeOperationPending
+        outcome = {
+            'status': 'unknown' if isinstance(exc, RuntimeOperationPending) else 'failed',
+            'code': exc.code if isinstance(exc, AppError) and exc.code else None,
+            'error': str(exc) if isinstance(exc, AppError) else 'Local Amplifier delivery could not be confirmed.',
+        }
         async with self.service.lock:
             try:
-                current = self.service._session(sid, hydrate=False)
-                set_native_participant_status(current, 'error')
-                self.service.external_conversations.shared._status(current)
+                cur = self.service._session(sid, hydrate=False)
+                msg = next(
+                    (row for row in reversed(cur.get('messages', []))
+                     if row.get('inputId') == input_id and row.get('role') == 'user'),
+                    None,
+                )
+                if msg is not None:
+                    msg['nativeDelivery'] = outcome
+                row = self.service.db.execute('SELECT receipt FROM commands WHERE id=?', (input_id,)).fetchone()
+                if row:
+                    try:
+                        saved = _json.loads(row[0])
+                    except (TypeError, ValueError):
+                        saved = None
+                    if isinstance(saved, dict):
+                        saved.update(accepted=True, delivery=outcome['status'], nativeDelivery=outcome)
+                        self.service.db.execute(
+                            'UPDATE commands SET receipt=? WHERE id=?', (_json.dumps(saved), input_id),
+                        )
                 self.service._publish_changes(sessions={sid})
             except AppError:
                 pass
+        return outcome
 
     async def send(
         self,
@@ -407,54 +432,60 @@ class MixedRoomAdapter(NativeLoopAdapter):
             message = next(
                 (row for row in reversed(current.get('messages', []))
                  if row.get('inputId') == input_id and row.get('role') == 'user'),
-                {},
+                None,
             )
-            mention = message.get('recipientAgentId')
+            # Non-room native inputs (question.answer, worker.spawn, etc.) never carry
+            # roomSequence and route exclusively to the local native runtime.
+            is_room_post = isinstance(message, dict) and 'roomSequence' in message
+            mention = message.get('recipientAgentId') if is_room_post else LOCAL_PARTICIPANT_ID
             run_native = mention in {None, LOCAL_PARTICIPANT_ID}
-            native_text = mixed_native_prompt(current, text, input_id) if run_native else text
-        run_external = mention != LOCAL_PARTICIPANT_ID
-        native_kw = {'retry': retry, 'known_undelivered': known_undelivered}
+            native_text = mixed_native_prompt(current, text, input_id) if (is_room_post and run_native) else text
+        run_external = is_room_post and mention != LOCAL_PARTICIPANT_ID
+        native_kw = {
+            'retry': retry,
+            'known_undelivered': known_undelivered,
+            'runtime_text': native_text if native_text != text else None,
+        }
         if not run_native:
             return await self.service.external_conversations.shared.send(session, input_id, preserve_draft)
         if not run_external:
-            try:
-                return await self.service._send_native(
-                    session, native_text, input_id, previous_activity, preserve_draft, **native_kw,
-                )
-            except BaseException:
-                await self._mark_native_send_error(session['id'])
-                raise
+            return await self.service._send_native(
+                session, text, input_id, previous_activity, preserve_draft, **native_kw,
+            )
         native_res, ext_res = await asyncio.gather(
-            self.service._send_native(
-                session, native_text, input_id, previous_activity, preserve_draft, **native_kw,
-            ),
+            self.service._send_native(session, text, input_id, previous_activity, preserve_draft, **native_kw),
             self.service.external_conversations.shared.send(session, input_id, preserve_draft),
             return_exceptions=True,
         )
-        if isinstance(native_res, BaseException):
-            await self._mark_native_send_error(session['id'])
-            if isinstance(ext_res, dict):
-                return {**ext_res, 'nativeError': str(native_res)}
+        if isinstance(native_res, asyncio.CancelledError):
             raise native_res
-        if isinstance(ext_res, BaseException):
+        if isinstance(ext_res, asyncio.CancelledError):
+            raise ext_res
+        if isinstance(native_res, Exception):
+            if isinstance(ext_res, Exception):
+                raise native_res
+            outcome = await self._record_broadcast_native_failure(session['id'], input_id, native_res)
+            if isinstance(ext_res, dict):
+                return {**ext_res, 'delivery': outcome['status'], 'nativeDelivery': outcome}
+            raise native_res
+        if isinstance(ext_res, Exception):
             raise ext_res
         return {**ext_res, 'nativeDelivery': native_res} if isinstance(ext_res, dict) else native_res
 
     async def stop(self, sid: str, *, boundary: Any = None, current: Any = None) -> Any:
-        from .conversation_participants import set_native_participant_status
+        interruption_revision = boundary.get('interruptionRevision') if isinstance(boundary, dict) else None
         results = await asyncio.gather(
             self.service._stop_native(sid, boundary=boundary, current=current),
-            self.service.external_conversations.stop(sid),
+            self.service.external_conversations.stop(sid, interruption_revision=interruption_revision),
             return_exceptions=True,
         )
-        async with self.service.lock:
-            try:
-                session = self.service._session(sid, hydrate=False)
-                set_native_participant_status(session, 'idle')
-                self.service.external_conversations.shared._status(session)
-                self.service._publish_changes(sessions={sid})
-            except AppError:
-                pass
+        if isinstance(results[0], Exception) and (current is None or current()):
+            from .conversation_participants import set_native_participant_status
+            async with self.service.lock:
+                try:
+                    set_native_participant_status(self.service._session(sid, hydrate=False), 'stopping')
+                except AppError:
+                    pass
         for outcome in results:
             if isinstance(outcome, BaseException):
                 raise outcome
@@ -469,9 +500,24 @@ class MixedRoomAdapter(NativeLoopAdapter):
                  if row.get('inputId') == input_id and row.get('role') == 'user'),
                 None,
             )
-            if message is not None and message.get('recipientAgentId') != LOCAL_PARTICIPANT_ID:
-                return self.service.external_conversations.shared.delivery(session, input_id)
-        return await self.service._check_native_delivery(sid, input_id)
+            is_room_post = isinstance(message, dict) and 'roomSequence' in message
+            mention = message.get('recipientAgentId') if is_room_post else LOCAL_PARTICIPANT_ID
+            external_delivery = (
+                self.service.external_conversations.shared.delivery(session, input_id)
+                if is_room_post and mention != LOCAL_PARTICIPANT_ID else None
+            )
+        if not is_room_post or mention == LOCAL_PARTICIPANT_ID:
+            return await self.service._check_native_delivery(sid, input_id)
+        if mention is not None:
+            return external_delivery
+        native_delivery = await self.service._check_native_delivery(sid, input_id)
+        if isinstance(external_delivery, dict):
+            combined = {**external_delivery, 'nativeDelivery': native_delivery}
+            native_status = native_delivery.get('delivery') if isinstance(native_delivery, dict) else None
+            if native_status in {'failed', 'unknown', 'sending'}:
+                combined['delivery'] = native_status
+            return combined
+        return native_delivery
 
 
 def adapter_for(service: Any, session: dict[str, Any] | None) -> ParticipantAdapter:
