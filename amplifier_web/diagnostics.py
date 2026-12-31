@@ -342,12 +342,13 @@ class Diagnostics:
                 retention_changed=self._retention_key!=retention_key
             if run_retention or db.total_changes>0 or retention_changed:
                 cutoff=time.time()-cfg['retentionDays']*86400
-                # Single-statement atomic age + ascending-excess trim avoids both the
-                # descending OFFSET scan and split-query races with concurrent deletion.
+                # Single-statement atomic age + ascending-excess trim uses record_at
+                # for age expiry and PK-ordered LIMIT for excess rows across SQLite
+                # planners (including 3.53.1, where UNION can degrade to an index scan).
                 obsolete=[r[0] for r in db.execute(
                     'SELECT id FROM records WHERE at < :cutoff '
-                    'UNION SELECT id FROM ('
-                    'SELECT id FROM records ORDER BY seq ASC '
+                    'OR seq IN ('
+                    'SELECT seq FROM records ORDER BY seq ASC '
                     'LIMIT CASE WHEN :max_records >= 0 THEN max((SELECT count(*) FROM records) - :max_records, 0) ELSE 0 END)',
                     {'cutoff':cutoff,'max_records':cfg['maxRecords']},
                 )]

@@ -735,15 +735,19 @@ async def test_diagnostics_idle_loop_reuses_summary_and_handles_all_invalidation
     # Double-cancelled flush still marks summary dirty once the worker thread commits.
     started = threading.Event()
     release = threading.Event()
+    committed = threading.Event()
     original_persist = collector._persist
     def blocking_persist(items, cfg, *, run_retention=True):
         started.set()
         assert release.wait(5)
-        return original_persist(items, cfg, run_retention=run_retention)
+        try:
+            return original_persist(items, cfg, run_retention=run_retention)
+        finally:
+            committed.set()
     monkeypatch.setattr(collector, '_persist', blocking_persist)
     collector.record('updates', {'event': 'update:double-cancel', 'data': {'phase': 'probe'}})
     flush_task = asyncio.create_task(collector.flush())
-    await asyncio.to_thread(started.wait, 5)
+    assert await asyncio.to_thread(started.wait, 5)
     flush_task.cancel()
     await asyncio.sleep(0)
     flush_task.cancel()
@@ -751,11 +755,7 @@ async def test_diagnostics_idle_loop_reuses_summary_and_handles_all_invalidation
         await flush_task
     before_cancel_commit = calls
     release.set()
-    # Wait for the detached thread task + its done callback to run on the loop.
-    for _ in range(50):
-        await asyncio.sleep(0.01)
-        if collector._cached_summary_generation != collector._summary_generation_snapshot():
-            break
+    assert await asyncio.to_thread(committed.wait, 5)
     monkeypatch.setattr(collector, '_persist', original_persist)
     await collector.publish(background=True, _use_cache=True)
     assert calls == before_cancel_commit + 1
@@ -860,9 +860,23 @@ async def test_retention_atomic_excess_trim_and_idle_loop_skip(service):
         traced.clear()
         # Explicit retention run uses atomic ascending excess trim, never descending OFFSET.
         assert collector._persist([], cfg, run_retention=True) is False
-        assert any('ORDER BY seq ASC' in sql for sql in traced)
+        retention_sql = [sql for sql in traced if 'FROM records' in sql and 'ORDER BY seq ASC' in sql]
+        assert len(retention_sql) == 1
         assert not any('ORDER BY seq DESC' in sql and 'OFFSET' in sql for sql in traced)
     finally:
         collector._db = original_db
-
+    # Guard the SQLite query plan (especially SQLite 3.53+, where UNION degraded to scanning sqlite_autoindex_records_1).
+    with collector._db() as db:
+        plan_lines = [
+            row[3] for row in db.execute(
+                'EXPLAIN QUERY PLAN '
+                'SELECT id FROM records WHERE at < :cutoff '
+                'OR seq IN ('
+                'SELECT seq FROM records ORDER BY seq ASC '
+                'LIMIT CASE WHEN :max_records >= 0 THEN max((SELECT count(*) FROM records) - :max_records, 0) ELSE 0 END)',
+                {'cutoff': cutoff, 'max_records': 5},
+            ).fetchall()
+        ]
+    assert any('record_at' in line for line in plan_lines)
+    assert not any('sqlite_autoindex_records_1' in line for line in plan_lines)
 
