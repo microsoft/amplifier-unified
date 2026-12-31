@@ -5,6 +5,7 @@ import hashlib
 import uuid
 from pathlib import Path
 
+from .conversation_participants import native_execution_id
 from .host.storage import SessionStore
 from .participant_capabilities import capabilities_for
 
@@ -284,7 +285,7 @@ def view_path(home, session):
         identity = hashlib.sha256(session['id'].encode()).hexdigest()
         return Path(home) / 'external-conversations' / identity / 'view.json'
     store = SessionStore.for_app(home, session['workspace'])
-    return store.directory(session.get('runtimeSessionId') or session['id']) / 'unified' / 'view.json'
+    return store.directory(native_execution_id(session, include_native_identity=False) or session['id']) / 'unified' / 'view.json'
 
 
 def _provenance_from_directory(db, identity):
@@ -395,7 +396,8 @@ def hydrate(home, state, db, *, file_reader=None):
 
 def migrate(home, state):
     """Migrate legacy roots and children once, without overwriting shared files."""
-    workspaces = {s.get('runtimeSessionId') or s['id']: s['workspace'] for s in state.get('sessions', [])}
+    workspaces = {native_execution_id(s, include_native_identity=False) or s['id']: s['workspace']
+                  for s in state.get('sessions', [])}
     for path in (Path(home) / 'sessions').glob('*/checkpoint.json'):
         payload = json.loads(path.read_text(encoding='utf-8'))
         meta = payload.get('metadata', {})
@@ -648,7 +650,7 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
         if session.get('historyManaged'):
             # Rebuild native catalog rows from their source. Persist only local
             # presentation overrides and startup selection/pin references.
-            native_id = session.get('_catalogId') or uuid.uuid5(uuid.NAMESPACE_URL, f"amplifier-session:{session.get('nativeProject')}/{session.get('nativeIdentity') or session.get('runtimeSessionId') or session['id']}").hex
+            native_id = session.get('_catalogId') or uuid.uuid5(uuid.NAMESPACE_URL, f"amplifier-session:{session.get('nativeProject')}/{native_execution_id(session, prefer_native_identity=True) or session['id']}").hex
             revision = session.get('nativeRevision') or [0]
             baseline = session.get('_catalogRecentAt', revision[0] / 1e9)
             customized = (session['id'] in retained or session['id'] != native_id
@@ -843,15 +845,20 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
                 _record_view_witness(cache, path, text)
             # For DB-backed external conversations (write_sidecar=False), cache tracks
             # the last persisted text for $viewPayload reuse rather than an on-disk
-            # sidecar; callers must not share one cache across DB-backed and DB-less calls.
+            # sidecar; do not reuse a DB-populated cache for a subsequent DB-less call.
             cache[cache_key] = text
         # Passive owner checks need present scalar facts without loading the view
         # body. Do not invent defaults or backfill older sparse references.
-        result['sessions'].append({**{key: session[key] for key in (
+        descriptor = {**{key: session[key] for key in (
             'id', 'workspace', 'runtimeSessionId', 'sessionKind', 'workingDirectory',
             'executionRevision', 'interruptionRevision', 'externalAgent') if key in session}, '$view': 1,
-                                   **({'$viewPayload': payload} if payload else {}),
-                                   **({MARKER: copy.deepcopy(value[MARKER])} if value.get(MARKER) else {})})
+            **({'$viewPayload': payload} if payload else {}),
+            **({MARKER: copy.deepcopy(value[MARKER])} if value.get(MARKER) else {})}
+        if capabilities_for(session).native_history_io:
+            sidecar_id = native_execution_id(session, include_native_identity=False) or session['id']
+            if sidecar_id != (descriptor.get('runtimeSessionId') or session['id']):
+                descriptor['runtimeSessionId'] = sidecar_id
+        result['sessions'].append(descriptor)
     if references is not None:
         if session_ids is not None:
             retained_ids = {row['id'] for row in result['sessions']}

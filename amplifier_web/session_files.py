@@ -282,7 +282,8 @@ def windows_refuses_long_paths():
 
 def chat_files_identity(session):
     """The ID under which the files of this chat are saved: the one that its conversation worker runs with."""
-    return session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    from .conversation_participants import native_execution_id
+    return native_execution_id(session) or session['id']
 
 
 def chat_folder_too_long(workspace, identity):
