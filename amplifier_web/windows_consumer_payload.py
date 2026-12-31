@@ -298,6 +298,7 @@ _CLI_SUBCOMMANDS = frozenset({
     "serve", "open", "acp", "run", "continue", "tool", "access", "tui",
     "config", "service", "update", "channel", "runtime", "browsers",
     "setup-tls", "repair", "uninstall", "reset", "doctor", "completion",
+    "linked-instances",
 })
 _CLI_CONFIG_SUBCOMMANDS = frozenset({"list", "get", "set", "reset"})
 
