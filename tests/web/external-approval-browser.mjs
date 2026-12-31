@@ -39,7 +39,10 @@ try{
   const card=page.locator('[data-approval-id^="external:"]');
   await expect(card).toHaveCount(1);await expect(card.getByText('Requested by Legacy-Alpha',{exact:true})).toBeVisible();
   await expect(card).toContainText('reviewed.txt');await expect(card).toContainText('Write the same reviewed file.');
-  assert.equal(await card.getByRole('button').count(),3);
+  // Exactly the agent's three choices decide. The only other buttons read or
+  // copy the request, so they are named rather than counted.
+  await expect(card.getByRole('button').and(card.locator('[data-action="approval.respond"]'))).toHaveCount(3);
+  assert.deepEqual(await card.getByRole('button').evaluateAll(nodes=>nodes.filter(node=>node.dataset.action!=='approval.respond').map(node=>node.textContent.trim())),['Show full request','Copy request']);
   const identity=await card.getAttribute('data-approval-id');
   await page.reload();await expect(page.locator(`[data-approval-id="${identity}"]`)).toHaveCount(1);
   assert.equal((await observe()).peers['legacy-alpha'].filter(row=>row.kind==='permission').length,report.decisions.length);

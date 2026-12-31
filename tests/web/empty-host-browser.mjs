@@ -82,7 +82,10 @@ try{
  });
  await composer.fill('First input on an empty host');
  await page.getByRole('button',{name:'Send message',exact:true}).click();
- const sendingStatus=page.locator('.a-composer .a-sr-only[role="status"]');
+ // The composer also keeps an empty suggestion live region, so name this one by
+ // what it announces and require exactly one announcement.
+ const sendingStatus=page.locator('.a-composer .a-sr-only[role="status"]').filter({hasText:'Sending message…'});
+ await expect(sendingStatus).toHaveCount(1);
  await expect(sendingStatus).toHaveText('Sending message…');
  assert.match(await sendingStatus.ariaSnapshot(),/Sending message…/,'Sending remains in the accessibility tree');
  assert.equal(await sendingStatus.evaluate(el=>getComputedStyle(el).position),'absolute','Status must not participate in composer layout');
