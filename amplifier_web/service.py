@@ -116,7 +116,7 @@ ACTION_DEFINITIONS = {
     "canvas.close": ("Close the canvas without losing its content", schema()),
     "canvas.event": ("Record an A2UI button interaction in shared agent-visible state", schema({"surfaceId":string(100),"componentId":string(100),"name":string(200),"value":{}},["surfaceId","componentId","name"])),
     "session.draft": ("Open configurable new-chat setup without creating a conversation or starting work. Optional workspaceId binds an explicit workspace path to an available registration. Edit view.newSessionDraft. The user must submit the first message to create this chat; an agent cannot finish this through raw session.create. For an authorized task in the caller's inherited workspace, use coordination.create instead. For an authorized independent chat and opening brief in another existing folder, including unattended Full access, use session.handoff.start without a second confirmation; use session.handoff.propose for suggestions.", schema({"workspace": string(4000), "workspaceId": {**string(100), "minLength": 1}, "location": LOCATION}, [])),
-    "session.create": ("Create a conversation through the human UI or host-managed creation flow. Direct agent calls are refused, including after session.draft; coordination.create commissions a task in the caller's inherited workspace, not an independent chat in another folder. session.handoff.start creates and delivers an independent chat directly under Full access or an explicit user request; session.handoff.propose reserves human review for suggestions; session.handoff.read inspects its durable outcome without replay. location.kind managed allocates a private app-owned folder (not a security sandbox); workspace uses an existing or explicitly supplied new folder. Reviewed inheritance does not copy history, tasks or running work; select:false preserves the view. agentCreated:true marks a new root chat as agent-created for sidebar filtering without changing permissions. purpose creates (or reuses an idle matching) internal session omitted from chat lists, never selected, e.g. terminal-tool. expectedDraftId guards the originating private unnamed draft during fromDraft creation.", schema({"id": string(100), "location": LOCATION, "title": string(200), "purpose": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,79}$"}, "bundle": string(2000), "workspace": string(4000), "select": {"type": "boolean"}, "agentCreated": {"type": "boolean"}, "fromDraft": {"type": "boolean"}, "expectedDraftId": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "selection": {"type": "object", "properties": {"instance": string(200), "model": string(500), "effort": string(100)}, "additionalProperties": False}, "inheritConfiguration": schema({"sessionId": string(200), "configurationHash": string(100)}, ["sessionId", "configurationHash"]), "scheduledRun": schema({"sessionId": string(200), "runId": string(200)}, ["sessionId", "runId"])}, [])),
+    "session.create": ("Create a conversation through the human UI or host-managed creation flow. Direct agent calls are refused, including after session.draft; coordination.create commissions a task in the caller's inherited workspace, not an independent chat in another folder. session.handoff.start creates and delivers an independent chat directly under Full access or an explicit user request; session.handoff.propose reserves human review for suggestions; session.handoff.read inspects its durable outcome without replay. location.kind managed allocates a private app-owned folder (not a security sandbox); workspace uses an existing or explicitly supplied new folder. Reviewed inheritance does not copy history, tasks or running work; select:false preserves the view. agentCreated:true marks a new root chat as agent-created for sidebar filtering without changing permissions. purpose creates (or reuses an idle matching) internal session omitted from chat lists, never selected, e.g. terminal-tool. expectedDraftId guards the originating private unnamed draft during fromDraft creation. Optional executionSessionId binds a native conversation's Foundation execution session ID independently of conversation id.", schema({"id": string(100), "executionSessionId": {**string(100), "minLength": 1}, "location": LOCATION, "title": string(200), "purpose": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,79}$"}, "bundle": string(2000), "workspace": string(4000), "select": {"type": "boolean"}, "agentCreated": {"type": "boolean"}, "fromDraft": {"type": "boolean"}, "expectedDraftId": {"type": "string", "pattern": "^[a-f0-9]{32}$"}, "selection": {"type": "object", "properties": {"instance": string(200), "model": string(500), "effort": string(100)}, "additionalProperties": False}, "inheritConfiguration": schema({"sessionId": string(200), "configurationHash": string(100)}, ["sessionId", "configurationHash"]), "scheduledRun": schema({"sessionId": string(200), "runId": string(200)}, ["sessionId", "runId"])}, [])),
     "session.plans": ("Read current plan progress and recorded trajectory for up to 50 chats without selecting them. Include items for at most one chat to inspect its todo list.", schema({"ids":{"type":"array","minItems":1,"maxItems":50,"uniqueItems":True,"items":string(200)},"includeItems":{"type":"boolean"}},["ids"])),
     "session.select": ("Select an existing conversation without preparing a runtime or sending input. Agents require an originating or explicitly named connected client displaying the calling chat; no detached/global fallback. The selection receipt is not render confirmation; session.selection reads its current client-bound status. Saved chatReference and peerPreview proofs remain UI-only.", schema({"id": string(100), "clientId": string(100), "chatReference": schema({
         "id": string(100), "version": {"type": "integer", "minimum": 1},
@@ -701,6 +701,7 @@ class AppService:
         self.smart_tool_requests = {}
         self.lock = TimedLock(self, 'state.lock.wait')
         self._creation_locks = WeakValueDictionary()
+        self._reserved_session_ids = {}
         # RuntimeManager.close() is terminal.  Every host-continuing operation
         # that retires it therefore shares this exclusion and installs a fresh
         # manager before reopening normal work.
@@ -2288,7 +2289,8 @@ class AppService:
                 global_only=args.get('location',{}).get('kind')=='managed')
         from .naming import PLACEHOLDERS
         explicit_title = bool(args.get("title") and args["title"] not in PLACEHOLDERS)
-        return self.cold_display.record({**({'selection': chosen} if chosen else {}), **({'location': {'kind': 'managed'}} if args.get('location', {}).get('kind') == 'managed' else {}), "id": str(uuid.uuid4()), "title": args.get("title") or "New chat", "titleSource": "manual" if explicit_title else "automatic", **({"autoName": False} if explicit_title and new_root else {}), "bundle": args.get("bundle") or selected_bundle, "workspace": workspace, "status": "idle", "createdAt": now, "recentActivityAt": now, "messages": [], "workers": [], "approvals": [], '_collaborationHostInstanceId': self.instance_id, **placement})
+        exec_id = args.get('executionSessionId')
+        return self.cold_display.record({**({'selection': chosen} if chosen else {}), **({'location': {'kind': 'managed'}} if args.get('location', {}).get('kind') == 'managed' else {}), **({'runtimeSessionId': exec_id} if exec_id else {}), "id": str(uuid.uuid4()), "title": args.get("title") or "New chat", "titleSource": "manual" if explicit_title else "automatic", **({"autoName": False} if explicit_title and new_root else {}), "bundle": args.get("bundle") or selected_bundle, "workspace": workspace, "status": "idle", "createdAt": now, "recentActivityAt": now, "messages": [], "workers": [], "approvals": [], '_collaborationHostInstanceId': self.instance_id, **placement})
 
     def _reusable_internal(self, candidate):
         """An idle internal session for the same purpose, folder and bundle."""
@@ -2453,6 +2455,8 @@ class AppService:
         # retries on the same creation command behind its durable receipt, so a
         # conflicting retry cannot create a second folder during that interval.
         reservation = None
+        exec_reservation_token = object()
+        reserved_ids = []
         if action == 'session.create':
             from .managed_chats import is_managed
             if not (command_id and self.db.execute('SELECT 1 FROM commands WHERE id=?', (command_id,)).fetchone()):
@@ -2471,10 +2475,15 @@ class AppService:
             if action in {'session.create', 'coordination.create', 'workspace.setup.reconcile'} and command_id:
                 lock = self._creation_locks.setdefault(command_id, asyncio.Lock())
                 async with lock:
-                    return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check)
-            return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check)
+                    return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check, _exec_reservation_token=exec_reservation_token, _reserved_ids=reserved_ids)
+            return await self._dispatch(action, args, origin, command_id, expected_revision, include_state=include_state, caller_session_id=caller_session_id, admission_check=admission_check, _exec_reservation_token=exec_reservation_token, _reserved_ids=reserved_ids)
         finally:
-            self.worktrees.release_creation(reservation)
+            try:
+                for rid in reserved_ids:
+                    if self._reserved_session_ids.get(rid) is exec_reservation_token:
+                        self._reserved_session_ids.pop(rid, None)
+            finally:
+                self.worktrees.release_creation(reservation)
 
     def _reset_preference_records(self, manager, expected, command_id, operation, notification_settings, *, scope='preferences'):
         """Commit selected preference records and their outcome together.
@@ -2533,7 +2542,7 @@ class AppService:
         except Exception:
             logging.getLogger(__name__).warning('Transient suggestion cleanup after preference reset failed')
 
-    async def _dispatch(self, action, args=None, origin="ui", command_id=None, expected_revision=None, *, include_state=True, caller_session_id=None, admission_check=None):
+    async def _dispatch(self, action, args=None, origin="ui", command_id=None, expected_revision=None, *, include_state=True, caller_session_id=None, admission_check=None, _exec_reservation_token=None, _reserved_ids=None):
         args = dict(args or {})
         if action == 'conversation.send' and 'recoveryAllowance' in args:
             from .transition_allowance import valid_request
@@ -3406,7 +3415,7 @@ class AppService:
                     selection(args.get('selection', {}))
                     if managed_creation:
                         prepared_identity = creation_identity(self.data_dir, args, command_id)
-                    prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity)
+                    prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity, reserved_token=_exec_reservation_token)
                 except ValueError as exc:
                     raise AppError(str(exc), 409) from None
                 if args.get('select', True):
@@ -3415,6 +3424,11 @@ class AppService:
                         prepared_draft_id = self.clients.attachment_draft_id()
                         if args.get('expectedDraftId', prepared_draft_id) != prepared_draft_id:
                             raise AppError('The original new-chat draft changed. Nothing was sent.', 409)
+                if _exec_reservation_token is not None and _reserved_ids is not None:
+                    for candidate in dict.fromkeys((args.get('id') or prepared_identity, args.get('executionSessionId'))):
+                        if isinstance(candidate, str) and candidate:
+                            self._reserved_session_ids[candidate] = _exec_reservation_token
+                            _reserved_ids.append(candidate)
             # Opening/editing a draft never creates directories. First submit
             # creates only its explicit path, away from the event loop and lock.
             if managed_creation:
@@ -4048,7 +4062,7 @@ class AppService:
                     raise AppError('Choose a workspace folder before starting this chat.')
                 from .session_creation import prepare, apply
                 try:
-                    inherited = prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity)
+                    inherited = prepare(self, args, origin, caller_session_id, prepared_identity=prepared_identity, reserved_token=_exec_reservation_token)
                     session = self._new_session({**args, 'workspace': prepared_workspace} if prepared_workspace else args,
                                                 new_root=True)
                     if args.get('id') or prepared_identity: session['id'] = args.get('id') or prepared_identity
@@ -4085,6 +4099,7 @@ class AppService:
                             assignment['members'][session['id']]['status'] = 'bound'
                             self.assignments.save(assignment)
                     reused = (self._reusable_internal(session) if args.get('purpose') and not args.get('id')
+                              and not args.get('executionSessionId')
                               and not prepared_identity and not args.get('inheritConfiguration') and not args.get('selection') else None)
                     if reused is None:
                         apply(self, session, inherited)
@@ -4144,9 +4159,12 @@ class AppService:
                     if args.get('agentCreated') is True and session.get('sessionKind', 'root') == 'root':
                         session['agentCreated'] = True
                     from .attachments import compact_images_for_new_chat
+                    from .conversation_participants import native_execution_id
                     if (session.get('sessionKind') == 'root' and session_caps.native_history_io
                             and origin in {'ui', 'user'} and not args.get('inheritConfiguration')
-                            and not caller_session_id and compact_images_for_new_chat(self.data_dir, session['workspace'], session['id'])):
+                            and not caller_session_id and compact_images_for_new_chat(
+                                self.data_dir, session['workspace'],
+                                native_execution_id(session, include_native_identity=False) or session['id'])):
                         session['composerImageReferences'] = True
                     if args.get('fromDraft') and command_id:
                         session['creationCommandId'] = command_id

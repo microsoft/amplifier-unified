@@ -224,8 +224,10 @@ def directory_for(home, session):
     if session.get('nativeProject'):
         from .automatic_history import directory
         return directory(session)
+    from .conversation_participants import native_execution_id
     from .host.storage import SessionStore
-    return SessionStore.for_app(home, session.get('workspace') or Path.cwd()).directory(session.get('runtimeSessionId') or session['id'])
+    return SessionStore.for_app(home, session.get('workspace') or Path.cwd()).directory(
+        native_execution_id(session, include_native_identity=False) or session['id'])
 
 
 def initial_name(directory, session=None):

@@ -118,6 +118,7 @@ on:
       - tests/test_windows_launcher_*.py
       - tests/test_windows_user_trial_probe.py
       - tests/test_conversation_participants.py
+      - tests/test_decoupled_execution_id.py
       - tests/test_message_store_v1.py
       - tests/test_participant_adapter.py
       - tests/test_participant_capabilities.py
@@ -241,6 +242,7 @@ jobs:
           tests/test_windows_launcher_task.py
           tests/test_windows_user_trial_probe.py
           tests/test_conversation_participants.py
+          tests/test_decoupled_execution_id.py
           tests/test_message_store_v1.py
           tests/test_participant_adapter.py
           tests/test_participant_capabilities.py

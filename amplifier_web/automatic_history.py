@@ -649,8 +649,9 @@ class AutomaticHistory:
                         owner.changed(self.index._catalog.generations() if self.index._catalog is not None else None)
                         # Changed dormant metadata already lives in SQL. Admit
                         # nothing merely because discovery observed its files.
+                        from .conversation_participants import native_execution_id
                         admitted = {(row.get('nativeProject') or (project_slug(row['workspace']) if row.get('workspace') else None),
-                                     row.get('nativeIdentity') or row.get('runtimeSessionId') or row['id'])
+                                     native_execution_id(row, prefer_native_identity=True) or row['id'])
                                     for row in self.service._state['sessions'] if capabilities_for(row).native_history_io}
                         workspace_projects = {row['nativeProject'] for row in incoming['workspaces']}
                         refresh_keys = admitted if full_merge else {
@@ -834,8 +835,9 @@ class AutomaticHistory:
                             changed = True
                             globals_changed.add('workspaces')
                     if not delta_mode or self._existing is None:
+                        from .conversation_participants import native_execution_id
                         existing = {(s.get('nativeProject') or (project_slug(s['workspace']) if s.get('workspace') else None),
-                                     s.get('nativeIdentity') or s.get('runtimeSessionId') or s['id']): s for s in state['sessions']}
+                                     native_execution_id(s, prefer_native_identity=True) or s['id']): s for s in state['sessions']}
                         if delta_mode:
                             self._existing = existing
                             self._public_ids = {row['id'] for row in state['sessions']}

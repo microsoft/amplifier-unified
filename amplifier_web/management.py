@@ -2166,11 +2166,39 @@ class Management:
                 'version': 1, 'op': 'open', 'sessionId': args['id'],
                 'workspace': args['workspace'], 'limit': 100})
             async with self.service.lock:
-                session = next((s for s in self.service.state['sessions']
-                                if s['id'] == result['id']), None)
-                if session and Path(session['workspace']).resolve() != Path(result['workspace']):
-                    raise ValueError('This session ID is already open for a different workspace.')
-                if session is None:
+                from .conversation_participants import native_execution_id
+                from .participant_capabilities import capabilities_for
+                from .session_files import project_slug
+                target_ws = Path(result['workspace']).resolve()
+                session = next(
+                    (s for s in self.service.state['sessions']
+                     if capabilities_for(s).native_history_io
+                     and native_execution_id(s, prefer_native_identity=True) == result['id']),
+                    None,
+                )
+                directory = getattr(self.service, 'directory', None)
+                if session is None and directory is not None:
+                    row = directory.resolve(result['id'], native_project=project_slug(result['workspace']))
+                    if row is None:
+                        try:
+                            row = directory.resolve(result['id'])
+                        except ValueError:
+                            row = None
+                    if (row is not None and capabilities_for(row).native_history_io
+                            and native_execution_id(row, prefer_native_identity=True) == result['id']):
+                        session = self.service._admit_session(row)
+                if session is not None:
+                    if Path(session['workspace']).resolve() != target_ws:
+                        raise ValueError('This session ID is already open for a different workspace.')
+                else:
+                    collision = next((s for s in self.service.state['sessions'] if s['id'] == result['id']), None)
+                    if collision is None and directory is not None:
+                        try:
+                            collision = directory.resolve(result['id'])
+                        except ValueError:
+                            collision = {'id': result['id']}
+                    if collision is not None:
+                        raise ValueError('This session ID is already in use by another conversation.')
                     session = self.service._new_session({
                         'title': result.get('name') or 'Shared conversation ' + result['id'][:8],
                         'workspace': result['workspace'], 'bundle': result['bundle']})
