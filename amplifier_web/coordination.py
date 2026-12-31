@@ -63,7 +63,10 @@ def _filter_and_measure_agent_candidates(directory, predicates, params, labels, 
 
     Uses ``chat_agents`` metadata-only helpers. Never opens transcripts or loads
     cold record bodies; unadmitted native rows with no indexed worker children
-    have ``participantsKnown=False`` and are counted in SQL without decoding.
+    have ``participantsKnown=False`` and are matched and counted in SQL without
+    decoding. Local roots and native roots with indexed children use canonical
+    summary-derived terms (including duplicate-label disambiguation) so multi-
+    session and single-session ``coordination.list(agent=...)`` queries agree.
     """
     from . import chat_agents
     from .history_directory import COLUMNS
@@ -75,11 +78,6 @@ def _filter_and_measure_agent_candidates(directory, predicates, params, labels, 
     candidate_sql = sql + ', agent_candidates AS (SELECT * FROM directory_rows WHERE ' + ' AND '.join(predicates) + ')'
     candidate_params = (*base, *params)
 
-    [matched_ids] = chat_agents.directory_matches(
-        directory, candidate_sql, candidate_params, labels,
-        [lambda terms: chat_agents.matches(terms, agent)],
-    )
-
     cursor = directory.db.execute(
         candidate_sql + " SELECT id,native_id,native_project,workspace,source,history_managed "
                         "FROM agent_candidates WHERE source!='native'",
@@ -88,6 +86,11 @@ def _filter_and_measure_agent_candidates(directory, predicates, params, labels, 
     col_names = [col[0] for col in cursor.description]
     local_rows = [dict(zip(col_names, row)) for row in cursor.fetchall()]
     local_summaries = chat_agents.directory_summaries(directory, local_rows, labels) if local_rows else {}
+    matched_ids = {
+        identity
+        for identity, (_, terms) in local_summaries.items()
+        if chat_agents.matches(terms, agent)
+    }
     known = sum(1 for summary, _ in local_summaries.values() if summary['participantsKnown'])
     unknown = len(local_rows) - known
 
@@ -131,12 +134,56 @@ def _filter_and_measure_agent_candidates(directory, predicates, params, labels, 
             )
             native_cols = [col[0] for col in native_cursor.description]
             native_with_children = [dict(zip(native_cols, row)) for row in native_cursor.fetchall()]
-            native_known = 0
-            if native_with_children:
-                native_summaries = chat_agents.directory_summaries(directory, native_with_children, labels)
-                native_known = sum(1 for summary, _ in native_summaries.values() if summary['participantsKnown'])
+            native_summaries = (
+                chat_agents.directory_summaries(directory, native_with_children, labels)
+                if native_with_children
+                else {}
+            )
+            matched_ids.update(
+                identity
+                for identity, (_, terms) in native_summaries.items()
+                if chat_agents.matches(terms, agent)
+            )
+            native_known = sum(1 for summary, _ in native_summaries.values() if summary['participantsKnown'])
             known += native_known
             unknown += native_total - native_known
+
+            if native_total > len(native_summaries):
+                namespace = directory._native_namespace
+                bundles = [
+                    value
+                    for value, in directory.db.execute(
+                        "SELECT DISTINCT json_extract(value,'$.bundle') FROM history_native.native_rows "
+                        "WHERE namespace=? AND kind='root'",
+                        (namespace,),
+                    )
+                    if value
+                ]
+                matched_bundles = [
+                    value
+                    for value in bundles
+                    if chat_agents.matches(
+                        chat_agents.build({'historyManaged': True, 'recordedBundle': value}, labels=labels)[1],
+                        agent,
+                    )
+                ]
+                if matched_bundles:
+                    bundle_query = (
+                        candidate_sql
+                        + " SELECT id FROM agent_candidates WHERE source='native' AND "
+                        + "(native_project,native_id) IN ("
+                        + "SELECT project,identity FROM history_native.native_rows "
+                        + "WHERE namespace=? AND kind='root' "
+                        + "AND json_extract(value,'$.bundle') IN (SELECT value FROM json_each(?)))"
+                    )
+                    matched_ids.update(
+                        identity
+                        for identity, in directory.db.execute(
+                            bundle_query,
+                            (*candidate_params, namespace, json.dumps(matched_bundles)),
+                        )
+                        if identity not in native_summaries
+                    )
 
     return matched_ids, _agent_coverage(known, unknown)
 

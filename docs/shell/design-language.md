@@ -91,7 +91,7 @@ without manual drag-selection errors.
 
 - **Canonical Session URI (target format):** `amplifier://sessions/<machine>/<id>`
   is the target canonical session link format implemented across Amplifier
-  clients.
+  clients (implemented in paired `amplifier-client-web#328`).
   - Clicking or focusing the displayed URI auto-selects the full URI text and
     pairs it with a `Link2` copy icon button.
   - **Same-machine links:** Render as clickable navigation that switches

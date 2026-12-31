@@ -463,6 +463,55 @@ async def test_coordination_list_zero_scan_native_and_dormant_workers(app_factor
     ]
 
 
+async def test_coordination_list_duplicate_humanized_native_agent_labels_agree(app_factory, tmp_path, monkeypatch):
+    """Multi-session and single-session agent filters agree when duplicate humanized labels disambiguate."""
+    workspace = tmp_path / 'dup-label-project'
+    native_session(
+        workspace, 'native-dup-root',
+        metadata={'name': 'Native Ambiguous Explorer', 'bundle': 'bundle:work'},
+    )
+    native_session(
+        workspace, 'native-dup-child-a',
+        metadata={'name': 'Child A', 'parent_id': 'native-dup-root', 'agent_name': 'a:explorer'},
+    )
+    native_session(
+        workspace, 'native-dup-child-b',
+        metadata={'name': 'Child B', 'parent_id': 'native-dup-root', 'agent_name': 'b:explorer'},
+    )
+
+    service = app_factory()
+    for identity, kind in (
+        ('native-dup-root', 'root'),
+        ('native-dup-child-a', 'worker'),
+        ('native-dup-child-b', 'worker'),
+    ):
+        await refresh_kind(service, identity, kind)
+    service.state['sharedHistory']['loading'] = False
+
+    opened_transcripts, cold_loads = _arm_zero_scan_guards(monkeypatch)
+
+    # Display labels disambiguate to qualified IDs ('a:explorer', 'b:explorer'), not 'Explorer'.
+    single_ambiguous = service.coordination.list({'sessionId': 'native-dup-root', 'agent': 'Explorer'})
+    multi_ambiguous = service.coordination.list({'agent': 'Explorer'})
+    assert single_ambiguous['items'] == []
+    assert multi_ambiguous['items'] == []
+
+    single_qualified = service.coordination.list({'sessionId': 'native-dup-root', 'agent': 'a:explorer'})
+    multi_qualified = service.coordination.list({'agent': 'a:explorer'})
+    assert [row['target']['sessionId'] for row in single_qualified['items']] == ['native-dup-root']
+    assert [row['target']['sessionId'] for row in multi_qualified['items']] == ['native-dup-root']
+    expected_participants = [
+        {'id': 'a:explorer', 'label': 'a:explorer', 'count': 1},
+        {'id': 'b:explorer', 'label': 'b:explorer', 'count': 1},
+    ]
+    assert single_qualified['items'][0]['agentSummary']['participants'] == expected_participants
+    assert multi_qualified['items'][0]['agentSummary']['participants'] == expected_participants
+    assert multi_qualified['agentCoverage']['knownParticipantsSessions'] == 1
+    assert multi_qualified['agentCoverage']['unknownParticipantsSessions'] == 0
+    assert opened_transcripts == []
+    assert cold_loads == []
+
+
 async def test_chats_search_agent_only_without_query(tmp_path, monkeypatch):
     service = AppService(tmp_path / 'data', workspace=tmp_path)
     try:
