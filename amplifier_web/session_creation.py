@@ -25,7 +25,7 @@ def source_settings(service, source, plan):
     """
     from .host.config import HostConfig, read_config
     from .host.components import declarations
-    identity = native_execution_id(source) or source['id']
+    identity = native_execution_id(source, include_native_identity=False) or source['id']
     scoped = read_yaml(settings_paths(source['workspace'], session_id=identity)['session'])
     selected = HostConfig(service.data_dir, source['workspace'], scoped, service.data_dir).module_sources
     used = {row['module'] for row in declarations(plan) if isinstance(row, dict) and 'module' in row}
@@ -400,7 +400,7 @@ def _validate_denied_environment(denied):
 
 def scheduled_controls(service, source, *, selection):
     """Copy only lightweight user controls and per-chat file denials, never compiled mount plans."""
-    identity = native_execution_id(source) or source['id']
+    identity = native_execution_id(source, include_native_identity=False) or source['id']
     state_path = service.data_dir / 'sessions' / identity / 'control-state.json'
     state = json.loads(state_path.read_text()) if state_path.exists() else {}
     controls = {key: copy.deepcopy(state[key]) for key in ('configurator', 'mode', 'budget') if key in state}
@@ -462,7 +462,7 @@ def _project_host_policy(service, session, plan):
 
 
 def template(service, source):
-    identity = native_execution_id(source) or source['id']
+    identity = native_execution_id(source, include_native_identity=False) or source['id']
     directory = service.data_dir / 'sessions' / identity
     effective = directory / 'effective-configuration.json'
     override = directory / 'configuration.json'
@@ -545,7 +545,7 @@ def prepare(service, args, origin, caller_session_id, *, prepared_identity=None)
 
 def apply(service, target, config):
     if config is None: return
-    identity = native_execution_id(target) or target['id']
+    identity = native_execution_id(target, include_native_identity=False) or target['id']
     directory = service.data_dir / 'sessions' / identity
     if 'plan' in config:
         sources = config.get('sourceSettings')

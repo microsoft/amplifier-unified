@@ -6,8 +6,8 @@ external rooms, and mixed multi-participant conversations behind one
 (``session['id']``) cleanly decoupled from per-participant execution session IDs
 (Foundation runtime session IDs or remote ACP session IDs).
 
-All readers use ``dict.get`` so projecting a ``ColdRecord`` never triggers cold
-body hydration.
+Top-level session reads use ``dict.get`` so projecting a ``ColdRecord`` never
+triggers cold body hydration.
 """
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ _CAPABILITY_KEYS = (
     ('queueSendNow', 'queue_send_now'),
     ('questionAttachments', 'question_attachments'),
 )
+_VALID_CAPABILITY_KEYS = frozenset(wire_key for wire_key, _ in _CAPABILITY_KEYS)
 
 
 def capabilities_dict(caps: ParticipantCapabilities) -> dict[str, bool]:
@@ -48,12 +49,12 @@ _EXTERNAL_SHARED_CAPABILITIES_TEMPLATE = capabilities_dict(EXTERNAL_SHARED_CAPAB
 
 
 def _get(row, key):
-    # dict.get avoids triggering ColdRecord hydration for retired fields.
+    # dict.get avoids triggering ColdRecord hydration for retired top-level fields.
     return dict.get(row, key) if isinstance(row, dict) else None
 
 
 def _non_empty_str(value) -> str | None:
-    return value if isinstance(value, str) and value else None
+    return value if isinstance(value, str) and value.strip() else None
 
 
 def _default_capabilities_for_kind(kind: str, *, shared: bool = False) -> dict[str, bool]:
@@ -66,7 +67,7 @@ def _merge_capabilities(kind: str, raw, *, shared: bool = False) -> dict[str, bo
     merged = _default_capabilities_for_kind(kind, shared=shared)
     if isinstance(raw, dict):
         for key, value in raw.items():
-            if isinstance(key, str) and isinstance(value, bool):
+            if key in _VALID_CAPABILITY_KEYS and isinstance(value, bool):
                 merged[key] = value
     return merged
 
@@ -83,17 +84,30 @@ def _native_label(session) -> str:
 
 
 def _explicit_participants(session) -> list[dict] | None:
+    """Return validated explicit ``session['participants']`` or None if absent/malformed.
+
+    Requires every entry to be a dict with a unique non-blank string ``id``, a
+    string ``kind`` in ``PARTICIPANT_KINDS``, and at most one native participant.
+    """
     raw = _get(session, 'participants')
     if not isinstance(raw, list) or not raw:
         return None
-    if not all(
-        isinstance(row, dict)
-        and isinstance(row.get('id'), str)
-        and row['id']
-        and row.get('kind') in PARTICIPANT_KINDS
-        for row in raw
-    ):
-        return None
+    seen_ids: set[str] = set()
+    native_count = 0
+    for row in raw:
+        if not isinstance(row, dict):
+            return None
+        identity = _non_empty_str(row.get('id'))
+        kind = row.get('kind')
+        if identity is None or identity in seen_ids:
+            return None
+        if not isinstance(kind, str) or kind not in PARTICIPANT_KINDS:
+            return None
+        seen_ids.add(identity)
+        if kind == NATIVE_PARTICIPANT_KIND:
+            native_count += 1
+            if native_count > 1:
+                return None
     return raw
 
 
@@ -106,10 +120,13 @@ def make_native_participant(
     instance_id: str | None = None,
 ) -> dict:
     """Build a canonical ``native-amplifier`` participant record."""
+    identity = _non_empty_str(participant_id)
+    if identity is None:
+        raise ValueError('participant_id must be a non-empty string')
     record = {
-        'id': participant_id,
+        'id': identity,
         'kind': NATIVE_PARTICIPANT_KIND,
-        'label': label or 'Amplifier',
+        'label': _non_empty_str(label) or 'Amplifier',
         'executionSessionId': _non_empty_str(execution_session_id),
         'status': _non_empty_str(status) or 'idle',
         'capabilities': dict(_NATIVE_CAPABILITIES_TEMPLATE),
@@ -129,10 +146,13 @@ def make_external_participant(
     instance_id: str | None = None,
 ) -> dict:
     """Build a canonical ``external-acp`` participant record."""
+    identity = _non_empty_str(participant_id)
+    if identity is None:
+        raise ValueError('participant_id must be a non-empty string')
     record = {
-        'id': participant_id,
+        'id': identity,
         'kind': EXTERNAL_PARTICIPANT_KIND,
-        'label': label or participant_id,
+        'label': _non_empty_str(label) or identity,
         'executionSessionId': _non_empty_str(execution_session_id),
         'status': _non_empty_str(status) or 'idle',
         'capabilities': dict(
@@ -234,12 +254,21 @@ def participant_by_id(session, participant_id: str | None) -> dict | None:
     return None
 
 
-def native_execution_id(session, *, prefer_native_identity: bool = False) -> str | None:
+def native_execution_id(
+    session,
+    *,
+    prefer_native_identity: bool = False,
+    include_native_identity: bool = True,
+) -> str | None:
     """Return the Foundation execution session ID for a conversation's native participant.
 
     Returns ``None`` for conversations with no native participant (such as pure
     external ACP chats) or for an explicit unbound native participant whose
     ``executionSessionId`` has not yet been assigned.
+
+    When ``include_native_identity=False``, legacy fallback reads only
+    ``runtimeSessionId`` and ``id`` (matching callers that must never route
+    storage paths through an imported ``nativeIdentity``).
     """
     if not isinstance(session, dict):
         return None
@@ -251,6 +280,8 @@ def native_execution_id(session, *, prefer_native_identity: bool = False) -> str
         return _non_empty_str(native.get('executionSessionId'))
     if _get(session, 'externalAgent'):
         return None
+    if not include_native_identity:
+        return _non_empty_str(_get(session, 'runtimeSessionId')) or _non_empty_str(_get(session, 'id'))
     if prefer_native_identity:
         return (
             _non_empty_str(_get(session, 'nativeIdentity'))
@@ -265,19 +296,21 @@ def native_execution_id(session, *, prefer_native_identity: bool = False) -> str
 
 
 def execution_session_id(session, participant_id: str | None = None) -> str | None:
-    """Return the execution session ID for one participant, or the sole participant.
+    """Return the execution session ID for one participant, or the sole direct participant.
 
-    - For single-participant conversations (native or direct external), omitting
-      ``participant_id`` returns that participant's execution session ID (never
-      falling back to ``session['id']`` for an unbound external participant).
-    - For multi-participant rooms, ``participant_id`` selects a specific
-      participant; omitting it returns ``None`` to avoid ambiguity.
+    - For single-participant direct conversations (native or direct external),
+      omitting ``participant_id`` returns that participant's execution session ID
+      (never falling back to ``session['id']`` for an unbound external participant).
+    - For multi-participant or shared-participation rooms, ``participant_id``
+      must be provided; omitting it returns ``None`` to avoid ambiguity.
     """
     if not isinstance(session, dict):
         return None
     if participant_id is not None:
         participant = participant_by_id(session, participant_id)
         return participant['executionSessionId'] if participant is not None else None
+    if is_multi_participant(session):
+        return None
     participants = participants_for(session)
     if len(participants) == 1:
         return participants[0]['executionSessionId']

@@ -285,7 +285,7 @@ def view_path(home, session):
         identity = hashlib.sha256(session['id'].encode()).hexdigest()
         return Path(home) / 'external-conversations' / identity / 'view.json'
     store = SessionStore.for_app(home, session['workspace'])
-    return store.directory(native_execution_id(session) or session['id']) / 'unified' / 'view.json'
+    return store.directory(native_execution_id(session, include_native_identity=False) or session['id']) / 'unified' / 'view.json'
 
 
 def _provenance_from_directory(db, identity):
@@ -396,7 +396,8 @@ def hydrate(home, state, db, *, file_reader=None):
 
 def migrate(home, state):
     """Migrate legacy roots and children once, without overwriting shared files."""
-    workspaces = {native_execution_id(s) or s['id']: s['workspace'] for s in state.get('sessions', [])}
+    workspaces = {native_execution_id(s, include_native_identity=False) or s['id']: s['workspace']
+                  for s in state.get('sessions', [])}
     for path in (Path(home) / 'sessions').glob('*/checkpoint.json'):
         payload = json.loads(path.read_text(encoding='utf-8'))
         meta = payload.get('metadata', {})
@@ -848,11 +849,16 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             cache[cache_key] = text
         # Passive owner checks need present scalar facts without loading the view
         # body. Do not invent defaults or backfill older sparse references.
-        result['sessions'].append({**{key: session[key] for key in (
+        descriptor = {**{key: session[key] for key in (
             'id', 'workspace', 'runtimeSessionId', 'sessionKind', 'workingDirectory',
             'executionRevision', 'interruptionRevision', 'externalAgent') if key in session}, '$view': 1,
-                                   **({'$viewPayload': payload} if payload else {}),
-                                   **({MARKER: copy.deepcopy(value[MARKER])} if value.get(MARKER) else {})})
+            **({'$viewPayload': payload} if payload else {}),
+            **({MARKER: copy.deepcopy(value[MARKER])} if value.get(MARKER) else {})}
+        if 'runtimeSessionId' not in descriptor and capabilities_for(session).native_history_io:
+            sidecar_id = native_execution_id(session, include_native_identity=False)
+            if sidecar_id and sidecar_id != session['id']:
+                descriptor['runtimeSessionId'] = sidecar_id
+        result['sessions'].append(descriptor)
     if references is not None:
         if session_ids is not None:
             retained_ids = {row['id'] for row in result['sessions']}
