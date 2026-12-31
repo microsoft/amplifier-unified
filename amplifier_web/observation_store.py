@@ -8,6 +8,9 @@ import uuid
 
 from amplifier_scheduling.store import fingerprint
 
+LEASE_TTL = 60
+LEASE_RENEW_THRESHOLD = 30
+
 
 class ObservationStore:
     def __init__(self, path):
@@ -101,12 +104,12 @@ class ObservationStore:
 
     def acquire(self, now):
         row = self.db.execute('SELECT owner,until FROM observation_lease WHERE id=1').fetchone()
-        if row and row[0] == self.owner and now + 30 < row[1] <= now + 60:
+        if row and row[0] == self.owner and now + LEASE_RENEW_THRESHOLD < row[1] <= now + LEASE_TTL:
             return True
         with self.transaction():
             row = self.db.execute('SELECT owner,until FROM observation_lease WHERE id=1').fetchone()
             if row and row[0] != self.owner and row[1] > now: return False
-            if row and row[0] == self.owner and now + 30 < row[1] <= now + 60:
+            if row and row[0] == self.owner and now + LEASE_RENEW_THRESHOLD < row[1] <= now + LEASE_TTL:
                 return True
             if row and row[0] != self.owner:
                 for item in self.rows('run', phases=('reading',)):
@@ -117,7 +120,7 @@ class ObservationStore:
                     item.update(phase='unknown', detail='Admission may have happened; no replay.', updatedAt=now)
                     if item.get('presentationPhase') == 'claimed': item['presentationPhase'] = 'unknown'
                     self.put('outbox', item)
-            self.db.execute('INSERT OR REPLACE INTO observation_lease VALUES (1,?,?)', (self.owner, now + 60))
+            self.db.execute('INSERT OR REPLACE INTO observation_lease VALUES (1,?,?)', (self.owner, now + LEASE_TTL))
             return True
 
     def owns(self, now):
@@ -129,6 +132,9 @@ class ObservationStore:
             watch = self.get('watch', identity)
             if not self.owns(now) or watch['status'] != 'active' or watch['nextDue'] > now: return None
             if self.exists('run', watch_id=identity, phases=('reading',)): return None
+            # Extend to a full lease window inside the claim write so a max-duration
+            # read after a throttled idle acquire keeps the full 60s commit budget.
+            self.db.execute('UPDATE observation_lease SET until=? WHERE id=1 AND owner=?', (now + LEASE_TTL, self.owner))
             abandoned = next((r for r in self.rows('run', watch_id=identity, phases=('abandoned_read',)) if r['watchRevision'] == watch['revision']), None)
             if abandoned:
                 abandoned.update(owner=self.owner, phase='reading', updatedAt=now)

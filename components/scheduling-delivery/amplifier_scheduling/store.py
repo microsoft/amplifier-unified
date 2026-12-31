@@ -137,15 +137,10 @@ class ScheduleStore:
 
     def acquire(self, now, ttl=30):
         self.recovered = []
-        lease = self.db.execute('SELECT owner,expires FROM scheduler_lease WHERE id=1').fetchone()
-        if lease and lease[0] == self.owner and now + ttl / 2 < lease[1] <= now + ttl:
-            return True
         with self.transaction():
             lease = self.db.execute('SELECT owner,expires FROM scheduler_lease WHERE id=1').fetchone()
             if lease and lease[0] != self.owner and lease[1] > now: return False
             new_owner = lease is None or lease[0] != self.owner
-            if not new_owner and now + ttl / 2 < lease[1] <= now + ttl:
-                return True
             self.db.execute('INSERT OR REPLACE INTO scheduler_lease VALUES(1,?,?)', (self.owner, now + ttl))
             if new_owner:
                 # A pre-start review block is final. Only its notification

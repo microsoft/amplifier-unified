@@ -12,6 +12,8 @@ from amplifier_scheduling.store import ACTIVE_RUNS, fingerprint
 
 # Renew well inside ScheduleStore's 30-second lease while the event loop can
 # still make progress during a slow worker start.
+LEASE_TTL = 30
+LEASE_IDLE_RENEW_THRESHOLD = 15
 LEASE_RENEW_INTERVAL = 10
 
 
@@ -381,18 +383,27 @@ class Schedules:
 
     async def tick(self):
         now = self.clock()
-        if not self.store.acquire(now): return
-        recovered = self.store.recovered
-        if recovered:
-            async with self.app.lock:
-                for run in recovered:
-                    self.decide_notification(self.app._session(run['sessionId']), run)
-                self.changed()
+        # Throttle idle lease-renewal writes to once per half-TTL while clamping
+        # backward clock steps (expires > now + LEASE_TTL) and always renewing
+        # to a full LEASE_TTL window before dispatching due work.
+        if self.store.owns(now + LEASE_IDLE_RENEW_THRESHOLD) and not self.store.owns(now + LEASE_TTL):
+            acquired_fresh = False
+        else:
+            if not self.store.acquire(now): return
+            acquired_fresh = True
+            recovered = self.store.recovered
+            if recovered:
+                async with self.app.lock:
+                    for run in recovered:
+                        self.decide_notification(self.app._session(run['sessionId']), run)
+                    self.changed()
         from .updates import new_work_paused
         if new_work_paused(self.app.state): return
         due = [row for row in self.store.list() if row['status'] == 'active'
                and row.get('nextDue') is not None and row['nextDue'] <= now]
         if not due: return
+        if not acquired_fresh and not self.store.renew(now):
+            return
         renewal = asyncio.create_task(self._renew_lease())
         try:
             await self._run_due(due)
