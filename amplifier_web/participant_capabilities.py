@@ -106,7 +106,7 @@ _EXTERNAL_GUARDED_ACTIONS = (
 )
 
 
-def _validated_explicit_participants(session):
+def validated_explicit_participants(session):
     """Return validated explicit ``session['participants']`` or None if absent/malformed.
 
     Uses ``dict.get`` at top level so calling on a ``ColdRecord`` never triggers
@@ -148,7 +148,7 @@ def capabilities_for(session):
     if not isinstance(session, dict):
         return NATIVE_CAPABILITIES
     external = dict.get(session, 'externalAgent')
-    explicit = _validated_explicit_participants(session)
+    explicit = validated_explicit_participants(session)
     if explicit is not None:
         kinds = {row['kind'] for row in explicit}
         if NATIVE_PARTICIPANT_KIND in kinds:

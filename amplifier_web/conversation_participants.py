@@ -17,9 +17,9 @@ from .participant_capabilities import (
     EXTERNAL_SHARED_CAPABILITIES,
     NATIVE_CAPABILITIES,
     NATIVE_PARTICIPANT_KIND,
-    PARTICIPANT_KINDS,
+    PARTICIPANT_KINDS as PARTICIPANT_KINDS,
     ParticipantCapabilities,
-    _validated_explicit_participants,
+    validated_explicit_participants,
 )
 
 LOCAL_PARTICIPANT_ID = 'local'
@@ -91,7 +91,7 @@ def _is_shared_external(session) -> bool:
 
 def _explicit_participants(session) -> list[dict] | None:
     """Return validated explicit ``session['participants']`` or None if absent/malformed."""
-    return _validated_explicit_participants(session)
+    return validated_explicit_participants(session)
 
 
 def make_native_participant(
@@ -325,31 +325,35 @@ def is_multi_participant(session) -> bool:
     return len(participants_for(session)) > 1
 
 
-def interrupted_stream_author(session, input_id) -> dict[str, str]:
+def interrupted_stream_author(session, input_id, *, messages=None) -> dict[str, str]:
     """Resolve assistant author attribution for an interrupted foreground stream.
 
     Native single-participant conversations omit explicit ``agentId`` /
     ``agentLabel`` fields. Direct external chats attribute their sole binding;
     shared or mixed conversations attribute the addressed ``recipientAgentId``
     from the matching user message when present.
+
+    Pass ``messages`` when the caller already hydrated the message list; when
+    omitted, ``session.get('messages')`` is used so cold messages hydrate.
     """
     if not isinstance(session, dict):
         return {}
     participants = participants_for(session)
     if not participants:
         return {}
-    if len(participants) == 1 and participants[0]['kind'] == NATIVE_PARTICIPANT_KIND:
+    multi = is_multi_participant(session)
+    if not multi and len(participants) == 1 and participants[0]['kind'] == NATIVE_PARTICIPANT_KIND:
         return {}
-    messages = _get(session, 'messages')
+    rows = session.get('messages') if messages is None else messages
     original = next(
         (
-            row for row in reversed(messages)
+            row for row in reversed(rows)
             if isinstance(row, dict) and row.get('inputId') == input_id and row.get('role') == 'user'
         ),
         {},
-    ) if isinstance(messages, list) else {}
+    ) if isinstance(rows, list) else {}
     recipient_id = original.get('recipientAgentId') if isinstance(original, dict) else None
-    if len(participants) == 1:
+    if not multi and len(participants) == 1:
         target = participants[0]
         if recipient_id is None or target['id'] == recipient_id:
             return {'agentId': target['id'], 'agentLabel': target['label']}

@@ -677,3 +677,151 @@ def test_chat_agents_recognizes_explicit_participants_and_observation_fact():
         ],
     }
     assert chat_agents.observation_fact(mixed_after) != before
+
+    # Precedence: explicit participants[] wins over a stale legacy externalAgent dict,
+    # matching participants_for() and capabilities_for().
+    dual_mixed = {
+        **mixed,
+        'externalAgent': {'id': 'legacy-only', 'label': 'Legacy Only', 'sessionId': 'rem-legacy'},
+    }
+    dual_summary, _ = chat_agents.build(dual_mixed)
+    assert dual_summary['primary'] == {'id': 'work', 'label': 'Amplifier'}
+    assert dual_summary['participants'] == [{'id': 'external:soren', 'label': 'Soren', 'count': 1}]
+    assert chat_agents.observation_fact(dual_mixed)[0][0] == 'participants'
+
+
+def test_history_directory_summary_preserves_explicit_participants_for_dormant_rows():
+    from amplifier_web import browser_state, history_directory
+
+    ext_only = {'id': 'conv-ext', 'participants': [make_external_participant('alpha', 'Alpha', execution_session_id='rem-a')]}
+    mixed = {
+        'id': 'conv-mix',
+        'participants': [
+            make_native_participant(execution_session_id='exec-n'),
+            make_external_participant('soren', 'Soren', execution_session_id='rem-s', shared=True),
+        ],
+    }
+    decoupled_native = {'id': 'conv-dec', 'participants': [make_native_participant(execution_session_id='exec-dec')]}
+
+    ext_proj = browser_state.summary(history_directory.summary(ext_only))['participants']
+    assert len(ext_proj) == 1 and ext_proj[0]['kind'] == EXTERNAL_PARTICIPANT_KIND and ext_proj[0]['id'] == 'alpha'
+
+    mix_proj = browser_state.summary(history_directory.summary(mixed))['participants']
+    assert [p['id'] for p in mix_proj] == [LOCAL_PARTICIPANT_ID, 'soren']
+
+    dec_proj = browser_state.summary(history_directory.summary(decoupled_native))['participants']
+    assert dec_proj[0]['executionSessionId'] == 'exec-dec'
+
+
+def test_settle_stream_hydrates_cold_messages_and_preserves_shared_and_direct_edges():
+    import hashlib
+    import sqlite3
+    from amplifier_web.conversation_participants import interrupted_stream_author
+    from amplifier_web.service import settle_stream
+
+    # 1. ColdRecord with retired messages still resolves recipientAgentId during settle_stream().
+    db = sqlite3.connect(':memory:')
+    try:
+        db.execute('CREATE TABLE state_resources (id TEXT PRIMARY KEY, value TEXT)')
+        encoded = json.dumps(
+            [{'id': 'u1', 'role': 'user', 'inputId': 'in-cold', 'recipientAgentId': 'beta', 'text': '@beta hi'}],
+            ensure_ascii=False, sort_keys=True, separators=(',', ':'),
+        )
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
+        db.execute('INSERT INTO state_resources VALUES (?, ?)', (digest, encoded))
+        cold_shared = ColdRecord({
+            'id': 'r-cold',
+            'streaming': 'partial beta',
+            'streamingInputId': 'in-cold',
+            'externalAgent': {
+                'participation': 'shared',
+                'participants': [{'id': 'alpha', 'label': 'Alpha'}, {'id': 'beta', 'label': 'Beta'}],
+            },
+            MARKER: {'messages': {'$resource': digest}},
+        }, db)
+        settle_stream(cold_shared)
+        assert cold_shared['messages'][-1]['agentId'] == 'beta'
+        assert cold_shared['messages'][-1]['agentLabel'] == 'Beta'
+    finally:
+        db.close()
+
+    # 2. Single-member shared room with no matching user message omits attribution (parity with legacy).
+    single_shared = {
+        'id': 'r-solo',
+        'streaming': 'orphan stream',
+        'streamingInputId': 'missing-input',
+        'externalAgent': {'participation': 'shared', 'participants': [{'id': 'solo', 'label': 'Solo'}]},
+        'messages': [],
+    }
+    assert interrupted_stream_author(single_shared, 'missing-input') == {}
+    settle_stream(single_shared)
+    assert 'agentId' not in single_shared['messages'][-1]
+
+    # 3. Direct external chat with mismatched recipientAgentId omits attribution cleanly.
+    direct_mismatch = {
+        'id': 'e-mismatch',
+        'externalAgent': {'id': 'soren', 'label': 'Soren'},
+        'messages': [{'id': 'u1', 'role': 'user', 'inputId': 'in-x', 'recipientAgentId': 'other', 'text': 'hi'}],
+    }
+    assert interrupted_stream_author(direct_mismatch, 'in-x') == {}
+
+
+def test_dict_get_bypasses_overridden_get_in_capabilities_and_participants():
+    from amplifier_web.participant_capabilities import capabilities_for
+
+    class GuardedDict(dict):
+        def get(self, *_args, **_kwargs):
+            raise AssertionError('Must use dict.get, not .get(), to avoid ColdRecord hydration')
+
+    row = GuardedDict({
+        'id': 'g1',
+        'participants': [make_native_participant(execution_session_id='exec-g1')],
+    })
+    assert capabilities_for(row) is NATIVE_CAPABILITIES
+    assert participants_for(row)[0]['executionSessionId'] == 'exec-g1'
+    assert native_execution_id(row) == 'exec-g1'
+
+
+async def test_live_service_transports_and_mixed_and_explicit_external_guards(tmp_path, monkeypatch):
+    from amplifier_web.errors import AppError
+    from amplifier_web.service import AppService
+
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    data_dir = tmp_path / 'data'
+    monkeypatch.setenv('AMPLIFIER_UNIFIED_HOME', str(data_dir))
+    app = AppService(data_dir, workspace=str(ws))
+    try:
+        created = await app.dispatch('session.create', {'workspace': str(ws), 'title': 'Live check'})
+        sid = created['result']['sessionId']
+
+        # All three public transport projections expose identical participants without mutating stored state.
+        stored = app._session(sid, hydrate=False)
+        assert 'participants' not in stored
+        from_browser = next(row for row in app.browser_state()['sessions'] if row['id'] == sid)['participants']
+        from_browser_full = next(row for row in app.browser_state(sid)['sessions'] if row['id'] == sid)['participants']
+        from_session_state = app.session_state(sid)['sessions'][0]['participants']
+        assert from_browser == from_browser_full == from_session_state
+        assert from_session_state[0]['kind'] == NATIVE_PARTICIPANT_KIND
+        assert from_session_state[0]['executionSessionId'] == sid
+        assert 'participants' not in stored
+
+        # Mixed room with explicit participants[] enforces MIXED_SHARED_CAPABILITIES at dispatch().
+        mixed_row = app._session(sid)
+        mixed_row['participants'] = [
+            make_native_participant(execution_session_id=sid),
+            make_external_participant('soren', 'Soren', shared=True),
+        ]
+        with pytest.raises(AppError, match='shared multi-participant conversations'):
+            await app.dispatch('call.start', {'sessionId': sid})
+        with pytest.raises(AppError, match='shared multi-participant conversations'):
+            await app.dispatch('conversation.retry', {'sessionId': sid, 'inputId': 'in-1'})
+
+        # Explicit external-only row without legacy externalAgent fails closed (never KeyError).
+        mixed_row['participants'] = [make_external_participant('soren', 'Soren')]
+        with pytest.raises(AppError, match='external ACP participant'):
+            await app.dispatch('call.start', {'sessionId': sid})
+        with pytest.raises(AppError, match='no configured ACP binding'):
+            await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'hello'})
+    finally:
+        await app.close()

@@ -331,7 +331,7 @@ FIELDS = {
     'description', 'bundle', 'workspace', 'workspaceId', 'workspaceAvailable',
     'workingDirectory', 'executionRevision', 'executionHost', 'executionHandoffId', 'assignmentId', 'interruptionRevision',
     'createdAt', 'updatedAt', 'recentActivityAt', 'navigationActivityAt',
-    'activityPresentation', 'runtimeSessionId', 'nativeIdentity', 'nativeProject', 'externalAgent', 'parentId', 'nativeParentId',
+    'activityPresentation', 'runtimeSessionId', 'nativeIdentity', 'nativeProject', 'externalAgent', 'participants', 'parentId', 'nativeParentId',
     'nativeRevision', 'turnCount', 'shared', 'historyManaged', 'historyLoaded',
     'historyLoading', 'sharedHistoryTotal', 'displayMessageCount', 'sessionKind', 'sessionPurpose', 'location', 'nativeAvailable',
     'historyReadOnlyReason', 'primaryAgent', 'recordedBundle', 'agentName', 'agentRoster', 'status', 'configurationBusy', 'configurationPending', 'fileAccessPending',

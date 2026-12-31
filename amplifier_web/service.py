@@ -37,9 +37,10 @@ def settle_stream(session):
     identity = session.pop('streamingId', None)
     input_id = session.pop('streamingInputId', None)
     if text:
+        messages = session.setdefault('messages', [])
         from .conversation_participants import interrupted_stream_author
-        author = interrupted_stream_author(session, input_id)
-        session.setdefault('messages', []).append({
+        author = interrupted_stream_author(session, input_id, messages=messages)
+        messages.append({
             'id': str(uuid.uuid4()), 'role': 'assistant', 'text': '[Interrupted response]\n\n' + text, 'via': 'call' if str(input_id or '').startswith('voice:') else 'chat',
             'source': 'interrupted-stream', 'partial': True, 'createdAt': time.time(),
             **({'streamId': identity} if identity else {}),
@@ -1186,6 +1187,8 @@ class AppService:
         from .chat_agents import summaries as agent_summaries
         session['agentSummary'] = agent_summaries(self.state, [row], sessions=index.children(row),
                                                   directory=self.directory)[row['id']][0]
+        from .conversation_participants import participants_for
+        session['participants'] = participants_for(row)
         session['workers'] = [{key: value for key, value in worker.items() if key != 'reportReceipts'}
                               for worker in session.get('workers', [])]
         record = self.clients.current_record()
@@ -3610,11 +3613,22 @@ class AppService:
                         raise AppError('Restore this project folder before continuing its chat.', 409)
             if expected_revision is not None and expected_revision != self.state["revision"]:
                 raise AppError("The app changed. Refresh its state and retry.", 409)
-            from .participant_capabilities import capabilities_for, is_external_guarded_action
+            from .participant_capabilities import (
+                capabilities_for,
+                is_external_guarded_action,
+                unsupported_action_error,
+            )
             if is_external_guarded_action(action):
                 external_target = checked_session or args.get('sessionId') or (args.get('id') if action.startswith('session.') else None) or self.state.get('selectedSessionId')
-                if external_target and not capabilities_for(self._session(external_target, hydrate=False)).native_runtime:
-                    self.external_conversations.guard(self._session(external_target), action, args)
+                if external_target:
+                    target_session = self._session(external_target, hydrate=False)
+                    target_caps = capabilities_for(target_session)
+                    if not target_caps.native_runtime:
+                        self.external_conversations.guard(self._session(external_target), action, args)
+                    else:
+                        reason = unsupported_action_error(target_session, action, args, capabilities=target_caps)
+                        if reason is not None:
+                            raise AppError(reason, 409)
             if recovery_operation == 'context.recovery.request':
                 # Fail closed now. A queued request could otherwise become
                 # eligible after the active work ends. No receipt is retained,

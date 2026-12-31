@@ -423,6 +423,18 @@ class ExternalConversations:
 
     def guard(self, session, action, args, *, admitted=False):
         if not is_external(session):
+            from .participant_capabilities import (
+                capabilities_for,
+                unsupported_action_error,
+                validated_explicit_participants,
+            )
+            if validated_explicit_participants(session) is not None:
+                caps = capabilities_for(session)
+                if not caps.native_runtime:
+                    reason = unsupported_action_error(session, action, args, capabilities=caps)
+                    if reason is not None:
+                        raise AppError(reason, 409)
+                    raise AppError('This external participant has no configured ACP binding.', 409)
             return
         from .participant_capabilities import (
             EXTERNAL_DIRECT_CAPABILITIES,

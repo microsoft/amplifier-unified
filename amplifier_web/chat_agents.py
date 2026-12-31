@@ -15,7 +15,7 @@ from .host.config import PRECONFIGURED_BUNDLES
 from .participant_capabilities import (
     EXTERNAL_PARTICIPANT_KIND,
     NATIVE_PARTICIPANT_KIND,
-    _validated_explicit_participants,
+    validated_explicit_participants,
 )
 from .session_files import project_slug
 from .session_identity import native_id
@@ -184,18 +184,10 @@ def build(record, children=(), labels=None, removed=()):
         if run not in removed:
             evidence[run] = evidence.get(run) or name
     found = {}  # casefold ID -> [ID, label, count]
+    explicit = validated_explicit_participants(record)
     external = _get(record, 'externalAgent')
-    explicit = None if isinstance(external, dict) else _validated_explicit_participants(record)
     has_external_participants = False
-    if isinstance(external, dict):
-        has_external_participants = True
-        room = external.get('participants')
-        primary = None if isinstance(room, list) else _external_entry(external)
-        for binding in room if isinstance(room, list) else ():
-            entry = _external_entry(binding) if isinstance(binding, dict) else None
-            if entry and _external_ran(binding):
-                found[entry['id'].casefold()] = [entry['id'], entry['label'], 1]
-    elif explicit is not None:
+    if explicit is not None:
         ext_rows = [row for row in explicit if row['kind'] == EXTERNAL_PARTICIPANT_KIND]
         has_native = any(row['kind'] == NATIVE_PARTICIPANT_KIND for row in explicit)
         has_external_participants = bool(ext_rows)
@@ -213,6 +205,14 @@ def build(record, children=(), labels=None, removed=()):
                 entry = _external_entry(binding)
                 if entry and _explicit_external_ran(binding):
                     found[entry['id'].casefold()] = [entry['id'], entry['label'], 1]
+    elif isinstance(external, dict):
+        has_external_participants = True
+        room = external.get('participants')
+        primary = None if isinstance(room, list) else _external_entry(external)
+        for binding in room if isinstance(room, list) else ():
+            entry = _external_entry(binding) if isinstance(binding, dict) else None
+            if entry and _external_ran(binding):
+                found[entry['id'].casefold()] = [entry['id'], entry['label'], 1]
     else:
         primary = _primary(record, labels)
     for name in evidence.values():
@@ -246,16 +246,17 @@ def build(record, children=(), labels=None, removed=()):
 def observation_fact(row):
     """Local record inputs whose change must refresh cached chat pages."""
     fact = []
+    explicit = validated_explicit_participants(row)
     external = _get(row, 'externalAgent')
-    if isinstance(external, dict):
+    if explicit is not None:
+        fact.append(['participants', [[item.get('id'), item.get('kind'), item.get('label'),
+                                       _explicit_external_ran(item) if item.get('kind') == EXTERNAL_PARTICIPANT_KIND else None]
+                                      for item in explicit]])
+    elif isinstance(external, dict):
         bindings = external.get('participants')
         fact.append(['external', [[item.get('id'), item.get('label'), _external_ran(item)]
                                   for item in (bindings if isinstance(bindings, list) else [external])
                                   if isinstance(item, dict)]])
-    elif (explicit := _validated_explicit_participants(row)) is not None:
-        fact.append(['participants', [[item.get('id'), item.get('kind'), item.get('label'),
-                                       _explicit_external_ran(item) if item.get('kind') == EXTERNAL_PARTICIPANT_KIND else None]
-                                      for item in explicit]])
     if _get(row, 'primaryAgent'):
         fact.append(['primary', _get(row, 'primaryAgent')])
     # Native-owned bundle changes already advance the native catalog revision.
