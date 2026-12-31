@@ -824,10 +824,11 @@ async def test_live_service_transports_and_mixed_and_explicit_external_guards(tm
         with pytest.raises(AppError, match='no configured ACP binding'):
             await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'hello'})
 
-        # Explicit external-only row with empty externalAgent: {} also fails closed (never KeyError: 'id').
-        mixed_row['externalAgent'] = {}
-        with pytest.raises(AppError, match='no configured ACP binding'):
-            await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'hello'})
+        # Explicit external-only row with empty or malformed externalAgent bindings fails closed (never KeyError/TypeError).
+        for bad_binding in ({}, {'participants': []}, {'participants': [{}]}, {'id': 'foo', 'participants': 'bad'}):
+            mixed_row['externalAgent'] = bad_binding
+            with pytest.raises(AppError, match='no configured ACP binding'):
+                await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'hello'})
 
         # Explicit shared external roster overrides stale legacy direct externalAgent for retry guard.
         mixed_row['externalAgent'] = {'id': 'foo', 'label': 'Foo'}
