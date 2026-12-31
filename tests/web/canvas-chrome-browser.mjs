@@ -451,14 +451,12 @@ try{
   const lastTab=strip.getByRole('tab',{name:titles[29],exact:true});
   await requireReachable(lastTab,'Far document');await lastTab.click();await expect(lastTab).toHaveAttribute('aria-selected','true');
   await overviewTab.click();await expect(overviewTab).toHaveAttribute('aria-selected','true');
-  await expect.poll(()=>strip.evaluate(el=>el.scrollLeft/(el.scrollWidth-el.clientWidth))).toBeGreaterThan(.9);
-  const retainedHorizontal=await strip.evaluate(el=>el.scrollLeft);
   for(let cycle=0;cycle<2;cycle++){
-   await expect.poll(()=>strip.evaluate(el=>el.scrollLeft/(el.scrollWidth-el.clientWidth))).toBeGreaterThan(.9);
+   await expect.poll(()=>strip.evaluate(el=>el.scrollLeft)).toBeCloseTo(horizontal,0);
    await expect.poll(()=>overview.evaluate(el=>el.scrollTop)).toBeCloseTo(vertical,0);
    await toggle.click();await expect(panel).toBeHidden();await toggle.click();await expect(overview).toBeVisible();
   }
-  await expect.poll(()=>strip.evaluate(el=>el.scrollLeft/(el.scrollWidth-el.clientWidth))).toBeGreaterThan(.9);
+  await expect.poll(()=>strip.evaluate(el=>el.scrollLeft)).toBeCloseTo(horizontal,0);
   await expect.poll(()=>overview.evaluate(el=>el.scrollTop)).toBeCloseTo(vertical,0);
   await page.emulateMedia({reducedMotion:'no-preference'});
   assert.equal(await overviewTab.evaluate(el=>el.getBoundingClientRect().width),iconWidth,'No expanding-label layout motion to restore');

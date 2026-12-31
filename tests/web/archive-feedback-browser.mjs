@@ -590,7 +590,7 @@ try{
  await headerArchive();
  await expect(page.locator('[data-archive-notice]')).toContainText('Archiving…');
  assert.equal((await state()).view.workSurface||'chat','chat');
- await expect(page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true})).toBeVisible();
+ await expect(page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true})).toBeFocused();
  await page.screenshot({path:output+'/pending.png'});
  await expect.poll(()=>!!release).toBe(true);release();release=null;mode='normal';
  await expect(page.locator('[data-archive-notice]')).toContainText('Chat archived');
@@ -636,7 +636,7 @@ try{
  mode='reject';await headerArchive();
  await expect(page.locator('[data-archive-notice]')).toContainText('Synthetic archive rejection');
  assert.equal((await state()).view.workSurface||'chat','chat');
- await expect(page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true})).toBeVisible();
+ await expect(page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true})).toBeFocused();
  mode='reject200';await headerArchive();
  await expect(page.locator('[data-archive-notice][role="alert"]')).toContainText('Synthetic archive rejection');
  assert.equal((await state()).view.workSurface||'chat','chat');

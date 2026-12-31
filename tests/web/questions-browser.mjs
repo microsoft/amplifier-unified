@@ -151,15 +151,11 @@ try{
   await expect(questions.locator('..')).toHaveAttribute('open','');
   if(output)await page.screenshot({path:join(output,label.replace(/\W+/g,'-')+'-after.png')});
  };
- const history=async({stableUsage=false,usageCalls=0,label='history',viaAction=false}={})=>{
+ const history=async({stableUsage=false,usageCalls=0,label='history'}={})=>{
   const held=stableUsage?await holdUsageRead():null;
-  if(viaAction){
-   await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{panel:'session-details'}}));
-  }else{
-   const menu=await openChatActionsMenu(page);
-   await menu.getByRole('menuitem',{name:'Chat info',exact:true}).click();
-   if(menu._openedCanvas)await page.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
-  }
+  const menu=await openChatActionsMenu(page);
+  await menu.getByRole('menuitem',{name:'Chat info',exact:true}).click();
+  if(menu._openedCanvas)await page.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
   const questions=page.getByText('Questions & answers',{exact:true});
   if(held){
    await completeUsageDuringClick(questions,held,label+' initial');
@@ -823,7 +819,7 @@ try{
  await expect(frame.locator('#value')).toHaveText('1');
  await finishReviewEvidence();
  assert.equal((await check()).sent.length,4);
- await history({viaAction:true});await expect(q).toHaveCount(1);
+ await history();await expect(q).toHaveCount(1);
  await expect(page.locator('.a-question-history').locator(`[data-question-id="${review.question.id}"]`)).toHaveCount(0);
  await close();
  assert.equal(await mountedFrame.evaluate(element=>element.isConnected),true,'History inspection does not duplicate or replace the review');
