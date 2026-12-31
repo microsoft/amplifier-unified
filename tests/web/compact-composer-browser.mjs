@@ -76,7 +76,7 @@ try{
   const conversation=el.closest('[data-part=conversation]'),conversationStyle=getComputedStyle(conversation),inputStyle=getComputedStyle(input);
   const button=node=>{const box=rect(node);return {...box,name:node.getAttribute('aria-label')||node.textContent.trim(),
    hit:node.contains(document.elementFromPoint(box.x+box.width/2,box.y+box.height/2)),
-   kind:node.matches('.a-model-trigger')?'settings':'action'}};
+   kind:node.matches('.a-model-trigger')?'settings':'action',part:node.dataset.part}};
   return {surface:rect(el),input:rect(input),writing:rect(el.querySelector('.a-compose-writing')),
    add:rect(el.querySelector('.a-compose-add')),end:rect(el.querySelector('.a-compose-end')),
    options:rect(el.querySelector('.a-model-trigger')),configuration:rect(el.querySelector('.a-compose-configuration')),
@@ -121,9 +121,11 @@ try{
   near(m.form.y+m.form.height,m.surface.y+m.surface.height,'Accessible hint adds no blank row below the surface');
   assert.equal(m.border,'1px');assert.equal(m.borderStyle,'solid');
   assert.equal(m.overflow,false,'No composer overflow');assert.equal(m.pageOverflow,false,'No page overflow');
-  assert.equal(m.buttons.length,4,'Idle fixture has Add, model, dictation and primary controls');
-  assert.deepEqual(m.buttons.slice(0,3).map(box=>box.name),['Add attachments','Model and reasoning settings','Dictate message']);
-  assert.ok(['Start voice call','Set up voice','Send message'].includes(m.buttons[3].name),'Primary action has its current accessible meaning');
+  assert.equal(m.buttons.length,5,'Idle fixture has Add, model, suggestion, dictation and primary controls');
+  assert.deepEqual([0,1,3].map(index=>m.buttons[index].name),['Add attachments','Model and reasoning settings','Dictate message']);
+  assert.equal(m.buttons[2].part,'suggestion-trigger','Suggestion trigger precedes dictation');
+  assert.ok(['Suggest a message','Restore suggested message','Try a different suggestion','Improve or draft from your message','Draft suggestions unavailable with inline quotes','Cancel suggestion'].includes(m.buttons[2].name),'Suggestion trigger has its current accessible meaning');
+  assert.ok(['Start voice call','Set up voice','Send message'].includes(m.buttons[4].name),'Primary action has its current accessible meaning');
   for(const box of m.buttons){
    assert.ok(box.width>=hit&&box.height>=hit,'Native pointer hit area');
    if(box.kind==='action'){near(box.width,hit,'Icon action width');near(box.height,hit,'Icon action height')}

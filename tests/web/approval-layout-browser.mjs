@@ -146,11 +146,31 @@ try{
   assert.ok(bounds.approvals.every(card=>card.x>=bounds.chat.x&&card.x+card.width<=bounds.chat.x+bounds.chat.width+1),label+': within conversation');
   assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1),label+': no page overflow');
   assert.ok(await cards.evaluateAll(nodes=>nodes.every(el=>el.scrollWidth<=el.clientWidth+1)),label+': no approval overflow');
+  // A long request shows a capped preview. Its full text is one keyboard step
+  // away, reflows in the column and ends inside the transcript's scroll area.
   for(const identity of ['layout-object','layout-string']){
-   const details=page.locator(`[data-approval-id="${identity}"] pre`);
-   await expect(details).toContainText('DETAILS END');
+   const approval=page.locator(`[data-approval-id="${identity}"]`);
+   const toggle=approval.locator('[data-part=approval-toggle-full]');
+   const preview=approval.locator('[data-part=approval-details-preview]');
+   await expect(approval.locator('[data-part=approval-truncation-notice]')).toContainText('Show full request before deciding');
+   await expect(toggle).toHaveAttribute('aria-expanded','false');
+   await expect(preview).toBeVisible();await expect(preview).not.toContainText('DETAILS END');
+   assert.ok(await preview.evaluate(el=>el.scrollWidth<=el.clientWidth+1),label+': long preview tokens reflow');
+   await toggle.focus();await page.keyboard.press('Enter');
+   await expect(toggle).toHaveAttribute('aria-expanded','true');
+   const details=approval.locator('[data-part=approval-full-details]');
+   await expect(details).toContainText('Review item 11:');await expect(details).toContainText('DETAILS END');
    assert.ok(await details.evaluate(el=>el.scrollWidth<=el.clientWidth+1),label+': long detail tokens reflow');
-   assert.ok(await details.evaluate(el=>{el.scrollTop=el.scrollHeight;return el.scrollHeight>el.clientHeight&&el.scrollTop+el.clientHeight>=el.scrollHeight-1}),label+': all details remain scrollable');
+   assert.ok(await approval.evaluate(el=>el.scrollWidth<=el.clientWidth+1&&document.documentElement.scrollWidth<=innerWidth+1),label+': no expanded overflow');
+   assert.ok(await details.evaluate(el=>{
+    el.scrollIntoView({block:'end'});
+    const text=el.firstChild,start=text.textContent.lastIndexOf('DETAILS END'),range=document.createRange();
+    range.setStart(text,start);range.setEnd(text,start+'DETAILS END'.length);
+    const r=range.getBoundingClientRect(),pane=el.closest('[data-part=messages]'),c=pane.getBoundingClientRect();
+    return r.height>0&&r.top>=c.top+pane.clientTop-1&&r.bottom<=c.top+pane.clientTop+pane.clientHeight+1;
+   }),label+': end of the full request reachable');
+   await toggle.focus();await page.keyboard.press('Enter');
+   await expect(toggle).toHaveAttribute('aria-expanded','false');
   }
   // Focus and Tab must reveal both actions, not just create off-screen DOM nodes.
   // Never activate a permission response, including the synthetic one.
@@ -166,9 +186,13 @@ try{
     const previousAccess=previous.getByRole('button',{name:'Access settings',exact:true});
     await page.keyboard.press('Tab');
     if(await previousAccess.count())await visibleControl(previousAccess),await page.keyboard.press('Tab');
-    // Chromium includes the next request's scrollable details in tab order.
-    // Permit that exact reading stop, never skip an arbitrary focused control.
-    if(await approval.evaluate(el=>document.activeElement===el.querySelector('pre')))await page.keyboard.press('Tab');
+    // A long request puts its two reading controls before the note. Require
+    // those exact stops, never skip an arbitrary focused control.
+    const reading=approval.locator('[data-part=approval-request-controls] button');
+    if(identity!==ready.grant){
+     await expect(reading).toHaveCount(2);
+     for(const control of await reading.all())await visibleControl(control),await page.keyboard.press('Tab');
+    }else await expect(reading).toHaveCount(0);
    }
    // The optional note is an exact reading/editing stop before the actions.
    // Keep it empty and verify both directions without dispatching a decision.
