@@ -95,7 +95,7 @@ for(const variant of variants){
    for(const label of ['Thumbs up','Heart','Laugh','Celebrate','Surprised','Sad','Thumbs down','Check']){
     await act('Open reactions for '+label,assistant().getByRole('button',{name:'React to message',exact:true}));
     const picker=assistant().getByRole('group',{name:'Choose reaction',exact:true});
-    await expect(picker.getByRole('button')).toHaveCount(8);
+    await expect(picker.getByRole('button')).toHaveCount(12);
     await act('Choose '+label,picker.getByRole('button',{name:label,exact:true}));
     await expect(assistant().getByRole('button',{name:'Remove '+label+' reaction',exact:true})).toHaveAttribute('aria-pressed','true');
     await expect(peerMessage.getByRole('button',{name:'Remove '+label+' reaction',exact:true})).toBeVisible();
