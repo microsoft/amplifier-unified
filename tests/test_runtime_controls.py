@@ -197,8 +197,8 @@ async def test_disabled_agent_persistence_retains_exact_edited_and_added_definit
     try:
         controls.persist()
         effective_path = controls.state_path().with_name('effective-configuration.json')
-        assert json.loads(effective_path.read_text())['agents']['original'] == (
-            {'instruction': original['instruction']} if bound else original)
+        assert json.loads(effective_path.read_text())['agents']['original'] == {'instruction': original['instruction']}
+        assert 'synthetic-agent-metadata' not in effective_path.read_text()
         await controls.perform('configuration.toggle', {'section': 'agents', 'name': 'original', 'enabled': True})
         controls.coordinator.config['agents']['original'] = copy.deepcopy(edited)
         controls.coordinator.config['agents']['added'] = copy.deepcopy(added)
@@ -207,23 +207,20 @@ async def test_disabled_agent_persistence_retains_exact_edited_and_added_definit
         assert controls.coordinator.config['agents'] == {}
         expected = {'agents': {'original': edited, 'added': added}}
         saved = json.loads(effective_path.read_text())
-        assert saved == (credential_bindings(expected) if bound else expected)
+        assert saved == credential_bindings(expected)
+        assert 'synthetic-' not in effective_path.read_text()
         assert json.loads(controls.state_path().read_text())['configurator']['disabled']['agents'] == ['original', 'added']
         # Saved declarations must not alias a mutable live or retained mapping.
         controls.persist()
         assert json.loads(effective_path.read_text()) == saved
-        if bound:
-            restored_plan, was_bound = rebind_provider_credentials(saved, expected)
-            restored_expected = copy.deepcopy(expected)
-            restored_expected['agents']['original'].pop('api_key')
-            assert was_bound and restored_plan == restored_expected
-            changed = copy.deepcopy(expected)
-            changed['agents']['original']['providers'][0]['source'] = 'different-source'
-            with pytest.raises(ValueError, match='instance/source'):
-                rebind_provider_credentials(saved, changed)
-        else:
-            restored_plan = saved
-            restored_expected = expected
+        restored_plan, was_bound = rebind_provider_credentials(saved, expected)
+        restored_expected = copy.deepcopy(expected)
+        restored_expected['agents']['original'].pop('api_key')
+        assert was_bound and restored_plan == restored_expected
+        changed = copy.deepcopy(expected)
+        changed['agents']['original']['providers'][0]['source'] = 'different-source'
+        with pytest.raises(ValueError, match='instance/source'):
+            rebind_provider_credentials(saved, changed)
         restored, cold_configurator = await make(restored_plan)
         await restored.restore()
         assert restored.coordinator.config['agents'] == {}
@@ -254,7 +251,7 @@ def test_real_core_controls_and_tool_approval():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bound", [False, True])
-async def test_effective_snapshot_sanitizes_only_bound_children_and_restores_exact_selection(
+async def test_effective_snapshot_always_sanitizes_credentials_and_restores_exact_selection(
         tmp_path, monkeypatch, bound):
     import copy
     import json
@@ -318,12 +315,12 @@ async def test_effective_snapshot_sanitizes_only_bound_children_and_restores_exa
         controls.persist()
         effective_path = controls.state_path().with_name("effective-configuration.json")
         effective = json.loads(effective_path.read_text())
-        assert effective == (credential_bindings(plan) if bound else plan)
+        assert effective == credential_bindings(plan)
         assert coordinator.config == original
-        if bound:
-            assert "synthetic-" not in effective_path.read_text()
-            assert effective["providers"][1]["config"]["api_key"] == HOST_CREDENTIAL
-            assert effective["agents"]["worker"]["providers"][0]["config"]["api_key"] == HOST_CREDENTIAL
+        assert "synthetic-" not in effective_path.read_text()
+        assert effective["providers"][0]["config"]["api_key"] == HOST_CREDENTIAL
+        assert effective["providers"][1]["config"]["api_key"] == HOST_CREDENTIAL
+        assert effective["agents"]["worker"]["providers"][0]["config"]["api_key"] == HOST_CREDENTIAL
         assert effective["agents"]["worker"]["agents"]["deep"]["providers"][0]["config"]["api_key"] == "${EXACT_NESTED_KEY}"
         assert json.loads(controls.state_path().read_text())["selection"] == selection
         current = await controls.perform("configuration.providers")
@@ -970,10 +967,12 @@ async def test_effective_snapshot_and_inspection_use_portable_sources(managed_mo
     monkeypatch.setattr(subprocess, 'check_output',
                         lambda *a, **kw: pytest.fail('A checkpoint/read must not invoke Git'))
     controller.persist()
-    saved = json.loads(controller.state_path().with_name('effective-configuration.json').read_text())
+    saved_text = controller.state_path().with_name('effective-configuration.json').read_text()
+    assert 'SYNTHETIC_SECRET' not in saved_text
+    saved = json.loads(saved_text)
     for node in (saved, saved['agents']['child']):
         assert node['providers'][0]['source'] == c.portable
-        assert node['providers'][0]['config']['api_key'] == (HOST_CREDENTIAL if bound else 'SYNTHETIC_SECRET')
+        assert node['providers'][0]['config']['api_key'] == HOST_CREDENTIAL
     inspected = controller.configuration()
     assert inspected['plan']['tools'][0]['source'] == c.portable
     assert inspected['modules'][0]['source'] == c.portable
@@ -1385,10 +1384,13 @@ async def test_mount_capture_never_relabels_a_changed_root_row(provider_source_c
         case.coordinator.config['providers'].append(copy.deepcopy(case.row))
     else:
         case.row['enabled'] = False
+    from amplifier_web.provider_environment import credential_bindings
     expected = copy.deepcopy(case.coordinator.config)
     try:
         case.controls.persist()
-        assert json.loads(case.effective.read_text())['providers'] == expected['providers']
+        saved_text = case.effective.read_text()
+        assert 'synthetic-secret' not in saved_text
+        assert json.loads(saved_text)['providers'] == credential_bindings(expected)['providers']
     finally:
         await case.controls.close()
 
@@ -1493,3 +1495,146 @@ async def test_named_root_instances_keep_distinct_selected_sources(provider_sour
         assert case.resolve.call_count == 2
     finally:
         await case.controls.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bound', [None, False, True])
+async def test_persist_redacts_oauth_and_api_tokens_in_effective_configuration(tmp_path, monkeypatch, bound):
+    """effective-configuration.json never persists plaintext OAuth/API tokens."""
+    import copy
+    import json
+    from types import SimpleNamespace
+    from amplifier_web.provider_environment import HOST_CREDENTIAL, rebind_provider_credentials
+    from amplifier_web.runtime_controls import RuntimeControls
+
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path))
+    secrets = (
+        'gho_synthetic_copilot_oauth_token_12345',
+        'ghu_synthetic_copilot_agent_token_67890',
+        'sk-ant-synthetic-anthropic-key-11111',
+        'synthetic-access-token-22222',
+        'synthetic-refresh-token-33333',
+        'synthetic-client-secret-44444',
+        'synthetic-nested-copilot-gho-55555',
+        'synthetic-team-pulse-key-66666',
+        'synthetic-ci-literal-key-77777',
+    )
+    plan = {
+        'session': {
+            'orchestrator': {'module': 'loop-live'},
+            'context': {'module': 'context-simple', 'config': {'max_tokens': 128000}},
+        },
+        'providers': [
+            {
+                'module': 'provider-github-copilot',
+                'instance_id': 'copilot',
+                'source': 'git+https://github.com/microsoft/amplifier-module-provider-github-copilot@main',
+                'config': {
+                    'github_token': secrets[0],
+                    'copilot_agent_token': secrets[1],
+                    'default_model': 'gpt-5',
+                    'max_output_tokens': 4096,
+                },
+            },
+            {
+                'module': 'provider-anthropic',
+                'instance_id': 'anthropic',
+                'source': 'git+https://github.com/microsoft/amplifier-module-provider-anthropic@main',
+                'config': {
+                    'api_key': secrets[2],
+                    'default_model': 'claude-sonnet-4-5',
+                },
+            },
+            {
+                'module': 'provider-openai-chatgpt',
+                'instance_id': 'chatgpt',
+                'source': 'git+https://github.com/microsoft/amplifier-module-provider-openai-chatgpt@main',
+                'config': {
+                    'token_file_path': '/private/oauth.json',
+                    'access_token': secrets[3],
+                    'refresh_token': secrets[4],
+                    'client_secret': secrets[5],
+                },
+            },
+            {
+                'module': 'provider-openai',
+                'instance_id': 'openai-envref',
+                'source': 'git+https://github.com/microsoft/amplifier-module-provider-openai@main',
+                'config': {'api_key': '${OPENAI_API_KEY}', 'default_model': 'gpt-5'},
+            },
+        ],
+        'agents': {
+            'helper': {
+                'providers': [
+                    {
+                        'module': 'provider-github-copilot',
+                        'instance_id': 'copilot-child',
+                        'source': 'git+https://github.com/microsoft/amplifier-module-provider-github-copilot@main',
+                        'config': {'github_token': secrets[6], 'default_model': 'gpt-5'},
+                    }
+                ],
+            }
+        },
+        'tools': [
+            {'module': 'tool-team-pulse', 'config': {'key': secrets[7], 'url': 'https://pulse.invalid'}},
+            {'module': 'tool-skills', 'config': {'visibility': {'visibility_token_budget': 2500}}},
+        ],
+        'hooks': [
+            {
+                'module': 'hook-context-intelligence',
+                'config': {
+                    'destinations': {
+                        'literal': {'url': 'https://ci-literal.invalid', 'api_key': secrets[8]},
+                        'envref': {'url': 'https://ci-env.invalid', 'api_key': '${GRAPH_API_KEY}'},
+                    }
+                },
+            }
+        ],
+    }
+    original = copy.deepcopy(plan)
+    capabilities = {} if bound is None else {'web.provider_credentials_bound': bound}
+    coordinator = SimpleNamespace(
+        config=plan,
+        session_state={},
+        get=lambda name: None,
+        get_capability=capabilities.get,
+        register_capability=lambda name, value: capabilities.update({name: value}),
+    )
+    session = SimpleNamespace(session_id='copilot-redaction', coordinator=coordinator, config=plan)
+    controls = RuntimeControls(session, SimpleNamespace(generation=None, queued_inputs=0))
+    try:
+        controls.persist()
+        effective_path = controls.state_path().with_name('effective-configuration.json')
+        persisted_text = effective_path.read_text()
+        for secret in secrets:
+            assert secret not in persisted_text
+        persisted = json.loads(persisted_text)
+        # Live coordinator.config stays untouched in memory.
+        assert coordinator.config == original
+        # Provider literals become host credential markers; explicit envrefs stay references.
+        copilot_cfg = persisted['providers'][0]['config']
+        assert copilot_cfg['github_token'] == HOST_CREDENTIAL
+        assert copilot_cfg['copilot_agent_token'] == HOST_CREDENTIAL
+        assert copilot_cfg['default_model'] == 'gpt-5'
+        assert copilot_cfg['max_output_tokens'] == 4096
+        assert persisted['providers'][1]['config']['api_key'] == HOST_CREDENTIAL
+        chatgpt_cfg = persisted['providers'][2]['config']
+        assert chatgpt_cfg['token_file_path'] == '/private/oauth.json'
+        for field in ('access_token', 'refresh_token', 'client_secret'):
+            assert chatgpt_cfg[field] == HOST_CREDENTIAL
+        assert persisted['providers'][3]['config']['api_key'] == '${OPENAI_API_KEY}'
+        assert persisted['agents']['helper']['providers'][0]['config']['github_token'] == HOST_CREDENTIAL
+        # Non-provider literal secrets are omitted; non-secret token settings and envrefs stay intact.
+        assert persisted['tools'][0]['config'] == {'url': 'https://pulse.invalid'}
+        assert persisted['tools'][1]['config']['visibility']['visibility_token_budget'] == 2500
+        assert persisted['session']['context']['config']['max_tokens'] == 128000
+        ci_destinations = persisted['hooks'][0]['config']['destinations']
+        assert 'api_key' not in ci_destinations['literal']
+        assert ci_destinations['envref']['api_key'] == '${GRAPH_API_KEY}'
+        # Persisted output remains rebindable for session forks and inherited chats.
+        rebound, was_bound = rebind_provider_credentials(persisted, original)
+        assert was_bound is True
+        assert rebound['providers'] == original['providers']
+        assert rebound['agents']['helper']['providers'] == original['agents']['helper']['providers']
+    finally:
+        await controls.close()

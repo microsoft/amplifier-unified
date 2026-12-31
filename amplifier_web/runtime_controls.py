@@ -461,10 +461,12 @@ class RuntimeControls:
                 source, instance, provider = captured
                 if providers.get(instance) is provider:
                     row['source'] = source
-        if self.coordinator.get_capability("web.provider_credentials_bound"):
-            from .provider_environment import credential_bindings
-            plan = credential_bindings(plan)
-        write_private(self.state_path().with_name("effective-configuration.json"),json.dumps(plan,default=str))
+        # Never persist plaintext credentials in effective-configuration.json;
+        # retain host-credential markers and explicit env-var references so
+        # forks and inherited chats rebind from authorized host configuration.
+        from .provider_environment import credential_bindings
+        plan = credential_bindings(plan)
+        write_private(self.state_path().with_name("effective-configuration.json"), json.dumps(plan, default=str))
 
     def require_idle(self):
         if getattr(self.runtime, "generation", None) or getattr(self.runtime, "queued_inputs", 0):
