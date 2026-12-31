@@ -5,6 +5,7 @@ import json
 import sqlite3
 import time
 
+import pytest
 from amplifier_web import app_housekeeping as hk
 
 
@@ -114,8 +115,6 @@ def test_compact_legacy_runtime_state_records_cas_preserves_concurrent_writer(tm
     home = tmp_path / 'app'
     db_path = _seed_db(home, {'sess-race': _make_legacy_runtime(25, 80)})
 
-    # Simulate a concurrent writer updating sess-race right after the read-only scan finishes
-    # and before the CAS UPDATE runs.
     from amplifier_web import session_projection
 
     real_compact = session_projection.compact_persisted_runtime_control
@@ -143,44 +142,84 @@ def test_compact_legacy_runtime_state_records_cas_preserves_concurrent_writer(tm
     assert stored == raced_payload
 
 
-def test_compact_legacy_runtime_state_records_resumable_cursor_and_symlink_guard(tmp_path, monkeypatch):
+def test_compact_legacy_runtime_state_records_cursor_advances_across_clean_prefix_and_empty_id(tmp_path, monkeypatch):
     home = tmp_path / 'app'
-    _seed_db(home, {f'sess-{i:02d}': _make_legacy_runtime(10, 70) for i in range(5)})
+    # Include empty-string ID (first in ORDER BY id), clean un-shrinkable prefix,
+    # and trailing legacy rows at an exact batch boundary (total 6 rows, batch_size=2).
+    _seed_db(
+        home,
+        {
+            '': {'configuration.catalog': {'clean': True}},
+            'a-clean-1': {'configuration.catalog': {'clean': True}},
+            'b-legacy-1': _make_legacy_runtime(10, 70),
+            'b-legacy-2': _make_legacy_runtime(10, 70),
+            'c-legacy-3': _make_legacy_runtime(10, 70),
+            'c-legacy-4': _make_legacy_runtime(10, 70),
+        },
+    )
 
-    # Expire deadline after every 2-row batch to prove cursor resumes across sweeps and clears on finish.
-    fake_clock = [100.0]
-    monkeypatch.setattr(hk.time, 'monotonic', lambda: fake_clock[0])
-    real_connect = sqlite3.connect
+    # Deterministic 1-batch-per-sweep budget: every second monotonic() call (the post-batch
+    # deadline check) expires the sweep, INCLUDING batches with zero updates.
+    call_count = [0]
 
-    def advance_on_write_connect(target, *args, **kwargs):
-        conn = real_connect(target, *args, **kwargs)
-        if not kwargs.get('uri'):
-            fake_clock[0] += 10.0
-        return conn
+    def one_batch_clock():
+        call_count[0] += 1
+        # Call 1 = pre-batch check (0.0 < 1.0), Call 2 = post-batch check (2.0 >= 1.0).
+        return 0.0 if (call_count[0] % 2 == 1) else 2.0
 
-    monkeypatch.setattr(hk.sqlite3, 'connect', advance_on_write_connect)
+    monkeypatch.setattr(hk.time, 'monotonic', one_batch_clock)
 
-    total = 0
-    sweeps = 0
-    for _ in range(10):
-        sweeps += 1
-        r = hk.compact_legacy_runtime_state_records(
-            home, set(), deadline=fake_clock[0] + 5.0, batch_size=2,
-        )
-        total += r['removed']
-        if not r['moreWork']:
-            break
-    assert total == 5
-    assert sweeps >= 3
-    assert not (home / hk._RUNTIME_RECORD_CURSOR_FILE).exists()
+    cursor_file = home / hk._RUNTIME_RECORD_CURSOR_FILE
+
+    # Sweep 1: scans '' and 'a-clean-1' (0 compacted), MUST persist cursor 'a-clean-1'.
+    r1 = hk.compact_legacy_runtime_state_records(home, set(), deadline=1.0, batch_size=2)
+    assert r1['removed'] == 0 and r1['moreWork'] is True
+    assert cursor_file.is_file()
+    assert hk._load_runtime_record_cursor(home) == 'a-clean-1'
+
+    # Sweep 2: resumes after 'a-clean-1', compacts 'b-legacy-1' + 'b-legacy-2', persists cursor 'b-legacy-2'.
+    r2 = hk.compact_legacy_runtime_state_records(home, set(), deadline=1.0, batch_size=2)
+    assert r2['removed'] == 2 and r2['moreWork'] is True
+    assert hk._load_runtime_record_cursor(home) == 'b-legacy-2'
+
+    # Sweep 3: compacts 'c-legacy-3' + 'c-legacy-4' (exact batch boundary -> cursor 'c-legacy-4').
+    r3 = hk.compact_legacy_runtime_state_records(home, set(), deadline=1.0, batch_size=2)
+    assert r3['removed'] == 2 and r3['moreWork'] is True
+    assert hk._load_runtime_record_cursor(home) == 'c-legacy-4'
+
+    # Sweep 4: observes EOF after 'c-legacy-4' -> clears cursor and terminates.
+    r4 = hk.compact_legacy_runtime_state_records(home, set(), deadline=1.0, batch_size=2)
+    assert r4 == {'removed': 0, 'reclaimedBytes': 0, 'compactedBytes': 0, 'moreWork': False}
+    assert not cursor_file.exists()
+
+    # Empty-string cursor ID itself must load cleanly when batch_size=1 stops on ''.
+    assert hk._save_runtime_record_cursor(home, '') is True
+    assert hk._load_runtime_record_cursor(home) == ''
+    assert hk._save_runtime_record_cursor(home, None) is True
+    assert not cursor_file.exists()
+
+
+def test_compact_legacy_runtime_state_records_symlink_guards(tmp_path):
+    home = tmp_path / 'app'
+    _seed_db(home, {'s1': _make_legacy_runtime(10, 70), 's2': _make_legacy_runtime(10, 70)})
 
     # Symlinked app.sqlite3 must fail closed without reading or modifying target.
     sym_home = tmp_path / 'sym'
     sym_home.mkdir()
-    (sym_home / 'app.sqlite3').symlink_to(home / 'app.sqlite3')
+    try:
+        (sym_home / 'app.sqlite3').symlink_to(home / 'app.sqlite3')
+    except OSError:
+        pytest.skip('Platform does not permit creating symlinks in test environment')
     assert hk.compact_legacy_runtime_state_records(sym_home, set(), deadline=time.monotonic() + 5.0) == {
         'removed': 0, 'reclaimedBytes': 0, 'compactedBytes': 0, 'moreWork': False,
     }
+
+    # Symlinked cursor destination must be refused without overwriting target or livelocking.
+    outside = tmp_path / 'outside.json'
+    outside.write_text('keep-me', encoding='utf-8')
+    (home / hk._RUNTIME_RECORD_CURSOR_FILE).symlink_to(outside)
+    assert hk._save_runtime_record_cursor(home, 's1') is False
+    assert outside.read_text(encoding='utf-8') == 'keep-me'
 
 
 def test_run_sync_includes_legacy_runtime_state_records_category(tmp_path):

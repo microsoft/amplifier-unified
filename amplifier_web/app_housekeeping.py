@@ -954,6 +954,25 @@ _RUNTIME_RECORD_BATCH = 64
 _RUNTIME_RECORD_CURSOR_FILE = 'housekeeping-runtime-records-cursor.json'
 
 
+def _cursor_target_safe(path: Path) -> bool:
+    """Return True when path is absent or a regular non-link file."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        return False
+    isjunction = getattr(os.path, 'isjunction', None)
+    if callable(isjunction) and isjunction(path):
+        return False
+    reparse_flag = getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+    if reparse_flag and (getattr(st, 'st_file_attributes', 0) & reparse_flag):
+        return False
+    return True
+
+
 def _load_runtime_record_cursor(home: Path) -> str | None:
     path = Path(home) / _RUNTIME_RECORD_CURSOR_FILE
     try:
@@ -961,22 +980,23 @@ def _load_runtime_record_cursor(home: Path) -> str | None:
             return None
         data = json.loads(path.read_text(encoding='utf-8'))
         val = data.get('lastId') if isinstance(data, dict) else None
-        return val if isinstance(val, str) and val else None
+        return val if isinstance(val, str) else None
     except (OSError, ValueError):
         return None
 
 
-def _save_runtime_record_cursor(home: Path, last_id: str | None) -> None:
+def _save_runtime_record_cursor(home: Path, last_id: str | None) -> bool:
     import tempfile
     path = Path(home) / _RUNTIME_RECORD_CURSOR_FILE
     tmp: Path | None = None
     try:
         if last_id is None:
-            if path.exists() and not _is_link_or_reparse(path):
-                path.unlink(missing_ok=True)
-            return
-        if not _unlinked_ancestors_strict(path.parent) or _is_link_or_reparse(path):
-            return
+            if not _cursor_target_safe(path):
+                return False
+            path.unlink(missing_ok=True)
+            return True
+        if not _unlinked_ancestors_strict(path.parent) or not _cursor_target_safe(path):
+            return False
         with tempfile.NamedTemporaryFile(
             mode='w', encoding='utf-8', dir=path.parent,
             prefix='.runtime-rec-cursor-', suffix='.tmp', delete=False,
@@ -989,12 +1009,13 @@ def _save_runtime_record_cursor(home: Path, last_id: str | None) -> None:
             os.chmod(tmp, 0o600)
         except OSError:
             pass
-        if not _unlinked_ancestors_strict(path.parent) or _is_link_or_reparse(path):
-            return
+        if not _unlinked_ancestors_strict(path.parent) or not _cursor_target_safe(path):
+            return False
         os.replace(tmp, path)
         tmp = None
+        return True
     except OSError:
-        pass
+        return False
     finally:
         if tmp is not None:
             try:
@@ -1014,9 +1035,10 @@ def compact_legacy_runtime_state_records(
 
     Applies the same ``compact_persisted_runtime_control`` transform used on writes
     using bounded compare-and-swap (``WHERE kind='runtime' AND id=? AND value=?``)
-    updates so concurrent writers can never be overwritten and ``PRAGMA synchronous=FULL``
-    remains intact. Reports compacted SQLite payload bytes under ``compactedBytes``
-    (leaving ``reclaimedBytes=0`` so OS ``removedFileBytes`` is not inflated).
+    updates with explicit ``PRAGMA synchronous=FULL`` so concurrent writers can
+    never be overwritten. Reports compacted SQLite payload bytes under
+    ``compactedBytes`` (leaving ``reclaimedBytes=0`` so OS ``removedFileBytes``
+    is not inflated).
     """
     if active_session_ids is None:
         return {'removed': 0, 'reclaimedBytes': 0, 'compactedBytes': 0, 'moreWork': False}
@@ -1039,7 +1061,7 @@ def compact_legacy_runtime_state_records(
     ro: sqlite3.Connection | None = None
     try:
         ro = sqlite3.connect(
-            app_db.resolve().as_uri() + '?mode=ro',
+            app_db.absolute().as_uri() + '?mode=ro',
             uri=True,
             timeout=1.0,
         )
@@ -1097,6 +1119,7 @@ def compact_legacy_runtime_state_records(
                 wdb: sqlite3.Connection | None = None
                 try:
                     wdb = sqlite3.connect(app_db, timeout=1.0, isolation_level=None)
+                    wdb.execute('PRAGMA synchronous=FULL')
                     wdb.execute('PRAGMA temp_store=MEMORY')
                     wdb.execute('PRAGMA busy_timeout=1000')
                     wdb.execute('BEGIN IMMEDIATE')
@@ -1113,12 +1136,13 @@ def compact_legacy_runtime_state_records(
                     wdb.execute('COMMIT')
                     compacted += batch_compacted
                     compacted_bytes += batch_bytes
-                except sqlite3.Error:
+                except sqlite3.Error as exc:
                     if wdb is not None and wdb.in_transaction:
                         try:
                             wdb.execute('ROLLBACK')
                         except sqlite3.Error:
                             pass
+                    LOG.warning('Runtime state_records compaction write batch failed: %s', exc)
                     db_error = True
                     break
                 finally:
@@ -1134,7 +1158,8 @@ def compact_legacy_runtime_state_records(
             if time.monotonic() >= deadline:
                 hit_deadline = True
                 break
-    except (OSError, sqlite3.Error):
+    except (OSError, sqlite3.Error) as exc:
+        LOG.warning('Runtime state_records compaction scan failed: %s', exc)
         db_error = True
     finally:
         if ro is not None:
@@ -1143,12 +1168,12 @@ def compact_legacy_runtime_state_records(
             except sqlite3.Error:
                 pass
         if hit_deadline or db_error:
-            if last_id is not None:
-                _save_runtime_record_cursor(home, last_id)
+            cursor_saved = _save_runtime_record_cursor(home, last_id) if last_id is not None else False
         else:
             _save_runtime_record_cursor(home, None)
+            cursor_saved = True
 
-    more_work = bool(hit_deadline and not db_error and (compacted > 0 or last_id != start_cursor))
+    more_work = bool(hit_deadline and not db_error and cursor_saved and (compacted > 0 or last_id != start_cursor))
     return {
         'removed': compacted,
         'reclaimedBytes': 0,
