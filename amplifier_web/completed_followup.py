@@ -31,12 +31,16 @@ def independent_authority(service, source, target):
     assignment = service.assignments.current(target)
     if assignment and (assignment['status'] != 'active' or assignment['ownerSessionId'] != target['id']):
         return None  # Another manager's commissioned worker still uses its owner.
+    pair = full_pair(service, source, target)
+    return {**pair, 'targetAssignmentId': assignment['id'] if assignment else None} if pair else None
+
+
+def full_pair(service, source, target):
     sender = service.access_mode.snapshot(source)
     recipient = service.access_mode.snapshot(target)
     if sender['mode'] != 'full' or recipient['mode'] != 'full':
         return None
-    return {'sourceAccessRevision': sender['revision'], 'targetAccessRevision': recipient['revision'],
-            'targetAssignmentId': assignment['id'] if assignment else None}
+    return {'sourceAccessRevision': sender['revision'], 'targetAccessRevision': recipient['revision']}
 
 
 def matches_request(service, receipt, task):

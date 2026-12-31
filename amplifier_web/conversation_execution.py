@@ -25,7 +25,7 @@ def _turn(session):
     return next((row for row in tree.get("turns", ()) if row.get("id") == tree.get("currentTurnId")), {})
 
 
-def _authority(service, session, origin, caller):
+def _authority(service, action, session, origin, caller):
     from .participant_capabilities import capabilities_for
     if not capabilities_for(session).native_runtime or session.get("sessionKind", "root") != "root":
         raise AppError("Pause and Resume belong to this app's root conversations.", 409)
@@ -34,10 +34,17 @@ def _authority(service, session, origin, caller):
     if session.get("historyReadOnlyReason") or session.get("historyError"):
         raise AppError("This conversation's saved ownership cannot be verified.", 409)
     if origin not in {"ui", "user"}:
+        source = session
         if caller != session["id"]:
-            raise AppError("Pause and Resume must target the calling conversation.", 403)
-        service.collaboration.source({}, origin, caller, hydrate=False)
-        service.collaboration.active_binding(session)
+            source = service.collaboration.source({}, origin, caller, hydrate=False)
+            from .peer_recovery import authority
+            if action != "conversation.resume" or not authority(service, source, session):
+                raise AppError("Pause must target the calling conversation. Resuming another "
+                               "conversation requires Full access for both, and another manager's "
+                               "commissioned worker is resumed by its owner.", 403)
+        else:
+            service.collaboration.source({}, origin, caller, hydrate=False)
+        service.collaboration.active_binding(source)
 
 
 def _same_execution(session, target, boundary):
@@ -134,7 +141,7 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
     sid = args["sessionId"]
     # Capture placement before waiting for the existing mutation lock.
     session = service._session(sid, hydrate=False)
-    _authority(service, session, origin, caller)
+    _authority(service, action, session, origin, caller)
     target = _source(session)
     try:
         placement = service.portability.write_context(sid)
@@ -143,7 +150,7 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
 
     async with service.lock:
         session = service._session(sid, hydrate=False)
-        _authority(service, session, origin, caller)
+        _authority(service, action, session, origin, caller)
         previous = service.db.execute("SELECT fingerprint,receipt FROM commands WHERE id=?", (command_id,)).fetchone()
         if previous:
             if previous[0] != fingerprint:
@@ -219,7 +226,7 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
 
     def current():
         session = service._session(sid, hydrate=False)
-        _authority(service, session, origin, caller)
+        _authority(service, action, session, origin, caller)
         if admission_check:
             admission_check()
         work_guard(service, action, args, origin, caller, final=True)

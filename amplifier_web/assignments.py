@@ -39,7 +39,7 @@ def definitions(schema, string):
         'assignment.set': ('Owner sets revision-bound aggregate limits. Null maxOpenTasks/maxMembers/maxConcurrentCalls means no count limit. maxMembers counts current bound and reserved members, not retired history. Per-call reservations are allowances, not exact provider spend caps. Existing effects may finish.', schema({**revision, **limits}, ['sessionId', 'expectedRevision'])),
         'assignment.integration': ('Owner explicitly assigns integration responsibility to a current member, or clears it. Does not start work, enroll peers or grant execution authority.', schema({**revision, 'responsibleSessionId': {'type': ['string', 'null'], 'minLength': 1, 'maxLength': 200}}, ['sessionId', 'expectedRevision', 'responsibleSessionId'])),
         'assignment.stop': ('Owner closes assignment admission before requesting interruption of still-bound roots and native children. Does not stop independent peers or remove resources.', schema(revision, ['sessionId', 'expectedRevision'])),
-        'assignment.resume': ('User reopens a settled stopped assignment for new requests, preserving members, shared tasks and cumulative usage. Does not send input, resume paused tasks or replay queued work.', schema(revision, ['sessionId', 'expectedRevision'])),
+        'assignment.resume': ('The user, or a Full-access agent for a Full-access owner (pass the owner as sessionId), reopens a settled stopped assignment for new requests, preserving members, shared tasks and cumulative usage. Does not send input, resume paused tasks or replay queued work.', schema(revision, ['sessionId', 'expectedRevision'])),
         'assignment.detach': ('User detaches this idle conversation after assignment work settles, retaining attributed usage. Does not resume or send input.', schema(revision, ['sessionId', 'expectedRevision'])),
         'assignment.retire': ('Owner ends a settled member’s participation and releases its member slot, without claiming its objective succeeded. Unfinished saved tasks and failed settings stay unchanged. Requires settled writers, settings work, inputs, calls, shared task claims and test resources; sends no input and clears no Stop. Later readmission is separate; standing Full reuse still requires proven completed or absent local work.', schema({**revision, 'targetSessionId': string(200)}, ['sessionId', 'targetSessionId', 'expectedRevision'])),
     }
@@ -391,7 +391,10 @@ class Assignments:
             from .assignment_brief import dispatch
             return dispatch(self, args, origin, caller)
         collaboration = self.service.collaboration
-        source = collaboration.source({'sessionId': args['sessionId']}, origin, caller)
+        source = actor = collaboration.source({'sessionId': args['sessionId']}, origin, caller)
+        if action == 'assignment.resume' and origin not in {'ui', 'user'} and source['id'] != args['sessionId']:
+            # A stopped owner admits no new turn, so another chat must reopen it.
+            source = self.service._session(args['sessionId'], hydrate=False)
         if source['id'] != args['sessionId']:
             collaboration.error('Assignment actions belong to the calling conversation.')
         if action == 'assignment.read':
@@ -404,7 +407,7 @@ class Assignments:
             if duplicate:
                 return duplicate
             if origin not in {'ui', 'user'}:
-                collaboration.active_binding(source)
+                collaboration.active_binding(actor)
             value = self.current(source)
             if action == 'assignment.start':
                 value = self.ensure(source, identity)
@@ -414,8 +417,9 @@ class Assignments:
                 if action != 'assignment.detach' and source['id'] != value['ownerSessionId']:
                     collaboration.error('Only the commissioning owner can control this assignment.')
                 if action == 'assignment.resume':
-                    if origin not in {'ui', 'user'}:
-                        collaboration.error('Only the user can resume a stopped assignment.')
+                    if origin not in {'ui', 'user'} and not all(
+                            self.service.access_mode.full(row) for row in (actor, source)):
+                        collaboration.error('Resuming a stopped assignment requires the user or Full access for both chats.')
                     if value['status'] != 'stopped':
                         collaboration.error('Only a stopped assignment can resume.', 409)
                     unknown = self.require_settled(value)
