@@ -8,7 +8,7 @@ import pytest
 
 from amplifier_web.external_conversation import bindings, is_shared
 from test_automatic_history import app_factory
-from test_external_conversation import until
+from test_external_conversation import settle_tasks, until
 from test_acp_participant import operations
 
 
@@ -682,12 +682,6 @@ async def test_shared_room_rejects_conversation_retry_explicitly(app_factory, tm
     assert rejected.value.status == 409
     assert len(work(tmp_path, 'alpha')) == before_alpha
     assert len(work(tmp_path, 'beta')) == before_beta
-
-
-async def settle_tasks(app):
-    """Wait for background work. A newer publication may cancel a pending progress flush."""
-    results = await asyncio.gather(*list(app.tasks), return_exceptions=True)
-    assert not [result for result in results if isinstance(result, Exception)], results
 
 
 async def test_shared_room_completion_marks_unread_notifies_and_skips_stopped_turns(

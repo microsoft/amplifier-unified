@@ -756,9 +756,16 @@ async def test_retry_external_rolls_back_state_if_endpoint_changes_between_dispa
 
 
 async def settle_tasks(app):
-    """Wait for background work. A newer publication may cancel a pending progress flush."""
-    results = await asyncio.gather(*list(app.tasks), return_exceptions=True)
-    assert not [result for result in results if isinstance(result, Exception)], results
+    """Wait for background work. Only a superseded progress flush may end cancelled."""
+    tasks = list(app.tasks)
+    results = await asyncio.gather(*tasks, return_exceptions=True)
+    failures = [
+        (task, result) for task, result in zip(tasks, results)
+        if isinstance(result, BaseException)
+        and not (isinstance(result, asyncio.CancelledError)
+                 and task.get_coro().__name__ == '_flush_progress')
+    ]
+    assert not failures, failures
 
 
 async def test_external_completion_marks_unread_notifies_settles_navigation_and_persists(
