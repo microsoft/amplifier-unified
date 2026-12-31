@@ -865,18 +865,11 @@ async def test_retention_atomic_excess_trim_and_idle_loop_skip(service):
         assert not any('ORDER BY seq DESC' in sql and 'OFFSET' in sql for sql in traced)
     finally:
         collector._db = original_db
-    # Guard the SQLite query plan (especially SQLite 3.53+, where UNION degraded to scanning sqlite_autoindex_records_1).
+    # Guard the actual production SQLite query plan (especially SQLite 3.53+,
+    # where UNION degraded to scanning sqlite_autoindex_records_1).
     with collector._db() as db:
         plan_lines = [
-            row[3] for row in db.execute(
-                'EXPLAIN QUERY PLAN '
-                'SELECT id FROM records WHERE at < :cutoff '
-                'OR seq IN ('
-                'SELECT seq FROM records ORDER BY seq ASC '
-                'LIMIT CASE WHEN :max_records >= 0 THEN max((SELECT count(*) FROM records) - :max_records, 0) ELSE 0 END)',
-                {'cutoff': cutoff, 'max_records': 5},
-            ).fetchall()
+            row[3] for row in db.execute('EXPLAIN QUERY PLAN ' + retention_sql[0]).fetchall()
         ]
     assert any('record_at' in line for line in plan_lines)
     assert not any('sqlite_autoindex_records_1' in line for line in plan_lines)
-
