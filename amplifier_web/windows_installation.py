@@ -25,6 +25,8 @@ from urllib.parse import urlsplit
 def owner_notice(message, *, confirm=False):
     """Ordinary signed-in-owner dialog; never a trust import or elevation."""
     import ctypes
+    from . import windows_start
+    windows_start.release_for_dialog()
     if os.name != "nt":
         raise RuntimeError("The installation dialog requires native Windows.")
     dialog = ctypes.WinDLL("user32", use_last_error=True).MessageBoxW
@@ -53,6 +55,10 @@ class AddressUnavailable(RuntimeError):
     def __init__(self, kind, port):
         super().__init__("The installation address is unavailable; no existing host was adopted or stopped.")
         self.kind, self.port = kind, port
+
+
+class HostAlreadyRunning(RuntimeError):
+    """The installation's host is already running, so its saved address is not moved."""
 
 
 def address_message(problem):
@@ -134,6 +140,8 @@ async def change_address(root, launcher, environment):
     home = locations.home(root)
     task, spec = await asyncio.to_thread(windows_service._read, home)
     if spec is not None and (task.get("instances") != 0 or task.get("state") != 3):
+        if task.get("instances") == 1 and task.get("state") == 4:
+            raise HostAlreadyRunning("The address can change only while this installation's host is stopped.")
         raise RuntimeError("The address can change only while this installation's host is stopped.")
     config = load_server_config(home)
     port = await asyncio.to_thread(windows_ports.select)
@@ -228,6 +236,8 @@ def review_browser_trust(root, urls, pin, *, fresh=None):
     state = settled_trust(urls, pin)
     if state == "trusted":
         return True
+    from . import windows_start
+    windows_start.release_for_dialog()
     if state == "unreachable":
         owner_notice("Amplifier is still starting, for example to finish an update. "
                      "Open Amplifier again in a minute. Nothing on this PC was changed.")
@@ -289,9 +299,11 @@ def review_browser_trust(root, urls, pin, *, fresh=None):
             "Open Amplifier again to see the Windows question once more, and select Yes.")
         return False
     if outcome in {"added", "present"}:
+        windows_start.resume_after_dialog()
         state = settled_trust(urls, pin)
         if state == "trusted":
             return True
+        windows_start.release_for_dialog()
         if state == "unreachable":
             owner_notice("Windows accepted Amplifier's certificate. Amplifier is restarting now, "
                          "for example to finish an update. Open Amplifier again in a minute.")

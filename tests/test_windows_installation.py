@@ -562,6 +562,54 @@ def test_windowless_notice_failure_is_not_approval(monkeypatch):
         setup.owner_notice("Review?", confirm=True)
 
 
+def test_owner_notice_releases_active_start_lock_before_showing_dialog(tmp_path, monkeypatch):
+    import ctypes
+    from contextlib import contextmanager
+    from amplifier_web import windows_start
+    events = []
+
+    @contextmanager
+    def only(root):
+        events.append("lock")
+        try:
+            yield
+        finally:
+            events.append("unlock")
+
+    @contextmanager
+    def sign():
+        events.append("sign")
+        try:
+            yield SimpleNamespace(step=lambda name: None)
+        finally:
+            events.append("sign gone")
+
+    class Dialog:
+        def __call__(self, parent, message, title, flags):
+            events.append("dialog")
+            return 1
+
+    monkeypatch.setattr(windows_start, "only", only)
+    monkeypatch.setattr(windows_start, "sign", sign)
+    monkeypatch.setattr(setup.os, "name", "nt")
+    monkeypatch.setattr(ctypes, "WinDLL", lambda *a, **kw: SimpleNamespace(MessageBoxW=Dialog()), raising=False)
+    with windows_start.session(tmp_path):
+        assert setup.owner_notice("Message") is True
+    assert events == ["lock", "sign", "sign gone", "unlock", "dialog"]
+
+
+def test_repair_distinguishes_already_running_host_from_unsafe_task_states(installation):
+    owned(installation, state=4, instances=1)
+    root, _, calls, _ = installation
+    with pytest.raises(setup.HostAlreadyRunning, match="stopped"):
+        asyncio.run(setup.change_address(root, root / "host/Scripts/amplifier-unified.exe", {}))
+    assert calls == []
+    owned(installation, state=2, instances=0)
+    with pytest.raises(RuntimeError, match="stopped") as failed:
+        asyncio.run(setup.change_address(root, root / "host/Scripts/amplifier-unified.exe", {}))
+    assert not isinstance(failed.value, setup.HostAlreadyRunning)
+
+
 @pytest.mark.parametrize("native", [False, True])
 @pytest.mark.parametrize("exit_code", [0, 2])
 async def test_captured_cli_children_never_need_a_windows_console(monkeypatch, native, exit_code):

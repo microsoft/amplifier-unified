@@ -121,6 +121,92 @@ def test_the_lock_of_a_running_start_for_each_answer_of_windows(tmp_path, monkey
         assert entered == [True]
 
 
+def test_session_releases_and_reacquires_lock_on_owning_thread_even_from_a_worker(tmp_path, monkeypatch):
+    """Win32 mutexes have thread affinity: release/resume from a worker thread must run on the owner thread."""
+    events = []
+    held = {"active": False, "busy": False}
+
+    @contextmanager
+    def only(root):
+        if held["active"] or held["busy"]:
+            raise windows_start.Running()
+        held["active"] = True
+        events.append(("lock", threading.get_ident()))
+        try:
+            yield
+        finally:
+            held["active"] = False
+            events.append(("unlock", threading.get_ident()))
+
+    @contextmanager
+    def sign():
+        events.append(("sign", threading.get_ident()))
+        try:
+            yield SimpleNamespace(step=lambda name: events.append(("step", name)))
+        finally:
+            events.append(("sign gone", threading.get_ident()))
+
+    monkeypatch.setattr(windows_start, "only", only)
+    monkeypatch.setattr(windows_start, "sign", sign)
+
+    # Outside any session, dialog hooks are safe no-ops.
+    windows_start.release_for_dialog()
+    windows_start.resume_after_dialog()
+    assert events == []
+
+    async def exercise():
+        owner = threading.get_ident()
+        with windows_start.session(tmp_path, loop=asyncio.get_running_loop()) as active:
+            active.step("address")
+
+            def worker():
+                assert threading.get_ident() != owner
+                assert held["active"] is True
+                windows_start.release_for_dialog()
+                assert held["active"] is False
+                # Repeated release is a safe no-op.
+                windows_start.release_for_dialog()
+                # Another start can take the lock while the dialog is open.
+                with windows_start.only(tmp_path):
+                    events.append(("other-start",))
+                # Resuming re-acquires the lock on the owning thread.
+                windows_start.resume_after_dialog()
+                assert held["active"] is True
+                # Release again, then simulate another start holding the lock on resume.
+                windows_start.release_for_dialog()
+                held["busy"] = True
+                try:
+                    with pytest.raises(windows_start.Running):
+                        windows_start.resume_after_dialog()
+                finally:
+                    held["busy"] = False
+
+            await asyncio.to_thread(worker)
+        # An exited session never re-acquires the lock if an orphaned callback runs later.
+        active.acquire()
+        assert held["active"] is False
+        return owner
+
+    owner = asyncio.run(exercise())
+    assert held["active"] is False
+    # Exclude the simulated competing start taken directly on the worker thread.
+    other_idx = events.index(("other-start",))
+    session_events = [
+        event for index, event in enumerate(events)
+        if index not in {other_idx - 1, other_idx, other_idx + 1}
+        and event[0] in {"lock", "unlock", "sign", "sign gone"}
+    ]
+    # Every session lock/unlock/sign/sign gone happened on the owning event-loop thread.
+    assert session_events and all(thread_id == owner for _, thread_id in session_events)
+    assert [event[0] for event in events] == [
+        "lock", "sign", "step",
+        "sign gone", "unlock",
+        "lock", "other-start", "unlock",
+        "lock", "sign",
+        "sign gone", "unlock",
+    ]
+
+
 def _user():
     import ctypes as C
     from ctypes import wintypes as W
