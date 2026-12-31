@@ -412,6 +412,8 @@ def project(session, *, resolver=None, message_overlay=None, work_overlay=None):
     if 'execution' in result or dict.get(status_source, '_reportedPlan') is not None:
         result['execution'] = {**result.get('execution', {}),
                                'plan': deepcopy(dict.get(status_source, '_reportedPlan'))}
+    from .conversation_participants import participants_for
+    result['participants'] = participants_for(status_source)
     return result
 
 

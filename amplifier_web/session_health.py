@@ -740,14 +740,16 @@ def _belongs_to_failure(event, data, session):
 
 
 def inspect_session(home, session):
+    from .conversation_participants import native_execution_id, participants_for
     from .host.storage import SessionStore
     from .support_diagnostics import environment, event_detail
-    identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    identity = native_execution_id(session) or session['id']
     report = {'diagnosticsSchema': 2, 'environment': environment(),
               'capture': {'scope': 'bounded metadata; no prompts, tool arguments or provider payloads',
                           'limitations': ['Historical events may be unavailable or outside the bounded tail.'],
                           'sources': []},
               'sessionId': session['id'], 'runtimeSessionId': identity,
+              'participants': participants_for(session),
               'title': session.get('title', ''), 'workspace': session.get('workspace', ''),
               'bundle': session.get('bundle', ''), 'status': session.get('status', ''),
               'selection': session.get('selection', {}), 'workReplayed': False,

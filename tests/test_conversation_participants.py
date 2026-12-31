@@ -157,7 +157,12 @@ def test_session_creation_and_migrate_ignore_native_identity_without_runtime_id(
         {'id': 'p-conv', 'workspace': str(ws), 'runtimeSessionId': 'p-rt', 'nativeIdentity': 'p-nat'},
         {'tools': []},
     )
-    assert policy_sids == ['p-rt']
+    session_creation._project_host_policy(
+        service,
+        {'id': 'p-conv2', 'workspace': str(ws), 'nativeIdentity': 'p-nat-only'},
+        {'tools': []},
+    )
+    assert policy_sids == ['p-rt', 'p-nat-only']
 
     # source_settings resolves settings_paths using session['id'], not nativeIdentity.
     seen_session_ids = []
@@ -479,3 +484,196 @@ def test_non_dict_inputs_are_safe(bad):
     assert has_decoupled_execution_id(bad) is False
     assert is_mixed_conversation(bad) is False
     assert is_multi_participant(bad) is False
+
+
+def test_sparse_explicit_entry_in_shared_room_gets_shared_capabilities():
+    sparse_shared = {
+        'id': 'conv-sparse-shared',
+        'externalAgent': {'participation': 'shared', 'participants': [{'id': 'soren', 'label': 'Soren'}]},
+        'participants': [{'id': 'soren', 'kind': EXTERNAL_PARTICIPANT_KIND}],
+    }
+    rows = participants_for(sparse_shared)
+    assert len(rows) == 1
+    assert rows[0]['capabilities'] == capabilities_dict(EXTERNAL_SHARED_CAPABILITIES)
+    assert rows[0]['capabilities']['retry'] is False
+
+
+def test_interrupted_stream_author_and_settle_stream_across_shapes():
+    from amplifier_web.conversation_participants import interrupted_stream_author
+    from amplifier_web.service import settle_stream
+
+    # 1. Native single-participant chat omits agentId/agentLabel.
+    native = {
+        'id': 'n1', 'streaming': 'partial native', 'streamingInputId': 'in-1',
+        'messages': [{'id': 'm1', 'role': 'user', 'inputId': 'in-1', 'text': 'hi'}],
+    }
+    assert interrupted_stream_author(native, 'in-1') == {}
+    settle_stream(native)
+    assert 'agentId' not in native['messages'][-1]
+    assert native['messages'][-1]['text'] == '[Interrupted response]\n\npartial native'
+
+    # 2. Direct external chat attributes its sole binding even without a matching user message.
+    direct = {
+        'id': 'e1', 'streaming': 'partial soren', 'streamingInputId': 'in-2',
+        'externalAgent': {'id': 'soren', 'label': 'Soren'},
+        'messages': [],
+    }
+    assert interrupted_stream_author(direct, 'in-2') == {'agentId': 'soren', 'agentLabel': 'Soren'}
+    settle_stream(direct)
+    assert direct['messages'][-1]['agentId'] == 'soren'
+    assert direct['messages'][-1]['agentLabel'] == 'Soren'
+
+    # 3. Shared external room attributes the addressed recipientAgentId and never crashes when missing.
+    shared = {
+        'id': 'r1',
+        'externalAgent': {
+            'participation': 'shared',
+            'participants': [{'id': 'alpha', 'label': 'Alpha'}, {'id': 'beta', 'label': 'Beta'}],
+        },
+        'messages': [
+            {'id': 'u1', 'role': 'user', 'inputId': 'in-a', 'recipientAgentId': 'beta', 'text': '@beta hi'},
+            {'id': 'u2', 'role': 'user', 'inputId': 'in-none', 'text': 'everyone hi'},
+        ],
+    }
+    assert interrupted_stream_author(shared, 'in-a') == {'agentId': 'beta', 'agentLabel': 'Beta'}
+    assert interrupted_stream_author(shared, 'in-none') == {}
+    assert interrupted_stream_author(shared, 'in-missing') == {}
+
+    # 4. Mixed room with explicit participants[] attributes the addressed participant.
+    mixed = {
+        'id': 'm1',
+        'participants': [
+            make_native_participant(execution_session_id='exec-local'),
+            make_external_participant('soren', 'Soren', shared=True),
+        ],
+        'messages': [
+            {'id': 'u1', 'role': 'user', 'inputId': 'in-s', 'recipientAgentId': 'soren', 'text': '@soren'},
+            {'id': 'u2', 'role': 'user', 'inputId': 'in-l', 'recipientAgentId': LOCAL_PARTICIPANT_ID, 'text': '@local'},
+        ],
+    }
+    assert interrupted_stream_author(mixed, 'in-s') == {'agentId': 'soren', 'agentLabel': 'Soren'}
+    assert interrupted_stream_author(mixed, 'in-l') == {'agentId': LOCAL_PARTICIPANT_ID, 'agentLabel': 'Amplifier'}
+    assert interrupted_stream_author(None, 'in-s') == {}
+
+
+def test_read_time_participants_projections_in_browser_state_detail_and_inspect(tmp_path):
+    from amplifier_web import browser_detail, browser_state, session_health
+
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+
+    # Native legacy row: summary & detail project canonical participants without mutating source row.
+    native = {'id': 'conv-n1', 'workspace': str(ws), 'title': 'Native', 'status': 'idle', 'messages': [], 'workers': [], 'approvals': []}
+    sum_n = browser_state.summary(native)
+    assert 'participants' not in native
+    assert len(sum_n['participants']) == 1
+    assert sum_n['participants'][0]['kind'] == NATIVE_PARTICIPANT_KIND
+    assert sum_n['participants'][0]['executionSessionId'] == 'conv-n1'
+
+    det_n = browser_detail.project(native)
+    assert det_n['participants'] == sum_n['participants']
+    assert 'participants' not in native
+
+    # ColdRecord detail projection does not hydrate retired fields.
+    class FailDb:
+        def execute(self, *_args, **_kwargs):
+            raise AssertionError('project() must not hydrate cold messages for participants')
+
+    cold_native = ColdRecord({
+        'id': 'conv-cold', 'workspace': str(ws), 'title': 'Cold', 'status': 'idle',
+        MARKER: {'messages': {'$resource': 'b' * 64}},
+    }, FailDb())
+    det_cold = browser_detail.project(cold_native, message_overlay={'messages': []}, work_overlay={})
+    assert det_cold['participants'][0]['id'] == LOCAL_PARTICIPANT_ID
+
+    # External direct row in browser_state.snapshot (both summary & selected/full session_id paths).
+    ext = {
+        'id': 'conv-e1', 'workspace': str(ws), 'title': 'Soren Chat', 'status': 'idle',
+        'messages': [], 'workers': [], 'approvals': [], 'sessionKind': 'root',
+        'externalAgent': {'id': 'soren', 'label': 'Soren', 'status': 'idle', 'sessionId': 'rem-42'},
+    }
+    state = {
+        'sessions': [native, ext],
+        'workspaces': [{'id': 'w1', 'path': str(ws), 'name': 'ws', 'available': True}],
+        'selectedSessionId': 'conv-e1',
+        'selectedWorkspaceId': 'w1',
+        'settings': {'bundle': 'work', 'workspace': str(ws)},
+        'view': {},
+    }
+    snap = browser_state.snapshot(state, derived={})
+    by_id = {row['id']: row for row in snap['sessions']}
+    assert by_id['conv-e1']['participants'][0]['id'] == 'soren'
+    assert by_id['conv-e1']['participants'][0]['executionSessionId'] == 'rem-42'
+    assert by_id['conv-e1']['externalAgent']['sessionId'] == 'rem-42'
+    assert 'participants' not in ext
+
+    # Explicit session_id full-session path also includes participants without mutating source.
+    snap_full = browser_state.snapshot(state, derived={}, session_id='conv-e1')
+    full_ext = next(row for row in snap_full['sessions'] if row['id'] == 'conv-e1')
+    assert full_ext['participants'][0]['id'] == 'soren'
+    assert 'participants' not in ext
+
+    # ProjectionCache.detail() emits live participants on both cache miss and cache hit.
+    from amplifier_web.state_projections import StateProjections
+    cache = StateProjections()
+    first_detail = cache.detail(ext)
+    assert first_detail['participants'][0]['status'] == 'idle'
+    ext['externalAgent']['status'] = 'working'
+    second_detail = cache.detail(ext)
+    assert second_detail['participants'][0]['status'] == 'working'
+    assert 'participants' not in ext
+
+    # inspect_session includes canonical participants and resolves decoupled explicit native executionSessionId.
+    mixed = {
+        'id': 'conv-m1', 'workspace': str(ws), 'title': 'Mixed', 'status': 'idle',
+        'participants': [
+            make_native_participant(execution_session_id='exec-native-77'),
+            make_external_participant('soren', 'Soren', execution_session_id='exec-soren-88', shared=True),
+        ],
+    }
+    report = session_health.inspect_session(tmp_path, mixed)
+    assert report['sessionId'] == 'conv-m1'
+    assert report['runtimeSessionId'] == 'exec-native-77'
+    assert [p['id'] for p in report['participants']] == [LOCAL_PARTICIPANT_ID, 'soren']
+
+
+def test_chat_agents_recognizes_explicit_participants_and_observation_fact():
+    from amplifier_web import chat_agents
+
+    # Single explicit external participant -> primary external entry, participantsKnown=True.
+    single_ext = {
+        'id': 'e1',
+        'participants': [make_external_participant('soren', 'Soren', execution_session_id='rem-1')],
+    }
+    summary_single, terms_single = chat_agents.build(single_ext)
+    assert summary_single['primary'] == {'id': 'external:soren', 'label': 'Soren'}
+    assert summary_single['participants'] == []
+    assert summary_single['participantsKnown'] is True
+    assert 'Soren' in terms_single
+
+    # Mixed native + external room -> native primary + ran external participant in agentSummary.participants.
+    mixed = {
+        'id': 'm1',
+        'bundle': 'work',
+        'participants': [
+            make_native_participant(execution_session_id='exec-1'),
+            make_external_participant('soren', 'Soren', execution_session_id='rem-1', shared=True),
+            make_external_participant('idle-agent', 'Idle Agent', execution_session_id=None, shared=True),
+        ],
+    }
+    summary_mixed, _ = chat_agents.build(mixed)
+    assert summary_mixed['primary'] == {'id': 'work', 'label': 'Amplifier'}
+    assert summary_mixed['participants'] == [{'id': 'external:soren', 'label': 'Soren', 'count': 1}]
+    assert summary_mixed['participantsKnown'] is True
+
+    # observation_fact changes when an explicit external participant binds/runs.
+    before = chat_agents.observation_fact(mixed)
+    mixed_after = {
+        **mixed,
+        'participants': [
+            make_native_participant(execution_session_id='exec-1'),
+            make_external_participant('soren', 'Soren', execution_session_id='rem-1', shared=True),
+            make_external_participant('idle-agent', 'Idle Agent', execution_session_id='rem-2', shared=True),
+        ],
+    }
+    assert chat_agents.observation_fact(mixed_after) != before

@@ -37,14 +37,8 @@ def settle_stream(session):
     identity = session.pop('streamingId', None)
     input_id = session.pop('streamingInputId', None)
     if text:
-        author = {}
-        if session.get('externalAgent'):
-            from .external_conversation import addressed
-            original = next((row for row in reversed(session.get('messages', []))
-                             if row.get('inputId') == input_id and row.get('role') == 'user'), {})
-            if original or not session['externalAgent'].get('participants'):
-                binding = addressed(session, original.get('recipientAgentId'))
-                author = {'agentId': binding['id'], 'agentLabel': binding['label']}
+        from .conversation_participants import interrupted_stream_author
+        author = interrupted_stream_author(session, input_id)
         session.setdefault('messages', []).append({
             'id': str(uuid.uuid4()), 'role': 'assistant', 'text': '[Interrupted response]\n\n' + text, 'via': 'call' if str(input_id or '').startswith('voice:') else 'chat',
             'source': 'interrupted-stream', 'partial': True, 'createdAt': time.time(),

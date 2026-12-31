@@ -203,6 +203,8 @@ class StateProjections:
         result.update(body)
         from .peer_attribution import display_annotations
         result['messageAnnotations'] = display_annotations(row, (message.get('id') for message in result.get('messages', [])))
+        from .conversation_participants import participants_for
+        result['participants'] = participants_for(row)
         return result
 
     def attention(self, state, *, session_ids=None):
