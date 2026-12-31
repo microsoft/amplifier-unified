@@ -6504,7 +6504,9 @@ class AppService:
         else:
             session.pop('_autoSettling', None)
         from .input_status import refresh
-        refresh(session)
+        if refresh(session):
+            # Open historical windows re-read their rows on this revision.
+            session['messageAnnotationRevision'] = session.get('messageAnnotationRevision', 0) + 1
 
     def _settles_automatically(self, session, approval):
         """Whether Full access, not a person, resolves this pending approval."""

@@ -1,4 +1,5 @@
 """App-owned message references and reactions; never edits native history."""
+import asyncio
 import copy
 import hashlib
 import json
@@ -29,7 +30,7 @@ def definitions(schema, string):
                    ['sessionId', 'messageId'])),
         'message.replyClear': ('Remove the selected quoted reply from one browser composer, preserving its text. expectedReplyId prevents removing a newer quote.',
             schema({'sessionId': string(200), 'expectedReplyId': string(64), **client}, ['sessionId', 'expectedReplyId'])),
-        'message.reaction': ('Set or remove your emoji reaction on a saved message. The host attributes agent calls to Amplifier and interactive calls to the user; each changes only its own reactions. Agents may react only to human messages in their own conversation. present is the desired state, so retries never toggle twice. A reaction can acknowledge a simple request without a written reply; it does not claim work completed, send a turn, or notify anyone.',
+        'message.reaction': ('Set or remove your emoji reaction on a saved message. The host attributes agent calls to Amplifier and interactive calls to the user; each changes only its own reactions. Agents may react only to human messages in their own conversation. present is the desired state, so retries never toggle twice. A reaction is not a reply: to acknowledge without a written reply, do not call this; make the whole final reply that one emoji instead. A reaction does not claim work completed, send a turn, or notify anyone.',
             schema({**target, 'emoji': {'enum': REACTIONS}, 'present': {'type': 'boolean'}}, ['sessionId', 'messageId', 'emoji', 'present'])),
         'message.reveal': ('Reveal a saved message in a connected browser displaying the calling chat. Loads presentation history only; never runs or replays work. Unavailable originals keep their quoted snapshot.',
             schema({**target, **client, 'loadedOnly': {'type': 'boolean'}}, ['sessionId', 'messageId'])),
@@ -548,17 +549,60 @@ async def prepare_input(coordinator, text, quote, *, max_chars):
     return quoted_text(expanded, quote)
 
 
-def read_annotations(session, identities):
-    """Read only requested app-owned reactions; never load transcript bodies."""
+def _resident_rows(session, identities, db):
+    """Requested rows already in memory, or their exact cold SQLite records.
+
+    Never hydrates the transcript: a cold session keeps its body cold.
+    """
+    wanted = set(identities)
+    if dict.__contains__(session, 'messages'):
+        rows = dict.__getitem__(session, 'messages')
+    else:
+        from . import message_store
+        reference = dict.get(session, '_coldFields', {}).get('messages')
+        rows = ()
+        if db is not None and message_store.is_sqlite_reference(reference):
+            try:
+                rows = message_store.read_rows_by_id(
+                    db, reference, identities, owner=session['id'],
+                    expected_generation=getattr(session, '_sqlite_messages_generation', None))
+            except ValueError:
+                pass  # Reactions stay readable without the saved rows.
+    return {key: row for row in rows for key in (row.get('id'), row.get('nativeMessageId'))
+            if key in wanted}
+
+
+def read_annotations(session, identities, *, db=None, saved_rows=()):
+    """Read only requested app-owned metadata; never load the transcript.
+
+    ``inputStatus`` is derived now, so an already open historical window drops a
+    resolved decision. ``saved_rows`` are exact native rows the caller read for
+    IDs that the session does not hold.
+    """
     if (not isinstance(identities, list) or not 1 <= len(identities) <= 100
             or any(not isinstance(key, str) or not 0 < len(key) <= 200 for key in identities)
             or len(set(identities)) != len(identities)):
         raise ValueError('Choose between 1 and 100 distinct message IDs.')
+    from .input_status import annotate as input_annotation
     annotations = session.get('messageAnnotations', {})
+    items = {key: {field: [emoji for emoji in annotations.get(key, {}).get(field, [])
+                           if emoji in REACTIONS]
+                   for field in ('reactions', 'assistantReactions')} for key in identities}
+    rows = {row['id']: row for row in saved_rows if row.get('id') in items}
+    rows.update(_resident_rows(session, identities, db))
+    for key, row in rows.items():
+        status = input_annotation(session, row).get('inputStatus')
+        if status and status['basis'] != 'no_evidence':
+            items[key]['inputStatus'] = status
+        if row.get('quietAck'):
+            items[key]['quietAck'] = copy.deepcopy(row['quietAck'])
     return {'sessionId': session['id'], 'revision': session.get('messageAnnotationRevision', 0),
-            'items': {key: {field: [emoji for emoji in annotations.get(key, {}).get(field, [])
-                                  if emoji in REACTIONS]
-                            for field in ('reactions', 'assistantReactions')} for key in identities}}
+            'items': items}
+
+
+def _has_input_status(session):
+    from .input_status import PREFIX
+    return any(key.startswith(PREFIX) for key in session.get('messageAnnotations', {}))
 
 
 def reaction_status(service, args):
@@ -585,7 +629,8 @@ def reaction_status(service, args):
             current = read_annotations(session, [args['messageId']])
             result.update(status='accepted' if receipt['accepted'] else 'rejected',
                           receipt=receipt, revision=current['revision'],
-                          current=current['items'][args['messageId']])
+                          current={field: current['items'][args['messageId']][field]
+                                   for field in ('reactions', 'assistantReactions')})
     return result
 
 
@@ -631,10 +676,23 @@ def install_routes(app):
             raise ValueError('Choose an explicit conversation and message IDs.')
         service = app['service']
         # Auth/origin/client middleware is shared with other conversation reads.
-        # No await after resolving the exact owner; no runtime admission.
+        # No runtime admission. Status is derived after the only await.
         session = service._session(args.get('sessionId'), hydrate=False)
-        return web.json_response(read_annotations(session, args.get('messageIds')),
-                                 headers={'Cache-Control': 'no-store'})
+        identities, db = args.get('messageIds'), getattr(service, 'db', None)
+        result = read_annotations(session, identities, db=db)
+        # Native history rows outside the retained window are read by exact ID.
+        missing = (set(identities) - set(_resident_rows(session, identities, db))
+                   if session.get('nativeProject') and session.get('historyManaged')
+                   and _has_input_status(session) else None)
+        if missing:
+            from .conversation_navigation import saved_rows
+            try:
+                rows = await asyncio.to_thread(saved_rows, session, missing)
+            except (OSError, ValueError):
+                rows = ()  # Unavailable native history leaves reactions readable.
+            session = service._session(args['sessionId'], hydrate=False)
+            result = read_annotations(session, identities, db=db, saved_rows=rows)
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
     app.router.add_post('/api/conversation/annotations', annotations)
 

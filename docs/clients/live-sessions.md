@@ -409,7 +409,9 @@ so an old interruption is not relabelled. A failed background job never turns
 its input into `problem`. The host saves no job list on a receipt.
 
 `needsInput` is `{"kind":"question"|"approval","id":"…","count":1}` with an
-optional `messageId`. `id` names the oldest pending decision of that input. An
+optional `messageId`. `id` names the first pending decision of that input:
+approvals come before questions, and each kind keeps the order in which the host
+saved it. It is not always the oldest decision. `count` counts both kinds. An
 approval that Full access settles itself never appears here. An approval that
 requires a person, or whose automatic delivery failed, does. The host binds a
 decision to the latest human input of the turn that asked. A background job
@@ -422,9 +424,17 @@ row can carry `quietAck: {"emoji":"👍","targetMessageId":"…"}`, so a client 
 show the reaction instead of a one-emoji bubble. `quietAck` stays present while
 `receipt` is `background`.
 
-`updatedAt` advances when a receipt changes because a decision or a worker
-changed, so a client that keeps the newest copy does not keep an old state. It
-is a display time. Use `receipt` and `phase` for meaning.
+`updatedAt` advances when a receipt or `needsInput` changes because a decision or
+a worker changed, so a client that keeps the newest copy does not keep an old
+state. It is a display time. Use `receipt` and `phase` for meaning.
+
+The conversation's `messageAnnotationRevision` advances with that change. A
+client with an open historical window then reads
+`POST /api/conversation/annotations` `{sessionId, messageIds}` again. Each item
+has `reactions` and `assistantReactions`. It also has a freshly derived
+`inputStatus` when the message has a saved input record, and `quietAck` when the
+saved row has one. The read does not load the transcript. An item without
+`inputStatus` gives no new status evidence; keep the current one.
 
 #### How a turn ends: reply, quiet reaction, empty
 

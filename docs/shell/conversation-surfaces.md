@@ -354,8 +354,9 @@ cannot supply the actor. Each channel uses the existing desired-state and durabl
 receipt semantics and cannot remove the other's reaction. Browser, retained
 history, bounded viewport annotations and restart share that same metadata.
 Assistant reactions are labeled Amplifier and never shown as user-removal buttons.
-They may acknowledge a simple request without an extra written acknowledgment;
-they do not mean the requested work completed and never start a new turn.
+A reaction action is not a reply: a turn that only calls it and writes nothing
+finishes without a reply. Reactions do not mean the requested work completed and
+never start a new turn.
 Existing unattributed reactions are not retroactively assigned an actor.
 
 When a person's ordinary turn is answered by exactly one reaction emoji, the

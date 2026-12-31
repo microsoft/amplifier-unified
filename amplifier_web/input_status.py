@@ -105,8 +105,15 @@ def _needs_input(session, exact):
 
 
 def workers_running(session):
+    """Runs inside ``_save``, so a cold worker body is never loaded for it.
+
+    Resident rows answer directly; a cold reference carries its active count.
+    """
+    if not dict.__contains__(session, 'workers'):
+        reference = dict.get(session, '_coldFields', {}).get('workers') or {}
+        return reference.get('activeCount', 0) > 0
     return any(isinstance(row, dict) and row.get('status') in RUNNING_WORKERS
-               for row in session.get('workers') or ())
+               for row in dict.__getitem__(session, 'workers') or ())
 
 
 def receipt(session, entry, status, needs_input=None):
@@ -168,7 +175,7 @@ def _save(session, exact, status, *, generation_start=None, closed=False):
     if timestamp(generation_start) is not None:
         entry['_generationStartedAt'] = generation_start
     prior = _entry(session, exact)
-    carried = {key: prior[key] for key in ('_receipt', '_receiptAt') if key in prior}
+    carried = {key: prior[key] for key in ('_receipt', '_receiptAt', '_needsInput') if key in prior}
     unversioned = {key: value for key, value in prior.items() if key != 'receiptVersion'}
     if {**entry, **carried} == unversioned:
         return  # A repeated observation cannot upgrade a historical entry.
@@ -186,32 +193,41 @@ def _watch(session, inputs):
 
 
 def refresh(session):
-    """Advance an annotation's public time when live facts change its receipt.
+    """Advance an annotation's public time when live facts change what it shows.
 
     Visits only inputs with a pending decision or background work, never the
     whole annotation store. Stored lifecycle times keep ordering evidence.
+    Returns whether any receipt or ``needsInput`` changed.
     """
     watched = set(session.get('_receiptWatch') or ())
     candidates = watched | {owner for _, _, owner in pending_decisions(session) if owner}
     if not candidates:
-        return
-    keep = set()
+        return False
+    keep, changed = set(), False
     for exact in candidates:
         entry = _entry(session, exact)
         if not entry:
             continue
         status = entry['inputStatus']
-        derived = receipt(session, entry, status, _needs_input(session, exact))
-        if derived != entry.get('_receipt'):
+        needs = _needs_input(session, exact)
+        derived = receipt(session, entry, status, needs)
+        # One decision can replace another, or the count can move, while the
+        # receipt itself stays ``needs_input``.
+        if derived != entry.get('_receipt') or needs != entry.get('_needsInput'):
             shown = max(timestamp(entry.get('_receiptAt')) or 0, timestamp(status.get('updatedAt')) or 0)
             entry['_receipt'] = derived
+            entry['_needsInput'] = needs
             entry['_receiptAt'] = max(time.time(), shown + .001)
+            changed = True
         if derived != 'needs_input' and status.get('basis') == 'waiting_workers' and derived != 'background':
             entry['_backgroundEnded'] = True  # Later, unrelated work is not this turn's.
-        if derived in WATCHED_RECEIPTS:
+        # A watched turn stays watched until it ends, so an open historical
+        # window also hears how it finished after its decision was resolved.
+        if derived in WATCHED_RECEIPTS or derived == 'working' and exact in watched:
             keep.add(exact)
     if keep != watched:
         _watch(session, keep)
+    return changed
 
 
 def quiet_ack(session, exact, generation_id):

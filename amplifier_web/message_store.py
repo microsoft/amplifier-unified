@@ -355,6 +355,21 @@ def load_messages(db, reference, *, owner=None, expected_generation: int | None 
     return result
 
 
+def read_rows_by_id(db, reference, identities, *, owner=None, expected_generation: int | None = None) -> list:
+    """Read only the requested saved rows through the message ID index."""
+    sid, _ = _verify_header(db, reference, owner=owner, expected_generation=expected_generation)
+    marks = ','.join('?' * len(identities))
+    try:
+        rows = db.execute(
+            'SELECT byte_len, row_hash, value FROM session_message_rows '
+            f'WHERE session_id=? AND message_id IN ({marks})',
+            (sid, *identities),
+        ).fetchall()
+    except sqlite3.Error as exc:
+        raise ValueError('Saved message records are unavailable.') from exc
+    return [json.loads(_verify_stored_bytes(text, byte_len, row_hash)) for byte_len, row_hash, text in rows]
+
+
 def _db_file_path(db) -> str | None:
     try:
         for _, name, filename in db.execute('PRAGMA database_list').fetchall():

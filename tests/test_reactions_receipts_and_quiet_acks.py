@@ -1,16 +1,19 @@
 """Message receipts (#2501) and quiet emoji acknowledgments (#1590), provider free."""
 import asyncio
 import copy
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
-from amplifier_web import input_status
+from amplifier_web import input_status, message_store
 from amplifier_web.attention import classify_completion_outcome, quiet_ack_emoji
+from amplifier_web.cold_display import ColdRecord
 from amplifier_web.management import Management
-from amplifier_web.message_interactions import QUIET_ACK_REACTIONS, REACTIONS, read_annotations
+from amplifier_web.message_interactions import (QUIET_ACK_REACTIONS, REACTIONS, install_routes,
+                                                read_annotations)
 from amplifier_web.runtime import normalize_event
 from amplifier_web.service import AppService
 
@@ -350,6 +353,140 @@ def test_worker_approval_carries_its_own_turn_provenance(monkeypatch):
         assert 'inputIds' not in await request(worker)
 
     asyncio.run(scenario())
+
+
+# --- Open historical windows ---------------------------------------------------
+
+def stamps(chat, exact):
+    entry = chat.session['messageAnnotations'][input_status.PREFIX + exact]
+    return entry['_receiptAt'], chat.session['messageAnnotationRevision']
+
+
+def advanced(before, after):
+    return after[0] > before[0] and after[1] > before[1]
+
+
+async def annotations(app, sid, identities):
+    """The real route handler, as an open historical window calls it."""
+    routes = {}
+
+    class App(dict):
+        router = SimpleNamespace(add_post=lambda path, handler: routes.__setitem__(path, handler))
+
+    install_routes(App(service=app))
+    response = await routes['/api/conversation/annotations'](SimpleNamespace(
+        json=AsyncMock(return_value={'sessionId': sid, 'messageIds': identities})))
+    return json.loads(response.text)
+
+
+async def approve(chat, identity, exact='a', gen='g'):
+    await chat.event('approval.requested', id=identity, prompt='Run?', options=['allow', 'deny'],
+                     generationId=gen, inputIds=[exact])
+    await chat.settle()
+
+
+async def test_resolving_one_of_two_decisions_advances_receipt_and_revision(chat):
+    chat.person('a')
+    await chat.started('a', 'g')
+    await approve(chat, 'x')
+    one = stamps(chat, 'a')
+    await approve(chat, 'y')  # Only the count moves.
+    two = stamps(chat, 'a')
+    assert advanced(one, two) and chat.status('a')['needsInput']['count'] == 2
+    await chat.event('approval.resolved', id='x', decision='allow')
+    left = stamps(chat, 'a')
+    assert advanced(two, left)
+    assert chat.status('a')['needsInput'] == {'kind': 'approval', 'id': 'y', 'count': 1}
+    chat.app._publish()  # An unchanged decision is not news.
+    assert stamps(chat, 'a') == left
+
+
+async def test_replacing_a_pending_decision_advances_receipt_and_revision(chat):
+    chat.person('a')
+    await chat.started('a', 'g')
+    question = await ask(chat, 'a', 'g')
+    before = stamps(chat, 'a')
+    await chat.app.dispatch('question.supersede', {'sessionId': chat.sid, 'id': question['id'],
+        'expectedRevision': 1, 'prompt': 'Which colour?', 'required': True, 'dependency': 'deploy'})
+    status = chat.status('a')
+    assert status['receipt'] == 'needs_input' and status['needsInput']['id'] != question['id']
+    assert status['needsInput']['count'] == 1 and advanced(before, stamps(chat, 'a'))
+
+
+async def test_annotation_read_returns_freshly_derived_status(chat):
+    target = chat.person('a')['id']
+    await chat.started('a', 'g')
+    await approve(chat, 'x')
+    waiting = (await annotations(chat.app, chat.sid, [target]))
+    assert waiting['items'][target]['inputStatus']['receipt'] == 'needs_input'
+    assert waiting['items'][target]['inputStatus']['needsInput']['id'] == 'x'
+    await chat.event('approval.resolved', id='x', decision='allow')
+    resolved = await annotations(chat.app, chat.sid, [target])
+    status = resolved['items'][target]['inputStatus']
+    assert resolved['revision'] > waiting['revision']
+    assert status['receipt'] == 'working' and 'needsInput' not in status
+    assert status['updatedAt'] > waiting['items'][target]['inputStatus']['updatedAt']
+    assert status == chat.projected('a')
+    # The window also hears how that turn ended.
+    await chat.finished('g', 'a')
+    ended = await annotations(chat.app, chat.sid, [target])
+    assert ended['revision'] > resolved['revision']
+    assert ended['items'][target]['inputStatus']['receipt'] == 'done'
+    assert '_receiptWatch' not in chat.session
+
+
+async def test_annotation_read_returns_quiet_ack_and_nothing_for_unknown_rows(chat):
+    await chat.turn('a', '\U0001F44D')
+    target = chat.row('a')['id']
+    reply = next(m for m in chat.session['messages'] if m['role'] == 'assistant')['id']
+    items = (await annotations(chat.app, chat.sid, [target, reply, 'missing']))['items']
+    assert items[target]['inputStatus']['quietAck'] == {'emoji': '\U0001F44D', 'messageId': target}
+    assert items[reply]['quietAck'] == {'emoji': '\U0001F44D', 'targetMessageId': target}
+    assert items['missing'] == {'reactions': [], 'assistantReactions': []}
+
+
+async def test_cold_annotation_read_keeps_transcript_and_workers_cold(chat):
+    target = chat.person('a')['id']
+    await chat.started('a', 'g')
+    await chat.event('worker.updated', id='job-1', status='running', kind='job')
+    await chat.finished('g', 'a', jobs=['job-1'])
+    session = chat.session
+    message_store.initialize(chat.app.db)
+    reference = message_store.sync_messages(chat.app.db, chat.sid, session['messages'])
+
+    class Cold(ColdRecord):
+        def __getitem__(self, key):
+            assert key not in {'messages', 'workers'}, f'{key} must stay cold'
+            return super().__getitem__(key)
+
+    value = {key: row for key, row in dict.items(session) if key not in {'messages', 'workers'}}
+    value['_coldFields'] = {'messages': reference, 'workers': {'activeCount': 1}}
+    cold = Cold(value, chat.app.db)
+    items = read_annotations(cold, [target], db=chat.app.db)['items']
+    assert items[target]['inputStatus']['receipt'] == 'background'
+    assert input_status.refresh(cold) is False
+    cold['_coldFields']['workers'] = {'activeCount': 0}
+    assert input_status.refresh(cold) is True
+    assert read_annotations(cold, [target], db=chat.app.db)['items'][target]['inputStatus']['receipt'] == 'done'
+    assert not dict.__contains__(cold, 'messages') and not dict.__contains__(cold, 'workers')
+
+
+async def test_annotation_read_resolves_native_history_rows(chat, tmp_path, monkeypatch):
+    from amplifier_web import automatic_history
+    from amplifier_web.conversation_navigation import source
+    root = tmp_path / 'native'
+    root.mkdir()
+    (root / 'transcript.jsonl').write_text(json.dumps({'role': 'user', 'content': 'Deploy it',
+        'metadata': {'amplifier_input': {'version': 1, 'kind': 'user', 'id': 'a'}}}) + '\n')
+    monkeypatch.setattr(automatic_history, 'directory', lambda session: root)
+    chat.person('a')
+    await chat.started('a', 'g')
+    await approve(chat, 'x')
+    chat.session['messages'] = []  # The window's rows are outside the retained transcript.
+    chat.session.update(nativeProject='project', historyManaged=True)
+    [(target, *_)], _ = source(chat.session)
+    status = (await annotations(chat.app, chat.sid, [target]))['items'][target]['inputStatus']
+    assert status['inputId'] == 'a' and status['receipt'] == 'needs_input'
 
 
 # --- Background work ----------------------------------------------------------
