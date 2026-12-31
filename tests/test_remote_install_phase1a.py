@@ -9,6 +9,7 @@ import runpy
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 
@@ -656,6 +657,7 @@ async def test_deletion_follows_the_validated_folder_not_its_name(fresh, user, m
     ("new-file", "workspace/precious"), ("new-nested-file", "app/config/precious"),
     ("new-folder", "shared/precious/note"), ("new-link", "workspace/link"),
     ("new-program-file", "bootstrap/python/precious"), ("changed-file", "app/config/server.yaml"),
+    ("changed-program-file", "bootstrap/bundle.json"),
 ])
 async def test_only_validated_entries_are_deleted(fresh, user, monkeypatch, tmp_path, change, survivor):
     """Entries appearing or changing inside a pinned folder after validation are kept."""
@@ -710,8 +712,35 @@ def edit_project(root, **changes):
         db.execute("UPDATE native_projects SET value=?", (json.dumps(value),))
 
 
+def edit_captured_start(root, **changes):
+    """Change the start marker's payload and keep its index entry consistent."""
+    path = root / "app/diagnostics/events.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        reference = json.loads(db.execute("SELECT data FROM records").fetchone()[0])
+        capture = Path(reference["$event"])
+        record = json.loads(capture.read_bytes()[reference["offset"]:][:reference["bytes"]])
+        record["data"].update(changes)
+        raw = (json.dumps(record) + "\n").encode()
+        capture.write_bytes(raw)
+        reference.update(offset=0, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        db.execute("UPDATE records SET data=?", (json.dumps(reference),))
+
+
 DIAGNOSTICS, CATALOG = "app/diagnostics/events.sqlite3", "app/native-catalog.sqlite3"
 USED_CACHES = {
+    "start-for-a-chat": lambda root: change_database(root / DIAGNOSTICS,
+        "UPDATE records SET session='my-chat'"),
+    "start-elsewhere": lambda root: change_database(root / DIAGNOSTICS,
+        "UPDATE records SET workspace='/srv/mine'"),
+    "start-with-inline-payload": lambda root: change_database(root / DIAGNOSTICS,
+        "UPDATE records SET data=?", json.dumps({"prompt": "keep me"})),
+    "start-with-captured-payload": lambda root: edit_captured_start(root, prompt="keep me"),
+    "start-with-extra-column": lambda root: change_database(root / DIAGNOSTICS,
+        "ALTER TABLE records ADD COLUMN note TEXT DEFAULT 'mine'"),
+    "project-metadata": lambda root: edit_project(root, pinned=True),
+    "project-renamed": lambda root: edit_project(root, name="mine"),
+    "project-extra-column": lambda root: change_database(root / CATALOG,
+        "ALTER TABLE native_projects ADD COLUMN note TEXT DEFAULT 'mine'"),
     "action-record": lambda root: change_database(root / DIAGNOSTICS,
         "INSERT INTO records(id,stream,event) VALUES('one','app','app:action')"),
     "chat-record": lambda root: change_database(root / DIAGNOSTICS,
@@ -946,6 +975,66 @@ async def test_success_is_not_reported_until_it_is_saved(fresh, user, monkeypatc
     assert "installCompleted" not in installation._read(root / operations.RECORD)
     assert (await operations.observe(operation))["status"] == "ready"
     assert installation._read(root / operations.RECORD)["installCompleted"] is True
+
+
+def fail_folder_flush(monkeypatch):
+    """Every folder flush fails until the returned recovery is called."""
+    real, attempts = os.fsync, []
+    def fsync(descriptor):
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            attempts.append(descriptor)
+            raise OSError("flush failed")
+        real(descriptor)
+    monkeypatch.setattr(os, "fsync", fsync)
+    return attempts, lambda: monkeypatch.setattr(os, "fsync", real)
+
+
+@linux_only
+async def test_an_unflushed_completion_is_flushed_again_before_success(fresh, user, monkeypatch):
+    root, operation = await unknown_start(fresh, monkeypatch)
+    monkeypatch.setattr(entry, "_observe", observation(True, "running"))
+    attempts, recover = fail_folder_flush(monkeypatch)
+    for count in (1, 2):  # The first observation renames; the second only finds it.
+        observed = await operations.observe(operation)
+        assert observed["status"] == "unknown" and "could not save" in observed["message"]
+        assert len(attempts) == count
+        assert installation._read(root / operations.RECORD)["installCompleted"] is True
+    recover()
+    flushed, real = [], operations._fsync_directory
+    monkeypatch.setattr(operations, "_fsync_directory", lambda path: (flushed.append(path), real(path)))
+    assert (await operations.observe(operation))["status"] == "ready" and flushed == [root]
+
+
+@linux_only
+async def test_an_unflushed_activation_is_not_reported_as_success(fresh, user, monkeypatch):
+    root, request = fresh
+    async def start(_):
+        return {"requested": True, "registered": True, "ready": True}
+    monkeypatch.setattr(entry, "_start", start)
+    prepared = await operations.request({**request, "startup": True})
+    _, recover = fail_folder_flush(monkeypatch)
+    assert (await operations.activate(prepared["operation"]))["status"] == "unknown"
+    recover()
+    monkeypatch.setattr(entry, "_observe", observation(True, "running"))
+    assert (await operations.observe(prepared["operation"]))["status"] == "ready"
+
+
+@linux_only
+async def test_an_unflushed_start_starts_nothing_and_can_be_retried(fresh, user, monkeypatch):
+    root, request = fresh
+    prepared = await operations.request({**request, "startup": False})
+    assert (await operations.activate(prepared["operation"]))["status"] == "installed"
+    started = []
+    async def start(_):
+        started.append(True)
+        return {"requested": True, "registered": True, "ready": True}
+    monkeypatch.setattr(entry, "_start", start)
+    _, recover = fail_folder_flush(monkeypatch)
+    with pytest.raises(OSError, match="flush failed"):
+        await operations.start(prepared["operation"])
+    assert not started and installation._read(root / operations.RECORD)["phase"] == "installed"
+    recover()
+    assert (await operations.start(prepared["operation"]))["status"] == "ready" and started == [True]
 
 
 @linux_only

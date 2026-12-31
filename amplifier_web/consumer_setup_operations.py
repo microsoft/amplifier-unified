@@ -65,7 +65,11 @@ def _save(root, saved):
 def _save_durably(root, saved):
     """For facts which limit later deletion: the renamed journal must survive a crash."""
     _save(root, saved)
-    descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    _fsync_directory(root)
+
+
+def _fsync_directory(path):
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(descriptor)
     finally:
@@ -744,7 +748,14 @@ async def activate(operation, *, expected=None, headless=False):
                 saved["installCompleted"] = True
         except Exception as error:
             saved.update(phase="unknown", message=f"Setup could not confirm the result: {error} Check progress before recovery.")
-        _save(root, saved)
+        if not saved.get("installCompleted"):
+            _save(root, saved)
+        else:
+            try:
+                _save_durably(root, saved)
+            except OSError as error:
+                return _result(saved, status="unknown", message="Amplifier setup finished, but could not "
+                               f"save that durably. Check progress again. {error}")
     return _result(saved)
 
 
@@ -767,7 +778,9 @@ def _mark_completed(root, saved):
     current = read(root / RECORD)
     if current.get("id") != saved["id"] or current.get("rollbackStarted"):
         raise ValueError("The saved setup changed while it was being checked.")
-    if not current.get("installCompleted"):
+    if current.get("installCompleted"):
+        _fsync_directory(root)  # An earlier rename may not have been flushed.
+    else:
         _save_durably(root, {**current, "installCompleted": True})
 
 
@@ -814,7 +827,7 @@ async def observe(operation, *, locked=False):
         else:
             service, ready = await _observe_launcher(saved)
         status = _observed_status(saved, service, ready)
-        if saved["kind"] == "fresh" and status != "unknown" and not saved.get("installCompleted"):
+        if saved["kind"] == "fresh" and status != "unknown":
             try:
                 await _record_completion(root, saved, locked=locked)
             except (OSError, ValueError) as error:  # A lock timeout is an OSError.
@@ -941,19 +954,73 @@ def _pristine_global(root, saved, name, value):
     return False
 
 
+def _rows(db, table):
+    """Every column of every row, so a column setup never wrote cannot be missed."""
+    cursor = db.execute(f"SELECT * FROM {table}")
+    columns = [column[0] for column in cursor.description]
+    return (dict(zip(columns, values)) for values in cursor)
+
+
+def _only_start_markers(root, db):
+    """Whether diagnostics holds only what a host writes when it starts.
+
+    A marker names the host's own capture and the default workspace, never
+    nothing; its payload lives in that capture and must hold no other field.
+    """
+    from .session_files import project_slug, read_event
+    workspace = str(root / "workspace")
+    project = project_slug(workspace)
+    for row in _rows(db, "records"):
+        session = row.get("session")
+        if (set(row) != {"seq", "id", "at", "stream", "session", "workspace", "event", "data"}
+                or row["stream"] != "app" or row["event"] != "app:started" or row["workspace"] != workspace
+                or not re.fullmatch(r"unified-[0-9a-f-]{36}", session or "")):
+            return False
+        reference = json.loads(row["data"])
+        capture = root / "shared/projects" / project / "sessions" / session / "context-intelligence/events.jsonl"
+        if (set(reference) != {"$event", "offset", "bytes", "eventId", "sha256"}
+                or reference["$event"] != str(capture) or reference["eventId"] != row["id"]):
+            return False
+        try:
+            record = read_event(reference)
+        except (OSError, ValueError):
+            return False
+        data = record["data"]
+        if (set(record) != {"event", "workspace", "timestamp", "data"}
+                or record["event"] != "app:started" or record["workspace"] != project
+                or set(data) != {"app", "event_id", "session_id", "stream", "timestamp", "version"}
+                or (data["app"], data["stream"], data["session_id"]) != ("amplifier-unified", "app", session)):
+            return False
+    return True
+
+
+def _only_default_project(root, db):
+    """Whether the catalog knows only the empty default workspace, as scanned."""
+    from .session_files import project_slug
+    workspace = str(root / "workspace")
+    project = project_slug(workspace)
+    key = {"namespace": hashlib.sha256(str(root / "shared").encode()).hexdigest(), "project": project}
+    expected = {"id": uuid.uuid5(uuid.NAMESPACE_URL, workspace).hex, "nativeProject": project,
+                "path": workspace, "name": "workspace",
+                "sessionCount": 0, "workerSessionCount": 0, "internalSessionCount": 0}
+    for row in _rows(db, "native_projects"):
+        value = json.loads(row.pop("value"))
+        if row != key or set(value) != {"workspace"}:
+            return False
+        metadata = dict(value["workspace"])
+        # Availability is observed, not chosen; everything else is fixed.
+        if type(metadata.pop("available", None)) is not bool or metadata != expected:
+            return False
+    return True
+
+
 def _pristine_cache(root, db, relative, tables):
     """Whether cache rows only describe a new host which nobody has used."""
     capture = re.compile(re.escape(str(root)) + r"/shared/projects/[^/]+/sessions/unified-[^/]+/.+").fullmatch
     if relative == "app/diagnostics/events.sqlite3":
-        # Only the host's own start marker; no chat, action or delivery record.
-        return "records" not in tables or not db.execute(
-            "SELECT 1 FROM records WHERE stream IS NOT 'app' OR event IS NOT 'app:started' LIMIT 1").fetchone()
-    if "native_projects" in tables:  # Only the empty default workspace.
-        for (raw,) in db.execute("SELECT value FROM native_projects"):
-            project = json.loads(raw)["workspace"]
-            if project.get("path") != str(root / "workspace") or any(
-                    project.get(key) != 0 for key in ("sessionCount", "workerSessionCount", "internalSessionCount")):
-                return False
+        return "records" not in tables or _only_start_markers(root, db)
+    if "native_projects" in tables and not _only_default_project(root, db):
+        return False
     if "native_files" in tables:  # Host captures carry no chat metadata.
         for path, raw in db.execute("SELECT path, value FROM native_files"):
             facts = json.loads(raw)[1]
@@ -1144,8 +1211,8 @@ def _entry_identity(descriptor, name, check):
     from .consumer_uninstall import _identity
     info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
     identity = _identity(info)
-    # Checked data must also be unchanged. Database readers rewrite -shm.
-    if check and not stat.S_ISDIR(info.st_mode) and not name.endswith("-shm"):
+    # Files must also be unchanged. Readers of checked databases rewrite -shm.
+    if not stat.S_ISDIR(info.st_mode) and not (check and name.endswith("-shm")):
         identity += [info.st_size, info.st_mtime_ns]
     return identity
 
@@ -1335,7 +1402,10 @@ async def start(operation):
             return await observe(operation, locked=True)
         current = installation.record(Path(saved["home"]))
         # Only a completed install reaches Start; its rollback authority ends here.
-        saved.update(phase="starting", startup=True, installCompleted=True)
+        # Flush that before changing phase, so a failed flush leaves Start retryable.
+        saved["installCompleted"] = True
+        _save_durably(root, saved)
+        saved.update(phase="starting", startup=True)
         _save(root, saved)
         try:
             service = await _start(current["launcher"])
