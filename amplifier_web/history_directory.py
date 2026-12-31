@@ -1002,6 +1002,11 @@ class HistoryDirectory:
         from .history_directory_observations import revision
         return self.read_frame(revision, self, self._frozen_state if self.snapshot else self.service._state)
 
+    def observation_cache_stamp(self, state=None):
+        from .history_directory_observations import physical_stamp
+        target = state if state is not None else (self._frozen_state if self.snapshot else self.service._state)
+        return self.read_frame(physical_stamp, self, target)
+
     @property
     def navigation_revision(self):
         return self.observation_revision['navigation']
@@ -1783,7 +1788,7 @@ class HistoryDirectory:
         try:
             db.execute('PRAGMA cache_size=-16000')
             db.execute('PRAGMA temp_store=MEMORY')
-            db.execute('PRAGMA mmap_size=134217728')
+            db.execute('PRAGMA mmap_size=536870912')
             if native_path:
                 db.execute(
                     'ATTACH DATABASE ? AS history_native',

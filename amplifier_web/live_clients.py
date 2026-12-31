@@ -104,7 +104,8 @@ def setup_routes(app, streams):
             service.clients.attach(identity, resume, payload.get("kind", "web"),
                                    device=request.get("companion_device"))
             service.clients.observe_transport(identity, request)
-            service._save_changes()
+            if new_identity or service.clients.has_unsaved_changes() or service.db.in_transaction:
+                service._save_changes()
             with service.clients.bind(identity):
                 from .client_observations import discovery
                 return web.json_response({"clientId": identity, "protocolVersion": 1,

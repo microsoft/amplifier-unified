@@ -24,6 +24,10 @@ def _json_digest(encoded: str) -> bytes:
 
 
 LOCAL_KEYS = frozenset({"view", "selectedSessionId", "selectedWorkspaceId", "canvas", "canvasTabs", "deviceCommands"})
+# Repeat POST /api/clients/attach polls only need persisted updatedAt refreshed
+# coarsely (30-day inactivity expiry tolerates 1-hour granularity). Avoiding a
+# SQLite write on every 3-second re-attach keeps app.sqlite3 page caches warm.
+REATTACH_PERSIST_INTERVAL = 3600.0
 
 
 def _sanitize_nav_status_collapsed(view):
@@ -335,11 +339,23 @@ class ClientViews:
                     shell.pop('preferenceCommand', None)
                     self.service.shell.put("client", identity, shell)
         else:
-            self._last_activity[identity] = time.time()
-            # Refresh persisted updatedAt when an existing client reattaches so
-            # 30-day inactivity expiry measures last use, not creation age.
-            self.records[identity]['updatedAt'] = self._last_activity[identity]
-            self.records[identity]['activityTracked'] = True
+            now = time.time()
+            self._last_activity[identity] = now
+            # Refresh persisted updatedAt coarsely when an existing client
+            # reattaches so 30-day inactivity expiry measures last use without
+            # rewriting SQLite on every polling re-attach.
+            record = self.records[identity]
+            prev_updated = record.get('updatedAt')
+            if (record.get('activityTracked') is not True
+                    or isinstance(prev_updated, bool)
+                    or not isinstance(prev_updated, (int, float))
+                    or not math.isfinite(prev_updated)
+                    or abs(now - prev_updated) >= REATTACH_PERSIST_INTERVAL):
+                record['updatedAt'] = now
+                record['activityTracked'] = True
+            # Mark as a dirty candidate so has_unsaved_changes() (saved_raw_digest)
+            # persists any genuine reconciliation/canvas_apps.sync() mutations while
+            # discarding no-op re-attaches without touching SQLite.
             self.dirty.add(identity)
         # Retire the saved modal route on upgrade. Do not auto-open a new
         # Canvas document over a retained viewer or its edits; the existing
@@ -871,6 +887,10 @@ class ClientViews:
             # creation time, not last use. Bound their age by the upgrade baseline.
             if record.get('activityTracked') is not True and self._activity_baseline is not None:
                 ts = max(ts, self._activity_baseline)
+            elif record.get('activityTracked') is True:
+                # Repeat attach throttles persisted updatedAt by REATTACH_PERSIST_INTERVAL;
+                # add that conservative grace so a restart never prunes a client early.
+                ts = ts + REATTACH_PERSIST_INTERVAL
             mem = self._last_activity.get(identity)
             if isinstance(mem, (int, float)) and math.isfinite(mem) and mem > ts:
                 return mem

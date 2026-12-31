@@ -133,7 +133,9 @@ Page selection inspects at most 1024 candidate slots and returns at most one
 page. Shared directory predicates run before page decoding; a read of active or
 pinned chats does not decode every dormant summary. Continuation seeks into the
 same ordered SQLite read snapshot, including a slot within a chat with thousands
-of approvals. Arbitrary query keys are not cached.
+of approvals. Up to 64 completed single-page HTTP responses may be reused by
+query key while the directory's semantic revision and physical change stamp are
+unchanged.
 
 Coherent continuation pins a separate WAL read connection and frozen bounded
 working-set overrides, pins, and read receipts. It does not hold the application's
