@@ -90,9 +90,10 @@ await runJourney({name:'answer-a-question',fixture:'standard_decisions_ui_server
   // The history opens as a disclosure in Chat overview, expanded and focused.
   const section=canvas.locator('details[data-overview-section="permissions"]');
   await expect(section).toHaveAttribute('open','');
-  await expect(section.locator(':scope > summary')).toContainText('Permissions history');
-  await expect(section.locator(':scope > summary')).toContainText('1 recorded decision');
-  await expect(section.locator(':scope > summary')).toBeFocused();
+  const summary=section.locator(':scope > summary');
+  await expect(summary).toBeVisible();
+  await expect(summary).toHaveAccessibleName(/^Permissions history\s*1 recorded decision$/);
+  await expect(summary).toBeFocused();
   await expect(canvas.getByText('Permission allowed',{exact:true})).toBeVisible();
   await expect(canvas.getByText('Note: Only for this report',{exact:true})).toBeVisible();
   await banner.getByRole('button',{name:'Hide canvas',exact:true}).click();
