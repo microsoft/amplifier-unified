@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import io
 import ipaddress
@@ -171,6 +172,33 @@ class Completed(NamedTuple):
     stderr: str
 
 
+async def _tail(stream):
+    """Read to the end, never holding more than the last MAX_OUTPUT bytes."""
+    data = bytearray()
+    while chunk := await stream.read(65536):
+        data += chunk
+        del data[:-MAX_OUTPUT]
+    return data
+
+
+async def _feed(stream, data):
+    try:
+        stream.write(data)
+        await stream.drain()
+    except (BrokenPipeError, ConnectionResetError):
+        pass  # The exit status tells why the tool stopped reading.
+    finally:
+        stream.close()
+
+
+async def _reap(process):
+    """Kill and drain, so unread output cannot keep the wait open."""
+    with contextlib.suppress(ProcessLookupError):
+        process.kill()
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(asyncio.gather(_tail(process.stdout), _tail(process.stderr), process.wait()), 5)
+
+
 async def run_process(argv, *, input=None, timeout=30):
     """Run one host tool without a shell. 127 means absent, 124 means it timed out."""
     executable = shutil.which(argv[0])
@@ -183,17 +211,22 @@ async def run_process(argv, *, input=None, timeout=30):
             env={**os.environ, "SSH_ASKPASS_REQUIRE": "never"})
     except OSError:
         return Completed(126, "", f"{argv[0]} could not be started")
-    try:
-        out, err = await asyncio.wait_for(process.communicate(input), timeout)
-    except TimeoutError:
-        process.kill()
+    async def exchange():
+        feed = (_feed(process.stdin, input),) if input is not None else ()
+        out, err, *_ = await asyncio.gather(_tail(process.stdout), _tail(process.stderr), *feed)
         await process.wait()
+        return out, err
+
+    try:
+        out, err = await asyncio.wait_for(exchange(), timeout)
+    except TimeoutError:
+        await _reap(process)
         return Completed(124, "", "timed out")
     except asyncio.CancelledError:
-        process.kill()
+        with contextlib.suppress(ProcessLookupError):
+            process.kill()
         raise
-    return Completed(process.returncode, out[-MAX_OUTPUT:].decode("utf-8", "replace"),
-                     err[-MAX_OUTPUT:].decode("utf-8", "replace"))
+    return Completed(process.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace"))
 
 
 async def tcp_reachable(host, port):
@@ -317,7 +350,7 @@ if [ -z "$py" ]; then
   tar -xzf "$d/python.tar.gz" -C "$d" || { p error python; exit 3; }
   py="$d/python/bin/python3.13"
 fi
-"$py" -I -B "$d/bootstrap.pyz" --channel @CHANNEL@ --recipe-sha256 @RECIPE@ --rollback-failed-install --yes --no-open --json </dev/null
+"$py" -I -B "$d/bootstrap.pyz" --channel @CHANNEL@ --recipe-sha256 @RECIPE@ --fresh-only --rollback-failed-install --yes --no-open --json </dev/null
 p exit "$?"
 '''
 
@@ -542,6 +575,9 @@ class RemoteInstaller:
             if path == os.devnull or not os.path.isfile(path):
                 continue
             result = await self.runner(["ssh-keygen", "-F", resolved["lookup"], "-f", path], timeout=15)
+            if result.returncode not in (0, 1):
+                raise _refuse("The saved host keys could not be checked, so nothing was sent. Check that "
+                              "ssh-keygen works and the known_hosts files are readable.", "host_key_unavailable")
             for line in result.stdout.splitlines():
                 parts = line.split()
                 if not parts or parts[0].startswith("#"):
@@ -585,6 +621,7 @@ class RemoteInstaller:
             status = "mismatch" if conflict or (known and not matches) else "trusted" if matches else "unknown"
             kind, blob, digest = preferred(matches if status == "trusted" else scanned)
         else:
+            known = [key for key in known if key[1] not in revoked]
             status = "trusted" if known else "unknown"
             kind, blob, digest = preferred(known)
         if status == "trusted" and blob is None:
@@ -662,8 +699,8 @@ class RemoteInstaller:
         report["platform"] = {"os": sanitize(os_name, 40), "arch": arch or sanitize(machine, 40),
                               "supported": supported,
                               **({} if supported else {"reason": _unsupported(os_name)})}
-        account = first("user")
-        report.update(account=sanitize(account, 64), home=first("home"),
+        account = sanitize(first("user"), 64)
+        report.update(account=account, home=sanitize(first("home"), 500),
                       systemdUser=first("systemd") == "yes",
                       linger={"Linger=yes": True, "Linger=no": False}.get(first("linger")))
         unit_launcher = data_dir = None
@@ -699,7 +736,8 @@ class RemoteInstaller:
                 config = {}
         config = config if isinstance(config, dict) else {}
         origins = []
-        for value in config.get("public_origins") or []:
+        advertised = config.get("public_origins")
+        for value in advertised if isinstance(advertised, list) else []:
             try:
                 origins.append(self._origin(value))
             except AppError:
@@ -1041,6 +1079,13 @@ class RemoteInstaller:
 
     async def _link(self, operation, binding, private, destination, launcher, data_dir):
         self.update(operation, step="offer", message="Creating a single-use link code there.")
+        # A join that cannot connect would leave a pending reservation in the local ledger.
+        origin = urlsplit(binding["publicOrigin"])
+        if not await self.reachable(origin.hostname, origin.port or 443):
+            kept = ("Amplifier was installed and kept, but linking is not set up. "
+                    if binding["mode"] == "install_and_link" else "")
+            return self._fail(operation, f"{kept}This computer cannot reach {binding['publicOrigin']}, so no link "
+                              "code was created. Check the network and firewall, then make a new plan.")
         command = [launcher, *(("--data-dir", data_dir) if data_dir else ()), "linked-instances", "offer",
                    "--origin", binding["publicOrigin"], "--json"]
         result = await self._ssh(destination, private["key"], _PREFIX + shlex.join(command) + "\n")

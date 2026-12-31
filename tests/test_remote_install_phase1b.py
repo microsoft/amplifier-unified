@@ -5,6 +5,7 @@ fake remote home, with the real ``linked-instances offer`` CLI and a real
 link ledger on each side. Only SSH itself and the host tools are stand-ins.
 """
 import asyncio
+import base64
 import builtins
 from contextlib import contextmanager
 import hashlib
@@ -24,7 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 
 from amplifier_web import consumer_online, deployment, remote_install, tls
 from amplifier_web.errors import AppError
-from amplifier_web.linked_instances import LinkedInstances
+from amplifier_web.linked_instances import LinkedInstances, failure
 from amplifier_web.remote_install import Completed, RemoteInstaller
 from amplifier_web.service import AppService
 from test_consumer_online import bootstrap_inputs  # noqa: F401
@@ -602,7 +603,8 @@ async def test_install_and_link(tmp_path, caplog):
     assert result["phase"] == "ready" and result["step"] == "done", result
     assert "Install & Link" in result["message"] and result["rollbackResult"] is None
     assert (remote.home / "bootstrap-args").read_text() == (
-        f"--channel recommended --recipe-sha256 {RECIPE_SHA} --rollback-failed-install --yes --no-open --json")
+        f"--channel recommended --recipe-sha256 {RECIPE_SHA} --fresh-only --rollback-failed-install "
+        "--yes --no-open --json")
     links = engine.links.list()["links"]
     assert [link["instanceId"] for link in links] == [result["linkedInstanceId"]]
     assert links[0]["origin"] == ORIGIN
@@ -631,6 +633,86 @@ async def test_link_only_never_runs_an_installer(tmp_path, kind):
     assert "amp-link" not in json.dumps(engine.status({}))
     with refused("already_linked"):
         await engine.plan(TRUST)
+
+
+async def test_an_unreachable_address_leaves_no_pending_link(tmp_path):
+    remote = Remote(tmp_path / "r")
+    remote.install()
+
+    class Unreachable(Transport):
+        async def enroll(self, route, payload):
+            raise failure("link_unavailable")
+
+    engine = installer(tmp_path, remote,
+                       links=LinkedInstances(tmp_path / "local", local_config(), transport=Unreachable(remote)))
+    plan = await engine.plan(TRUST)
+    checked = []
+
+    async def unreachable(host, port):
+        checked.append((host, port))
+        return False
+
+    engine.reachable = unreachable
+    result = await applied(engine, plan)
+
+    assert result["phase"] == "failed" and "cannot reach" in result["message"], result
+    assert checked == [("box.tailnet.ts.net", 8941)] and remote.log() == []  # No link code was requested.
+    ledger = json.loads(engine.links.store.path.read_text())
+    assert not [row for row in ledger["commands"].values() if "pending" in row] and ledger["links"] == {}
+
+
+async def test_the_real_runner_bounds_what_it_keeps(monkeypatch):
+    monkeypatch.setattr(remote_install, "MAX_OUTPUT", 1000)
+    result = await remote_install.run_process(["sh", "-c", "cat; echo end; head -c 300000 /dev/zero >&2"],
+                                              input=b"x" * 500_000)
+    assert result.returncode == 0 and len(result.stdout) == len(result.stderr) == 1000
+    assert result.stdout.endswith("xend\n")
+    assert (await remote_install.run_process(["yes"], timeout=0.2)).returncode == 124
+
+
+@pytest.mark.parametrize("returncode", [127, 124, 255])
+async def test_an_unchecked_host_key_file_is_a_refusal(tmp_path, returncode):
+    remote = Remote(tmp_path / "r")
+    remote.known.write_text(f"@revoked box ssh-ed25519 {remote.key}\n")
+    engine = installer(tmp_path, remote)
+
+    async def run(argv, **options):
+        return Completed(returncode, "", "failed") if argv[0] == "ssh-keygen" else await remote(argv, **options)
+
+    engine.runner = run
+    for args in ({"target": "box", "acceptNewHostKey": True}, {"target": "box"}):
+        with refused("host_key_unavailable"):
+            await engine.probe(args)
+    assert remote.pinned == [] and not [call for call in remote.calls if call[0] == "ssh-keyscan"]
+
+
+async def test_a_proxied_connection_never_pins_a_revoked_key(tmp_path):
+    remote = Remote(tmp_path / "r")
+    remote.known.write_text(f"box ssh-ed25519 {remote.key}\n@revoked box ssh-ed25519 {remote.key}\n")
+    engine = installer(tmp_path, remote)
+
+    async def run(argv, **options):
+        result = await remote(argv, **options)
+        if argv[:2] == ["ssh", "-G"]:
+            return result._replace(stdout=result.stdout + "proxycommand relay %h\n")
+        return result
+
+    engine.runner = run
+    report = await engine.probe({"target": "box", "acceptNewHostKey": True})
+    assert report["hostKeyStatus"] == "unknown" and not report["probed"] and remote.pinned == []
+
+
+@pytest.mark.parametrize("advertised", ["5", "true", "https://box:8941", "{a: 1}", "[7, null]"])
+async def test_hostile_probe_output_is_bounded(tmp_path, advertised):
+    engine = installer(tmp_path, Remote(tmp_path / "r"))
+    report = {"resolvedHost": "box", "notes": []}
+    config = base64.b64encode(f"public_origins: {advertised}\n".encode()).decode()
+    await engine._describe(report, {"os": ["Linux"], "arch": ["x86_64"], "systemd": ["yes"],
+                                    "user": ["u\x1b" + "u" * 5000], "home": ["/h\x1b" + "h" * 5000],
+                                    "config": [config]})
+    assert len(report["account"]) == 64 and len(report["home"]) == 500
+    assert report["account"].isprintable() and report["home"].isprintable()
+    assert report["linking"]["httpsOrigins"] == []
 
 
 async def planned_install(tmp_path, remote, outcome, exit_code=0):
@@ -739,7 +821,7 @@ def test_the_setup_file_matches_the_packaged_bootstrap(tmp_path):
     assert bootstrap(tmp_path / "bootstrap.pyz", hashlib.sha256(data).hexdigest())["pythonMinimum"] == "3.13"
     usage = subprocess.run([sys.executable, "-I", "-B", str(tmp_path / "bootstrap.pyz"), "--help"],
                            capture_output=True, text=True, timeout=60, check=True).stdout
-    assert "--recipe-sha256" in usage and "--rollback-failed-install" in usage
+    assert all(flag in usage for flag in ("--recipe-sha256", "--fresh-only", "--rollback-failed-install"))
 
 
 def test_the_fallback_python_matches_the_locked_runtime():
@@ -748,17 +830,18 @@ def test_the_fallback_python_matches_the_locked_runtime():
     assert remote_install.PYTHON == {arch: rows[f"{arch}-unknown-linux-gnu"] for arch in ("x86_64", "aarch64")}
 
 
-@pytest.mark.parametrize("outcome, kind, rolls_back", [
-    ("unknown", "fresh", True), ("failed", "fresh", True), ("ready", "fresh", False),
-    ("installed", "fresh", False), ("failed", "consumer", False),
+@pytest.mark.parametrize("outcome, kind, fresh_only, rolls_back", [
+    ("unknown", "fresh", True, True), ("failed", "fresh", True, True), ("ready", "fresh", True, False),
+    ("installed", "fresh", True, False), ("failed", "consumer", True, False), ("failed", "consumer", False, False),
 ])
 def test_setup_rolls_back_only_an_unfinished_fresh_install(
-        bootstrap_inputs, monkeypatch, tmp_path, capsys, outcome, kind, rolls_back):
+        bootstrap_inputs, monkeypatch, tmp_path, capsys, outcome, kind, fresh_only, rolls_back):
     from test_consumer_online import offered
     operation = {"id": "a" * 32, "root": str(tmp_path / "installed")}
-    requests = []
+    requests, actions = [], []
 
     def backend(python, request, path):
+        actions.append(request["action"])
         if request["action"] != "install":
             return offered(request, kind=kind)
         (tmp_path / "installed").mkdir()
@@ -771,10 +854,33 @@ def test_setup_rolls_back_only_an_unfinished_fresh_install(
 
     monkeypatch.setattr(consumer_online, "_backend", backend)
     monkeypatch.setattr(consumer_online.subprocess, "run", run)
-    consumer_online.main([*bootstrap_inputs, "--rollback-failed-install"])
+    consumer_online.main([*bootstrap_inputs, "--rollback-failed-install", *(["--fresh-only"] if fresh_only else [])])
     result = json.loads(capsys.readouterr().out)
     assert requests == ([{"schemaVersion": 1, "action": "rollback", "operation": operation}] if rolls_back else [])
-    assert result.get("rollback") == ({"status": "rolled-back", "message": "Removed."} if rolls_back else None)
+    if fresh_only and kind != "fresh":
+        assert actions == ["discover"]  # Never an install request over an existing installation.
+        assert result["status"] == "failed" and result["rollback"] == {"status": "not-needed"}
+    else:
+        assert "install" in actions
+        assert result.get("rollback") == ({"status": "rolled-back", "message": "Removed."} if rolls_back else None)
+
+
+@pytest.mark.parametrize("appeared", [{"kind": "consumer"}, {"operation": {"id": "b" * 32, "root": "/x"}}],
+                         ids=["installed", "unfinished"])
+def test_fresh_only_refuses_an_installation_which_appears_after_discovery(
+        bootstrap_inputs, monkeypatch, capsys, appeared):
+    from test_consumer_online import offered
+    actions = []
+
+    def backend(python, request, path):
+        actions.append(request["action"])
+        found = offered(request)
+        return found if request["action"] == "discover" else {**found, **appeared}
+
+    monkeypatch.setattr(consumer_online, "_backend", backend)
+    assert consumer_online.main([*bootstrap_inputs, "--fresh-only", "--yes"]) == 1
+    assert actions == ["discover", "plan"]
+    assert "already on that computer" in json.loads(capsys.readouterr().out)["message"]
 
 
 def test_setup_refuses_a_release_other_than_the_reviewed_one(bootstrap_inputs, monkeypatch, capsys):
@@ -808,6 +914,15 @@ async def agent(app, action, args):
 def card(app):
     service, _, _, session = app
     return service._session(session)["approvals"][-1]
+
+
+def test_the_settings_catalog_lists_the_whole_workflow():
+    from amplifier_web import settings_navigation
+    entries = {row["id"]: row for row in settings_navigation.settings_catalog()["entries"]}
+    for identity in ("linked-instances", "linked-instances.connections-between-amplifiers"):
+        assert entries[identity]["readActions"] == [
+            "remoteInstall." + name for name in ("discover", "probe", "plan", "status")]
+        assert entries[identity]["writeActions"] == ["remoteInstall.apply"]
 
 
 async def test_actions_are_discoverable_with_exact_schemas(app):

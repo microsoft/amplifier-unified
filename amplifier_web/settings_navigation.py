@@ -21,7 +21,8 @@ _BRIDGE_ACTIONS = {
 _CAPACITY = (('modelCapacity.read',), ('modelCapacity.set',))
 _SMART_TOOLS_READ = (('smartTools.catalog',), ())
 _TERMINAL = (('terminal.devices',), ('terminal.prepare', 'terminal.revoke'))
-_REMOTE_INSTALL = (('remoteInstall.discover', 'remoteInstall.status'), ('remoteInstall.apply',))
+_REMOTE_INSTALL = (('remoteInstall.discover', 'remoteInstall.probe', 'remoteInstall.plan', 'remoteInstall.status'),
+                   ('remoteInstall.apply',))
 _SCHEDULE = (('schedule.list', 'schedule.overview'),
              ('schedule.create', 'schedule.update', 'schedule.pause', 'schedule.resume', 'schedule.cancel'))
 

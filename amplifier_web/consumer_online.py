@@ -557,6 +557,15 @@ def _pinned(args, selection):
     return selection
 
 
+def _occupied(args, found):
+    """``--fresh-only``: refuse any installation, finished or not, that this run did not start."""
+    if not getattr(args, "fresh_only", False) or (found.get("kind") == "fresh" and not found.get("operation")):
+        return None
+    return {"schemaVersion": 1, "ok": False, "status": "failed", "failurePhase": args._phase,
+            "message": "Amplifier is already on that computer. It was not touched.",
+            "rollback": {"status": "not-needed"}}
+
+
 def _rollback_fresh(python, destination, operation, folder):
     """The guarded fresh-install rollback, run by the verified package, never the installed files."""
     def setup(name, request):
@@ -624,6 +633,8 @@ def _install(args, target):
                          "destination": str(destination)}, folder / "discover.json")
         if found.get("ok") is False or found.get("status") == "unknown":
             return {**found, "failurePhase": "discover"}
+        if refusal := _occupied(args, found):
+            return refusal
         _check_repair_target(target, found)
         chosen = channels.channel(args.channel or found.get("channel") or channels.DEFAULT)
         if "completeHost" in selection:
@@ -642,6 +653,9 @@ def _install(args, target):
             request_number += 1
             if planned.get("ok") is False:
                 return {**planned, "failurePhase": "plan"}
+            # The install request is bound to this plan, so a later change is refused by Setup.
+            if refusal := _occupied(args, planned):
+                return refusal
             _check_repair_target(target, planned, found)
             if not explicit_channel and planned.get("channel", channels.DEFAULT) != chosen:
                 raise ValueError("The saved update channel changed. Check Setup again to use its current choice.")
@@ -708,6 +722,8 @@ def main(argv=None, *, expected_home=None):
     parser = argparse.ArgumentParser(description="Install or repair Amplifier. Your chats and settings are kept.")
     parser.add_argument("--channel", choices=channels.CHANNELS)
     parser.add_argument("--recipe-sha256", help="Install only the release recipe with this checksum")
+    parser.add_argument("--fresh-only", action="store_true",
+                        help="Install only where Amplifier is not already present")
     parser.add_argument("--rollback-failed-install", action="store_true",
                         help="If a new Linux installation does not finish, remove it when that is proven safe")
     parser.add_argument("--host-archive", type=Path, help="Use this complete host ZIP without downloading software")
