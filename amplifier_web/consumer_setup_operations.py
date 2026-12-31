@@ -974,7 +974,10 @@ def _only_start_markers(root, db):
         session = row.get("session")
         if (set(row) != {"seq", "id", "at", "stream", "session", "workspace", "event", "data"}
                 or row["stream"] != "app" or row["event"] != "app:started" or row["workspace"] != workspace
-                or not re.fullmatch(r"unified-[0-9a-f-]{36}", session or "")):
+                or not re.fullmatch(
+                    r"unified-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+                    session or "",
+                )):
             return False
         reference = json.loads(row["data"])
         capture = root / "shared/projects" / project / "sessions" / session / "context-intelligence/events.jsonl"

@@ -730,6 +730,8 @@ DIAGNOSTICS, CATALOG = "app/diagnostics/events.sqlite3", "app/native-catalog.sql
 USED_CACHES = {
     "start-for-a-chat": lambda root: change_database(root / DIAGNOSTICS,
         "UPDATE records SET session='my-chat'"),
+    "start-with-malformed-uuid": lambda root: change_database(root / DIAGNOSTICS,
+        "UPDATE records SET session='unified-" + "-" * 36 + "'"),
     "start-elsewhere": lambda root: change_database(root / DIAGNOSTICS,
         "UPDATE records SET workspace='/srv/mine'"),
     "start-with-inline-payload": lambda root: change_database(root / DIAGNOSTICS,
