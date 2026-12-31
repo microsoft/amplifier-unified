@@ -100,9 +100,14 @@ class ObservationStore:
         self.db.execute('INSERT INTO observation_commands VALUES (?,?,?)', (identity, fingerprint(intent), json.dumps(result)))
 
     def acquire(self, now):
+        row = self.db.execute('SELECT owner,until FROM observation_lease WHERE id=1').fetchone()
+        if row and row[0] == self.owner and now + 30 < row[1] <= now + 60:
+            return True
         with self.transaction():
             row = self.db.execute('SELECT owner,until FROM observation_lease WHERE id=1').fetchone()
             if row and row[0] != self.owner and row[1] > now: return False
+            if row and row[0] == self.owner and now + 30 < row[1] <= now + 60:
+                return True
             if row and row[0] != self.owner:
                 for item in self.rows('run', phases=('reading',)):
                     # Only a qualified read may be repeated after owner loss.

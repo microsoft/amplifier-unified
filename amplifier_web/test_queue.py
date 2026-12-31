@@ -25,7 +25,20 @@ from .collaboration import PRINCIPAL, PROTOCOL
 from amplifier_operations.coordination import fingerprint
 
 ACTION = 'workspace.tests.submit'
-PENDING = {'queued', 'starting', 'checking', 'stopping', 'removing'}
+ACTIVE_STATUSES = ('queued', 'starting', 'checking', 'stopping', 'removing')
+PENDING = set(ACTIVE_STATUSES)
+# Literal action + per-status UNION ALL lets SQLite use the partial
+# workspace_test_queue index instead of scanning every historical test receipt.
+ACTIVE_PAGE_SQL = (
+    'SELECT rowid,receipt FROM ('
+    + ' UNION ALL '.join(
+        "SELECT rowid,receipt FROM commands "
+        "WHERE json_extract(receipt,'$.commandAction')='workspace.tests.submit' "
+        f"AND json_extract(receipt,'$.job.status')='{status}' AND rowid>?"
+        for status in ACTIVE_STATUSES
+    )
+    + ') ORDER BY rowid LIMIT 64'
+)
 BOUND = ('workspace', 'workingDirectory', 'executionRevision', 'interruptionRevision')
 log = logging.getLogger(__name__)
 
@@ -180,10 +193,9 @@ class TestQueue:
     def active_page(self):
         # Rotate bounded keyset pages. Waiting old requests cannot hide work
         # beyond the first page, and deletion/status changes cannot skip rows.
-        rows = self.app.db.execute("""SELECT rowid,receipt FROM commands
-            WHERE json_extract(receipt,'$.commandAction')=?
-            AND json_extract(receipt,'$.job.status') IN ('queued','starting','checking','stopping','removing')
-            AND rowid>? ORDER BY rowid LIMIT 64""", (ACTION, self.active_cursor)).fetchall()
+        rows = self.app.db.execute(
+            ACTIVE_PAGE_SQL, (self.active_cursor,) * len(ACTIVE_STATUSES)
+        ).fetchall()
         if not rows and self.active_cursor:
             self.active_cursor = 0
             return self.active_page()
@@ -558,20 +570,21 @@ class TestQueue:
         starting = self.app.db.execute("""SELECT id,json_extract(receipt,'$.job.backendKey'),
             json_extract(receipt,'$.senderSessionId'),json_extract(receipt,'$.job.resourceId'),
             coalesce(json_extract(receipt,'$.job.attempt'),0) FROM commands
-            WHERE json_extract(receipt,'$.commandAction')=?
-            AND json_extract(receipt,'$.job.status')='starting'""", (ACTION,)).fetchall()
-        with closing(environments.storage.connect(self.app.data_dir)) as db:
-            admitted = set(db.execute("""SELECT root,id,json_extract(body,'$.backendKey'),
-                json_extract(body,'$.commandId') FROM allocations WHERE status!='retired'
-                AND json_extract(body,'$.kind')=? AND json_extract(body,'$.backendAdmitted')=1""", (environments.KIND,)))
+            WHERE json_extract(receipt,'$.commandAction')='workspace.tests.submit'
+            AND json_extract(receipt,'$.job.status')='starting'""").fetchall()
         preparing, unadmitted = {}, {}
-        for identity, key, sid, resource, attempt in starting:
-            preparing[key] = preparing.get(key, 0) + 1
-            # A delayed start acknowledgment must not add a second retained
-            # slot for its already admitted owner. Missing/mismatched ownership
-            # remains conservative; final native admission still checks atomically.
-            if (sid, resource, key, identity + ':start:' + str(attempt)) not in admitted:
-                unadmitted[key] = unadmitted.get(key, 0) + 1
+        if starting:
+            with closing(environments.storage.connect(self.app.data_dir)) as db:
+                admitted = set(db.execute("""SELECT root,id,json_extract(body,'$.backendKey'),
+                    json_extract(body,'$.commandId') FROM allocations WHERE status!='retired'
+                    AND json_extract(body,'$.kind')=? AND json_extract(body,'$.backendAdmitted')=1""", (environments.KIND,)))
+            for identity, key, sid, resource, attempt in starting:
+                preparing[key] = preparing.get(key, 0) + 1
+                # A delayed start acknowledgment must not add a second retained
+                # slot for its already admitted owner. Missing/mismatched ownership
+                # remains conservative; final native admission still checks atomically.
+                if (sid, resource, key, identity + ':start:' + str(attempt)) not in admitted:
+                    unadmitted[key] = unadmitted.get(key, 0) + 1
         routing = RoutingPass(preparing, unadmitted)
         capacities = {}
         runner_observations = {}
