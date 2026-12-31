@@ -148,6 +148,20 @@ def is_external(session):
     return isinstance(session.get('externalAgent'), dict)
 
 
+def _has_usable_acp_binding(external):
+    if not isinstance(external, dict):
+        return False
+    if 'participants' in external:
+        rows = external['participants']
+        return (
+            isinstance(rows, list)
+            and bool(rows)
+            and all(isinstance(row, dict) and isinstance(row.get('id'), str) and bool(row['id'].strip()) for row in rows)
+        )
+    identity = external.get('id')
+    return isinstance(identity, str) and bool(identity.strip())
+
+
 def bindings(session):
     """A saved singleton remains its own binding; a room owns a roster."""
     external = session['externalAgent']
@@ -422,17 +436,30 @@ class ExternalConversations:
             external.pop('activeAgentId', None)
 
     def guard(self, session, action, args, *, admitted=False):
-        if not is_external(session):
-            return
         from .participant_capabilities import (
             EXTERNAL_DIRECT_CAPABILITIES,
             EXTERNAL_SHARED_CAPABILITIES,
+            capabilities_for,
             unsupported_action_error,
+            validated_explicit_participants,
         )
-        caps = EXTERNAL_SHARED_CAPABILITIES if is_shared(session) else EXTERNAL_DIRECT_CAPABILITIES
-        reason = unsupported_action_error(session, action, args, capabilities=caps)
-        if reason is not None:
-            raise AppError(reason, 409)
+        explicit = validated_explicit_participants(session)
+        if explicit is not None:
+            caps = capabilities_for(session)
+            reason = unsupported_action_error(session, action, args, capabilities=caps)
+            if reason is not None:
+                raise AppError(reason, 409)
+            if not caps.native_runtime and not _has_usable_acp_binding(session.get('externalAgent')):
+                raise AppError('This external participant has no configured ACP binding.', 409)
+            if not is_external(session):
+                return
+        elif not is_external(session):
+            return
+        else:
+            caps = EXTERNAL_SHARED_CAPABILITIES if is_shared(session) else EXTERNAL_DIRECT_CAPABILITIES
+            reason = unsupported_action_error(session, action, args, capabilities=caps)
+            if reason is not None:
+                raise AppError(reason, 409)
         if action == 'conversation.retry':
             from .message_delivery import find_message
             message = find_message(session, args['inputId'])

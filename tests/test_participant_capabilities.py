@@ -156,3 +156,63 @@ def test_naming_has_native_metadata_delegates_to_native_metadata_capability():
     assert has_native_metadata({'id': 'n2', 'externalAgent': {}}) is True
     assert has_native_metadata({'id': 'e1', 'externalAgent': {'id': 'soren'}}) is False
     assert has_native_metadata({'id': 'e2', 'externalAgent': True}) is False
+
+
+def test_capabilities_for_recognizes_explicit_participants_and_mixed_rooms():
+    from amplifier_web.cold_display import ColdRecord, MARKER
+    from amplifier_web.participant_capabilities import (
+        EXTERNAL_PARTICIPANT_KIND,
+        MIXED_SHARED_CAPABILITIES,
+        NATIVE_PARTICIPANT_KIND,
+    )
+
+    native_explicit = {'id': 'n1', 'participants': [{'id': 'local', 'kind': NATIVE_PARTICIPANT_KIND}]}
+    assert capabilities_for(native_explicit) is NATIVE_CAPABILITIES
+
+    direct_ext = {'id': 'e1', 'participants': [{'id': 'soren', 'kind': EXTERNAL_PARTICIPANT_KIND}]}
+    assert capabilities_for(direct_ext) is EXTERNAL_DIRECT_CAPABILITIES
+
+    shared_ext = {
+        'id': 'e2',
+        'participants': [
+            {'id': 'a', 'kind': EXTERNAL_PARTICIPANT_KIND},
+            {'id': 'b', 'kind': EXTERNAL_PARTICIPANT_KIND},
+        ],
+    }
+    assert capabilities_for(shared_ext) is EXTERNAL_SHARED_CAPABILITIES
+
+    single_shared_ext = {
+        'id': 'e3',
+        'externalAgent': {'participation': 'shared'},
+        'participants': [{'id': 'solo', 'kind': EXTERNAL_PARTICIPANT_KIND}],
+    }
+    assert capabilities_for(single_shared_ext) is EXTERNAL_SHARED_CAPABILITIES
+
+    mixed = {
+        'id': 'm1',
+        'participants': [
+            {'id': 'local', 'kind': NATIVE_PARTICIPANT_KIND},
+            {'id': 'soren', 'kind': EXTERNAL_PARTICIPANT_KIND},
+        ],
+    }
+    caps = capabilities_for(mixed)
+    assert caps is MIXED_SHARED_CAPABILITIES
+    assert caps.native_runtime is True and caps.bundle_config is True and caps.workers is True
+    assert caps.native_metadata is True and caps.native_history_io is True
+    assert caps.voice_call is False and caps.retry is False and caps.queue_send_now is False
+    assert unsupported_action_error(mixed, 'call.start', {}) == (
+        'This operation is not supported by shared multi-participant conversations.'
+    )
+    assert unsupported_action_error(mixed, 'conversation.retry', {'id': 'm1'}) == (
+        'This operation is not supported by shared multi-participant conversations.'
+    )
+    assert unsupported_action_error(mixed, 'bundle.switch', {}) is None
+    assert unsupported_action_error(mixed, 'worker.spawn', {'sessionId': 'm1'}) is None
+
+    # ColdRecord safety: capabilities_for never hydrates retired fields.
+    class FailDb:
+        def execute(self, *_args, **_kwargs):
+            raise AssertionError('capabilities_for must not hydrate ColdRecord')
+
+    cold_mixed = ColdRecord({**mixed, MARKER: {'messages': {'$resource': 'c' * 64}}}, FailDb())
+    assert capabilities_for(cold_mixed) is MIXED_SHARED_CAPABILITIES

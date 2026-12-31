@@ -25,7 +25,7 @@ def detail_facts(row):
     fields = {key: row.get(key) for key in SUMMARY_FIELDS
               if key not in {'recentActivityAt', 'navigationActivityAt'}}
     fields.update({key: row.get(key) for key in
-                   ('error', 'completion', 'manualUnread', 'approvals', 'questions', 'secretRequests', 'ownership', 'unreadCompletion')})
+                   ('participants', 'error', 'completion', 'manualUnread', 'approvals', 'questions', 'secretRequests', 'ownership', 'unreadCompletion')})
     from .session_activity import activity_flags
     fields['activityFlags'] = activity_flags(row)
     fields['navigationActivity'] = navigation_activity(row)
@@ -203,6 +203,8 @@ class StateProjections:
         result.update(body)
         from .peer_attribution import display_annotations
         result['messageAnnotations'] = display_annotations(row, (message.get('id') for message in result.get('messages', [])))
+        from .conversation_participants import participants_for
+        result['participants'] = participants_for(row)
         return result
 
     def attention(self, state, *, session_ids=None):

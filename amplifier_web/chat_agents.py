@@ -12,6 +12,11 @@ from pathlib import PurePosixPath
 from .automatic_history import identity as hidden_identity
 from .bundle_selection import BUNDLE_LABELS
 from .host.config import PRECONFIGURED_BUNDLES
+from .participant_capabilities import (
+    EXTERNAL_PARTICIPANT_KIND,
+    NATIVE_PARTICIPANT_KIND,
+    validated_explicit_participants,
+)
 from .session_files import project_slug
 from .session_identity import native_id
 from .session_navigation import is_top_level
@@ -24,7 +29,7 @@ MAX_ROSTER = 200
 # Placeholders the runtime writes when it did not record an agent name.
 _UNNAMED = frozenset({'', 'worker', 'delegated work', 'resumed', 'unknown'})
 # Scalar record facts a summary reads. Reading them never loads a cold body.
-_RECORD_KEYS = ('externalAgent', 'primaryAgent', 'bundle', 'recordedBundle', 'workers', 'agentRoster',
+_RECORD_KEYS = ('externalAgent', 'participants', 'primaryAgent', 'bundle', 'recordedBundle', 'workers', 'agentRoster',
                 'historyManaged', 'historyReadOnlyReason', 'nativeAvailable', 'agentName', 'agent_name',
                 'nativeIdentity', 'runtimeSessionId', 'sessionKind')
 
@@ -162,6 +167,10 @@ def _primary(record, labels):
     return _bundle(_get(record, 'recordedBundle' if _get(record, 'historyManaged') else 'bundle'), labels)
 
 
+def _explicit_external_ran(binding):
+    return bool(binding.get('executionSessionId')) or binding.get('status') not in (None, 'idle')
+
+
 def build(record, children=(), labels=None, removed=()):
     """Return ``(agentSummary, search terms)`` for one record and its child runs.
 
@@ -175,8 +184,29 @@ def build(record, children=(), labels=None, removed=()):
         if run not in removed:
             evidence[run] = evidence.get(run) or name
     found = {}  # casefold ID -> [ID, label, count]
+    explicit = validated_explicit_participants(record)
     external = _get(record, 'externalAgent')
-    if isinstance(external, dict):
+    has_external_participants = False
+    if explicit is not None:
+        ext_rows = [row for row in explicit if row['kind'] == EXTERNAL_PARTICIPANT_KIND]
+        has_native = any(row['kind'] == NATIVE_PARTICIPANT_KIND for row in explicit)
+        has_external_participants = bool(ext_rows)
+        if has_native:
+            primary = _primary(record, labels)
+            for binding in ext_rows:
+                entry = _external_entry(binding)
+                if entry and _explicit_external_ran(binding):
+                    found[entry['id'].casefold()] = [entry['id'], entry['label'], 1]
+        elif len(ext_rows) == 1:
+            primary = _external_entry(ext_rows[0])
+        else:
+            primary = None
+            for binding in ext_rows:
+                entry = _external_entry(binding)
+                if entry and _explicit_external_ran(binding):
+                    found[entry['id'].casefold()] = [entry['id'], entry['label'], 1]
+    elif isinstance(external, dict):
+        has_external_participants = True
         room = external.get('participants')
         primary = None if isinstance(room, list) else _external_entry(external)
         for binding in room if isinstance(room, list) else ():
@@ -199,7 +229,7 @@ def build(record, children=(), labels=None, removed=()):
         key=lambda row: (-row['count'], row['label'].casefold(), row['id']))
     if any(name is None for name in evidence.values()):
         known = False
-    elif evidence or isinstance(external, dict):
+    elif evidence or has_external_participants:
         known = True
     else:
         # A recorded bundle does not show that delegations were captured. Only
@@ -216,8 +246,13 @@ def build(record, children=(), labels=None, removed=()):
 def observation_fact(row):
     """Local record inputs whose change must refresh cached chat pages."""
     fact = []
+    explicit = validated_explicit_participants(row)
     external = _get(row, 'externalAgent')
-    if isinstance(external, dict):
+    if explicit is not None:
+        fact.append(['participants', [[item.get('id'), item.get('kind'), item.get('label'),
+                                       _explicit_external_ran(item) if item.get('kind') == EXTERNAL_PARTICIPANT_KIND else None]
+                                      for item in explicit]])
+    elif isinstance(external, dict):
         bindings = external.get('participants')
         fact.append(['external', [[item.get('id'), item.get('label'), _external_ran(item)]
                                   for item in (bindings if isinstance(bindings, list) else [external])

@@ -9,6 +9,7 @@ from copy import deepcopy
 from collections import OrderedDict
 from .browser_detail import PRIVATE_SESSION_FIELDS, project
 from .chat_navigation import ChatPage, snapshot as chat_snapshot, _matches, recent_activity
+from .conversation_participants import participants_for
 from .session_navigation import is_top_level
 from .session_activity import navigation_busy
 from . import chat_agents
@@ -23,7 +24,8 @@ ACTIVE = {'starting', 'working', 'running', 'stopping'}
 
 def summary(session):
     result = {**{key: session[key] for key in SUMMARY_FIELDS if key in session},
-              'messages': [], 'workers': [], 'approvals': []}
+              'messages': [], 'workers': [], 'approvals': [],
+              'participants': participants_for(session)}
     if 'externalAgent' in result:
         def slim(binding):
             return {k: v for k, v in binding.items() if k not in ('configOptions', 'optionRevision')}
@@ -272,8 +274,11 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
     def _full_session(row):
         if row['id'] == session_id:
             if isinstance(row, ColdRecord):
-                return {k: v for k, v in materialize_cold(row, row.db).items() if not k.startswith('_cold')}
-            return row
+                base = {k: v for k, v in materialize_cold(row, row.db).items() if not k.startswith('_cold')}
+            else:
+                base = dict(row)
+            base['participants'] = participants_for(row)
+            return base
         return detail_project(row)
     rows = [index.by_id[key] if key in index.by_id else extra_rows[key]
             for key in sorted(visible_keys, key=lambda key: (index.positions.get(key, len(index.positions)), key))]

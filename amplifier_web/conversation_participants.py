@@ -13,14 +13,15 @@ from __future__ import annotations
 
 from .participant_capabilities import (
     EXTERNAL_DIRECT_CAPABILITIES,
+    EXTERNAL_PARTICIPANT_KIND,
     EXTERNAL_SHARED_CAPABILITIES,
     NATIVE_CAPABILITIES,
+    NATIVE_PARTICIPANT_KIND,
+    PARTICIPANT_KINDS as PARTICIPANT_KINDS,
     ParticipantCapabilities,
+    validated_explicit_participants,
 )
 
-NATIVE_PARTICIPANT_KIND = 'native-amplifier'
-EXTERNAL_PARTICIPANT_KIND = 'external-acp'
-PARTICIPANT_KINDS = frozenset({NATIVE_PARTICIPANT_KIND, EXTERNAL_PARTICIPANT_KIND})
 LOCAL_PARTICIPANT_ID = 'local'
 
 _CAPABILITY_KEYS = (
@@ -83,32 +84,14 @@ def _native_label(session) -> str:
     return 'Amplifier'
 
 
-def _explicit_participants(session) -> list[dict] | None:
-    """Return validated explicit ``session['participants']`` or None if absent/malformed.
+def _is_shared_external(session) -> bool:
+    external = _get(session, 'externalAgent')
+    return isinstance(external, dict) and external.get('participation') == 'shared'
 
-    Requires every entry to be a dict with a unique non-blank string ``id``, a
-    string ``kind`` in ``PARTICIPANT_KINDS``, and at most one native participant.
-    """
-    raw = _get(session, 'participants')
-    if not isinstance(raw, list) or not raw:
-        return None
-    seen_ids: set[str] = set()
-    native_count = 0
-    for row in raw:
-        if not isinstance(row, dict):
-            return None
-        identity = _non_empty_str(row.get('id'))
-        kind = row.get('kind')
-        if identity is None or identity in seen_ids:
-            return None
-        if not isinstance(kind, str) or kind not in PARTICIPANT_KINDS:
-            return None
-        seen_ids.add(identity)
-        if kind == NATIVE_PARTICIPANT_KIND:
-            native_count += 1
-            if native_count > 1:
-                return None
-    return raw
+
+def _explicit_participants(session) -> list[dict] | None:
+    """Return validated explicit ``session['participants']`` or None if absent/malformed."""
+    return validated_explicit_participants(session)
 
 
 def make_native_participant(
@@ -195,7 +178,7 @@ def participants_for(session) -> list[dict]:
         return []
     explicit = _explicit_participants(session)
     if explicit is not None:
-        shared = len(explicit) > 1
+        shared = len(explicit) > 1 or _is_shared_external(session)
         return [_normalize_explicit_entry(row, shared=shared) for row in explicit]
     external = _get(session, 'externalAgent')
     if external:
@@ -334,10 +317,50 @@ def is_multi_participant(session) -> bool:
     """True when the conversation has more than one participant or shared participation."""
     if not isinstance(session, dict):
         return False
-    external = _get(session, 'externalAgent')
-    if isinstance(external, dict) and external.get('participation') == 'shared':
+    if _is_shared_external(session):
         return True
     explicit = _explicit_participants(session)
     if explicit is not None:
         return len(explicit) > 1
     return len(participants_for(session)) > 1
+
+
+def interrupted_stream_author(session, input_id, *, messages=None) -> dict[str, str]:
+    """Resolve assistant author attribution for an interrupted foreground stream.
+
+    Native single-participant conversations omit explicit ``agentId`` /
+    ``agentLabel`` fields. Direct external chats attribute their sole binding;
+    shared or mixed conversations attribute the addressed ``recipientAgentId``
+    from the matching user message when present.
+
+    Pass ``messages`` when the caller already hydrated the message list; when
+    omitted, ``session.get('messages')`` is used so cold messages hydrate.
+    """
+    if not isinstance(session, dict):
+        return {}
+    participants = participants_for(session)
+    if not participants:
+        return {}
+    multi = is_multi_participant(session)
+    if not multi and len(participants) == 1 and participants[0]['kind'] == NATIVE_PARTICIPANT_KIND:
+        return {}
+    rows = session.get('messages') if messages is None else messages
+    original = next(
+        (
+            row for row in reversed(rows)
+            if isinstance(row, dict) and row.get('inputId') == input_id and row.get('role') == 'user'
+        ),
+        {},
+    ) if isinstance(rows, list) else {}
+    recipient_id = original.get('recipientAgentId') if isinstance(original, dict) else None
+    if not multi and len(participants) == 1:
+        target = participants[0]
+        if recipient_id is None or target['id'] == recipient_id:
+            return {'agentId': target['id'], 'agentLabel': target['label']}
+        return {}
+    if not original or not _non_empty_str(recipient_id):
+        return {}
+    target = next((row for row in participants if row['id'] == recipient_id), None)
+    if target is None:
+        return {}
+    return {'agentId': target['id'], 'agentLabel': target['label']}
