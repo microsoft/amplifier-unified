@@ -1283,7 +1283,7 @@ class Notifications:
                     "twoWay": {
                         "enabled": telegram["twoWay"]["enabled"],
                         "dmPolicy": telegram["twoWay"]["dmPolicy"],
-                        "allowFrom": list(telegram["twoWay"]["allowFrom"]),
+                        "allowFromCount": len(telegram["twoWay"]["allowFrom"]),
                         "defaultSessionId": telegram["twoWay"]["defaultSessionId"],
                         "pendingPairings": pending_pairings,
                     },

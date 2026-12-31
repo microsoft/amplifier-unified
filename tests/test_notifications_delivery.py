@@ -647,6 +647,77 @@ async def test_agent_actions_configure_and_test_without_echoing_secrets(app, net
     assert len(network.calls) == 2
 
 
+async def test_paired_telegram_allow_from_stays_write_only_across_public_get_status_and_test(app, network):
+    await app.dispatch('session.create', {'title': 'Paired caller'})
+    session_id = app.state['selectedSessionId']
+
+    async def agent(operation, args):
+        return await app.app_bridge(operation, {'responseMode': 'receipt', **args}, session_id)
+
+    await app.dispatch(
+        'notifications.save',
+        {
+            'patch': {
+                **BOTH,
+                'channels': {
+                    'telegram': {
+                        'enabled': True,
+                        'chatId': CHAT,
+                        'ownerLabel': '@fixture_owner',
+                        'twoWay': {
+                            'enabled': False,
+                            'dmPolicy': 'allowlist',
+                            'allowFrom': [CHAT],
+                        },
+                    }
+                },
+            }
+        },
+        origin='ui',
+        command_id='save-paired',
+    )
+    await settle(app)
+
+    owner = app.management.notifications
+    assert owner.read()['channels']['telegram']['chatId'] == CHAT
+    assert owner.read()['channels']['telegram']['twoWay']['allowFrom'] == [CHAT]
+
+    public = owner.public()
+    tg_public = public['channels']['telegram']
+    assert tg_public['paired'] is True
+    assert tg_public['chatIdConfigured'] is True
+    assert 'chatId' not in tg_public
+    assert 'allowFrom' not in tg_public['twoWay']
+    assert tg_public['twoWay']['allowFromCount'] == 1
+    assert_no_secrets(public)
+
+    get_receipt = await agent('dispatch', {'action': 'notifications.get', 'args': {}, 'id': 'paired-get'})
+    await settle(app)
+    get_outcome = app.state['managementResults']['paired-get']
+
+    status_receipt = await agent('dispatch', {'action': 'notifications.status', 'args': {}})
+    await settle(app)
+    assert 'allowFrom' not in status_receipt['result']['channels']['telegram']['twoWay']
+    assert status_receipt['result']['channels']['telegram']['twoWay']['allowFromCount'] == 1
+
+    test_receipt = await agent('dispatch', {'action': 'notifications.test', 'args': {'channel': 'telegram'}})
+    await settle(app)
+    test_outcome = app.state['managementResults'][test_receipt['operationId']]
+    assert test_outcome['phase'] == 'ready'
+    assert test_outcome['result']['channels']['telegram']['status'] == 'sent'
+
+    assert_no_secrets([
+        public,
+        get_receipt,
+        get_outcome,
+        status_receipt,
+        test_receipt,
+        test_outcome,
+        app.state['notificationSettings'],
+        app.browser_state(),
+    ])
+
+
 async def test_dispatch_test_is_idempotent_validates_channel_and_reports_failure(app, network):
     await app.dispatch('notifications.save', {'patch': BOTH}, command_id='save')
     await settle(app)

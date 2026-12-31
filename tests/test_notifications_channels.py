@@ -630,7 +630,10 @@ async def test_telegram_two_stroke_owner_pairing_security_and_success(tmp_path: 
     assert "chatId" not in pub
     assert n.read()["channels"]["telegram"]["chatId"] == "777001"
     assert pub["ownerLabel"] == "@alice_owner"
-    assert pub["twoWay"]["allowFrom"] == ["777001"]
+    assert "allowFrom" not in pub["twoWay"]
+    assert pub["twoWay"]["allowFromCount"] == 1
+    assert n.read()["channels"]["telegram"]["twoWay"]["allowFrom"] == ["777001"]
+    assert "777001" not in json.dumps(n.public())
     assert pub["twoWay"]["dmPolicy"] == "allowlist"
     assert pub["pairingActive"] is False
     assert "pairing" not in pub
@@ -885,7 +888,12 @@ async def test_two_way_unknown_sender_fail_closed_pairing_code_cap_and_approve(
     )
     assert rejected["result"]["approved"] is False
     assert rejected["result"]["rejected"] is True
-    assert "9002" not in n.public()["channels"]["telegram"]["twoWay"]["allowFrom"]
+    assert "9002" not in n.read()["channels"]["telegram"]["twoWay"]["allowFrom"]
+    pub_two_way = n.public()["channels"]["telegram"]["twoWay"]
+    assert "allowFrom" not in pub_two_way
+    assert pub_two_way["allowFromCount"] == 2
+    assert "5001" not in json.dumps(n.public())
+    assert "9001" not in json.dumps(n.public())
 
     # Now 9001 can send a message to the default session!
     r_now_ok = await n.handle_telegram_update(
