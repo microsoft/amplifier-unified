@@ -13,7 +13,10 @@ start ends with a failure.
 
 `only(root)` lets one start at a time go on, for one installation in one
 sign-in session. A second start finds the first one, does nothing and shows
-nothing: the first one's sign or its message is on the screen.
+nothing while the first start is actively working. `session(root)` releases
+both the lock and the sign before any modal dialog (`release_for_dialog`) so a
+buried dialog never blocks a subsequent Start-menu launch, and re-acquires them
+(`resume_after_dialog`) when work continues after the dialog.
 
 Standard library only. No console and no new dependency: the window is of a
 class that Windows provides, so this file registers no window class and has
@@ -22,6 +25,7 @@ no window procedure.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+import contextvars
 import os
 import threading
 
@@ -247,3 +251,124 @@ def sign():
             shown.close()
         except (OSError, RuntimeError):
             pass  # A sign that does not close never fails the start that it showed.
+
+
+_active_start: contextvars.ContextVar[_Session | None] = contextvars.ContextVar(
+    "windows_start_active", default=None
+)
+
+
+class _Session:
+    """One active Start-menu launch: owns `only(root)` and `sign()` on one thread.
+
+    The Windows mutex in `only(root)` must be acquired and released on the same
+    thread. Releasing before a modal dialog (possibly from an `asyncio.to_thread`
+    worker) runs on the owning thread via its event loop so `ReleaseMutex` stays
+    on the thread that took the mutex.
+    """
+
+    def __init__(self, root, *, loop=None):
+        self._root = root
+        self._loop = loop
+        self._thread = threading.get_ident()
+        self._stack = None
+        self._shown = None
+        self._closed = False
+
+    def _on_owner(self, fn):
+        if threading.get_ident() == self._thread:
+            return fn()
+        if self._loop is None:
+            return None
+        done = threading.Event()
+        failed = []
+
+        def run():
+            try:
+                fn()
+            except BaseException as error:
+                failed.append(error)
+            finally:
+                done.set()
+
+        try:
+            self._loop.call_soon_threadsafe(run)
+        except RuntimeError:
+            return None
+        done.wait()
+        if failed:
+            raise failed[0]
+        return None
+
+    def _acquire(self):
+        if self._closed or self._stack is not None:
+            return
+        stack = ExitStack()
+        try:
+            stack.enter_context(only(self._root))
+            shown = stack.enter_context(sign())
+        except BaseException:
+            stack.close()
+            raise
+        self._stack = stack
+        self._shown = shown
+
+    def _release(self):
+        stack, self._stack = self._stack, None
+        self._shown = None
+        if stack is not None:
+            stack.close()
+
+    def acquire(self):
+        if self._closed or self._stack is not None:
+            return
+        self._on_owner(self._acquire)
+
+    def release(self):
+        if self._stack is None:
+            return
+        self._on_owner(self._release)
+
+    def close(self):
+        self._closed = True
+        self._release()
+
+    def step(self, name):
+        shown = self._shown
+        if shown is not None:
+            shown.step(name)
+
+
+@contextmanager
+def session(root, *, loop=None):
+    """Hold `only(root)` and `sign()` for a start, releasing across modal dialogs."""
+    current = _Session(root, loop=loop)
+    current.acquire()
+    token = _active_start.set(current)
+    try:
+        yield current
+    finally:
+        _active_start.reset(token)
+        current.close()
+
+
+def release_for_dialog():
+    """Release the active start lock and sign before showing a modal dialog.
+
+    Safe to call from any thread; no-op when no start session is active or the
+    lock is already released.
+    """
+    active = _active_start.get()
+    if active is not None:
+        active.release()
+
+
+def resume_after_dialog():
+    """Re-acquire the active start lock and sign when work continues after a dialog.
+
+    Raises `Running` if another start is now in progress. Safe to call from any
+    thread; no-op when no start session is active or the lock is already held.
+    """
+    active = _active_start.get()
+    if active is not None:
+        active.acquire()

@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -543,6 +544,275 @@ def test_a_start_that_fails_takes_its_sign_and_its_lock_away_before_the_failure_
     assert stopped.value.code == 1
     assert [event[0] for event in events] == ["lock", "sign", "sign says", "sign gone", "unlock", "notice"]
     assert events[-1][1].startswith("Amplifier could not start.")
+
+
+def _tracked_start(monkeypatch, events, state):
+    """Install a real-mutex-style stand-in for windows_start.only and sign, recording events."""
+    from amplifier_web import windows_start
+
+    @contextmanager
+    def only(root):
+        if state["held"] or state.get("busy"):
+            raise windows_start.Running()
+        state["held"] += 1
+        events.append("lock")
+        try:
+            yield
+        finally:
+            state["held"] -= 1
+            events.append("unlock")
+
+    @contextmanager
+    def sign():
+        events.append("sign")
+        try:
+            yield SimpleNamespace(step=lambda name: None)
+        finally:
+            events.append("sign gone")
+
+    monkeypatch.setattr(windows_start, "only", only)
+    monkeypatch.setattr(windows_start, "sign", sign)
+
+
+def _stub_launch_base(tmp_path, monkeypatch, events):
+    from amplifier_web import browser_entry, deployment, updates, windows_consumer_desktop
+    from amplifier_web.update_diagnostics import CommandOutput
+
+    monkeypatch.setattr(consumer, "installation", lambda root: (root, {}))
+    monkeypatch.setattr(consumer, "environment", lambda *a, **kw: {"private": "env"})
+    monkeypatch.setattr(windows_consumer_desktop, "launch", lambda root: False)
+    monkeypatch.setattr(deployment, "load_server_config", lambda home: {})
+    monkeypatch.setattr(browser_entry, "_owner_probe_targets", lambda *a: (["private-target"], "private-pin"))
+    folder_state(monkeypatch, tmp_path, "whole")
+
+    async def open_command(*args, env, timeout):
+        events.append("open")
+        return CommandOutput(browser_entry.OPENED)
+
+    monkeypatch.setattr(updates, "process", open_command)
+
+
+def _run_second_launch(tmp_path):
+    results = []
+    thread = threading.Thread(target=lambda: results.append(asyncio.run(consumer.launch(tmp_path))))
+    thread.start()
+    thread.join(30)
+    assert not thread.is_alive()
+    return results
+
+
+def test_taken_address_dialog_releases_locks_so_subsequent_start_menu_launch_succeeds(tmp_path, monkeypatch):
+    """A buried AddressUnavailable dialog never holds windows_start.only or the installation lock."""
+    from amplifier_web import windows_installation
+
+    events, state = [], {"held": 0, "install": 0}
+    _tracked_start(monkeypatch, events, state)
+    _stub_launch_base(tmp_path, monkeypatch, events)
+    monkeypatch.setattr(windows_installation, "review_browser_trust", lambda *a, fresh: True)
+
+    @contextmanager
+    def one_at_a_time(root):
+        assert state["install"] == 0, "installation lock must not be held across modal dialog"
+        state["install"] += 1
+        events.append("install-lock")
+        try:
+            yield
+        finally:
+            state["install"] -= 1
+            events.append("install-unlock")
+
+    monkeypatch.setattr(consumer, "_one_at_a_time", one_at_a_time)
+    pending = ["in-use"]
+
+    async def prepare(*args, identity, progress):
+        events.append("prepare")
+        if pending:
+            raise windows_installation.AddressUnavailable(pending.pop(0), 23456)
+        return {"background": True, "created": False, "health": {"ok": True}}
+
+    second_results = []
+
+    def notice(message, *, confirm=False):
+        events.append("notice")
+        assert state["held"] == 0, "windows_start.only must not be held while owner_notice is open"
+        assert state["install"] == 0, "installation lock must not be held while owner_notice is open"
+        second_results.extend(_run_second_launch(tmp_path))
+        return False  # User later dismisses the buried first dialog.
+
+    monkeypatch.setattr(windows_installation, "prepare_background", prepare)
+    monkeypatch.setattr(windows_installation, "owner_notice", notice)
+
+    first = asyncio.run(consumer.launch(tmp_path))
+    assert first == {"background": False, "address": {"available": False, "reason": "in-use"}}
+    assert second_results == [{"background": True, "created": False, "health": {"ok": True},
+                               "browser": {"opened": True}}]
+    assert state["held"] == 0 and state["install"] == 0
+    assert events == [
+        "lock", "sign", "install-lock", "prepare", "install-unlock", "sign gone", "unlock",
+        "notice",
+        "lock", "sign", "install-lock", "prepare", "install-unlock", "open", "sign gone", "unlock",
+    ]
+
+
+@pytest.mark.parametrize("during_dialog", ["none", "other-running", "already-started", "removing"])
+def test_taken_address_confirmation_resumes_or_hands_off_cleanly(tmp_path, monkeypatch, during_dialog):
+    """After Yes to AddressUnavailable, resume re-acquires locks or hands off cleanly to another launch/uninstall."""
+    from amplifier_web import windows_installation
+
+    events, state = [], {"held": 0, "busy": False}
+    _tracked_start(monkeypatch, events, state)
+    _stub_launch_base(tmp_path, monkeypatch, events)
+    monkeypatch.setattr(windows_installation, "review_browser_trust", lambda *a, fresh: True)
+    pending = ["in-use"]
+
+    async def prepare(*args, identity, progress):
+        events.append("prepare")
+        if pending:
+            raise windows_installation.AddressUnavailable(pending.pop(0), 23456)
+        return {"background": True, "created": False, "health": {"ok": True}}
+
+    async def change(*args):
+        events.append("change")
+        if during_dialog == "already-started":
+            raise windows_installation.HostAlreadyRunning("already running")
+        return {"port": 31007, "previous": 23456}
+
+    def notice(message, *, confirm=False):
+        events.append("notice")
+        if during_dialog == "other-running":
+            state["busy"] = True
+        elif during_dialog == "removing":
+            folder_state(monkeypatch, tmp_path, "removing")
+        return True
+
+    monkeypatch.setattr(windows_installation, "prepare_background", prepare)
+    monkeypatch.setattr(windows_installation, "change_address", change)
+    monkeypatch.setattr(windows_installation, "owner_notice", notice)
+
+    if during_dialog == "removing":
+        with pytest.raises(consumer.Refused) as refused:
+            asyncio.run(consumer.launch(tmp_path))
+        assert refused.value.step == "removing"
+        assert events == ["lock", "sign", "prepare", "sign gone", "unlock", "notice", "lock", "sign", "sign gone", "unlock"]
+    elif during_dialog == "other-running":
+        assert asyncio.run(consumer.launch(tmp_path)) == {"browser": {"opened": False, "reason": "start-in-progress"}}
+        assert events == ["lock", "sign", "prepare", "sign gone", "unlock", "notice"]
+    else:
+        assert asyncio.run(consumer.launch(tmp_path))["browser"] == {"opened": True}
+        assert events == [
+            "lock", "sign", "prepare", "sign gone", "unlock",
+            "notice",
+            "lock", "sign", "change", "prepare", "open", "sign gone", "unlock",
+        ]
+
+
+@pytest.mark.parametrize("case", ["unreachable", "user-roots-disabled", "declined", "blocked", "post-add-unreachable"])
+def test_trust_modal_dialogs_release_start_lock_so_a_second_launch_can_proceed(tmp_path, monkeypatch, case):
+    """Any modal dialog during review_browser_trust releases windows_start.only and sign before showing."""
+    from amplifier_web import windows_installation, windows_trust
+
+    events, state, second_results = [], {"held": 0}, []
+    _tracked_start(monkeypatch, events, state)
+    _stub_launch_base(tmp_path, monkeypatch, events)
+
+    async def prepared(*args, identity, progress):
+        return {"background": True, "created": False, "health": {"ok": True}}
+
+    monkeypatch.setattr(windows_installation, "prepare_background", prepared)
+    monkeypatch.setattr(windows_trust, "candidate", lambda home, pin, fresh: b"saved-root")
+    monkeypatch.setattr(windows_trust, "user_roots_disabled", lambda: case == "user-roots-disabled")
+    monkeypatch.setattr(windows_trust, "contains", lambda der: False)
+    monkeypatch.setattr(windows_trust, "replaced", lambda home, current: [])
+    monkeypatch.setattr(windows_trust, "thumbprint", lambda der: "71A44501 61589BA0 7236E01B 8BF48F15 5B4A7606")
+    monkeypatch.setattr(windows_installation, "_export_certificate", lambda root: None)
+
+    trust_answers = {
+        "unreachable": ["unreachable", "trusted"],
+        "user-roots-disabled": ["untrusted", "trusted"],
+        "declined": ["untrusted", "trusted"],
+        "blocked": ["untrusted", "trusted"],
+        "post-add-unreachable": ["untrusted", "unreachable", "trusted"],
+    }[case]
+    terminal_notice_count = 1 if case in {"unreachable", "user-roots-disabled"} else 2
+
+    def settled(urls, pin):
+        return trust_answers.pop(0) if trust_answers else "trusted"
+
+    def add_root(der):
+        assert state["held"] == 0, "windows_start.only must not be held during Windows cert dialog"
+        events.append("add_root")
+        return {"declined": "declined", "blocked": "blocked", "post-add-unreachable": "added"}[case]
+
+    def notice(message, **kw):
+        assert state["held"] == 0, "windows_start.only must not be held while owner_notice is open"
+        events.append("notice")
+        if events.count("notice") == terminal_notice_count and not second_results:
+            second_results.extend(_run_second_launch(tmp_path))
+        return True
+
+    monkeypatch.setattr(windows_installation, "settled_trust", settled)
+    monkeypatch.setattr(windows_trust, "add_root", add_root)
+    monkeypatch.setattr(windows_installation, "owner_notice", notice)
+
+    first = asyncio.run(consumer.launch(tmp_path))
+    assert first["browser"] == {"opened": False, "reason": "certificate-review-pending"}
+    assert second_results == [{"background": True, "created": False, "health": {"ok": True},
+                               "browser": {"opened": True}}]
+    assert state["held"] == 0
+
+
+@pytest.mark.parametrize("other_running", [False, True])
+def test_trust_acceptance_reacquires_start_lock_for_recheck_and_open_or_yields(tmp_path, monkeypatch, other_running):
+    """After accepting the cert dialog, lock/sign resume for post-add recheck and browser open (or yield cleanly)."""
+    from amplifier_web import windows_installation, windows_trust
+
+    events, state = [], {"held": 0, "busy": False}
+    _tracked_start(monkeypatch, events, state)
+    _stub_launch_base(tmp_path, monkeypatch, events)
+
+    async def prepared(*args, identity, progress):
+        return {"background": True, "created": False, "health": {"ok": True}}
+
+    answers = ["untrusted", "trusted"]
+
+    def settled(urls, pin):
+        events.append(("settled", bool(state["held"])))
+        return answers.pop(0)
+
+    def notice(message, **kw):
+        assert state["held"] == 0
+        events.append("notice")
+        return True
+
+    def add_root(der):
+        assert state["held"] == 0
+        events.append("add_root")
+        state["busy"] = other_running
+        return "added"
+
+    monkeypatch.setattr(windows_installation, "prepare_background", prepared)
+    monkeypatch.setattr(windows_installation, "settled_trust", settled)
+    monkeypatch.setattr(windows_installation, "owner_notice", notice)
+    monkeypatch.setattr(windows_trust, "candidate", lambda home, pin, fresh: b"saved-root")
+    monkeypatch.setattr(windows_trust, "user_roots_disabled", lambda: False)
+    monkeypatch.setattr(windows_trust, "contains", lambda der: False)
+    monkeypatch.setattr(windows_trust, "replaced", lambda home, current: [])
+    monkeypatch.setattr(windows_trust, "thumbprint", lambda der: "71A44501 61589BA0 7236E01B 8BF48F15 5B4A7606")
+    monkeypatch.setattr(windows_trust, "add_root", add_root)
+
+    result = asyncio.run(consumer.launch(tmp_path))
+    assert state["held"] == 0
+    if other_running:
+        assert result == {"browser": {"opened": False, "reason": "start-in-progress"}}
+        assert events == ["lock", "sign", ("settled", True), "sign gone", "unlock", "notice", "add_root"]
+    else:
+        assert result["browser"] == {"opened": True}
+        assert events == [
+            "lock", "sign", ("settled", True),
+            "sign gone", "unlock", "notice", "add_root",
+            "lock", "sign", ("settled", True), "open",
+            "sign gone", "unlock",
+        ]
 
 
 def test_first_start_reports_the_browser_on_the_open_commands_own_confirmation(tmp_path, monkeypatch):

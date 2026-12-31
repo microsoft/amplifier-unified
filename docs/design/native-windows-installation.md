@@ -1154,16 +1154,16 @@ time and gave two browser tabs.
   is no new dependency and no console.
 - One start from the Start menu runs at a time, for one installation in one
   sign-in session (`windows_start.only`, a named lock of this person with the
-  rules of the installation's lock). A second start while the first runs does
-  nothing and shows nothing: the first one's sign or message is on the screen.
-  So no second tab opens. The lock and the sign end before the message "may
-  not have opened", because that message sends the person to the Start menu.
-  A message of the start step or of the certificate step (the question about
-  a taken address, the certificate explanation, "Open Amplifier again ...")
-  is shown while the start still runs. It is in front of other windows. A
-  second click does nothing until the person has answered it; then the lock
-  is free. A lock that Windows does not give never keeps the person from
-  Amplifier: the start goes on, and the only loss is a second tab.
+  rules of the installation's lock). A second start while the first is actively
+  working does nothing and shows nothing: the first one's sign is on the screen.
+  So no second tab opens. The lock and the sign are released before any modal
+  dialog — the message "may not have opened", a taken-address question, or a
+  certificate prompt/message (`windows_start.release_for_dialog`) — so a buried
+  modal dialog never deadlocks a later Start-menu launch. When work continues
+  after a dialog, the lock and sign are taken again on the owning thread
+  (`windows_start.resume_after_dialog`), or the start yields cleanly if another
+  start is already running. A lock that Windows does not give never keeps the
+  person from Amplifier: the start goes on, and the only loss is a second tab.
 - While a start waits for the browser, an uninstall can begin to delete the
   folder. The message is then not "may not have opened" with a next start or
   the setup file: it is the text of a start on a folder whose removal began.

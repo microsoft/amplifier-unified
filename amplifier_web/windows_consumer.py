@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 import hashlib
 from importlib import metadata
 import json
@@ -236,29 +236,26 @@ async def launch(root, *, open_browser=True, progress=None):
     screen says that Amplifier is starting (windows_start.sign). One such
     start runs at a time (windows_start.only): a second one while the first
     runs does nothing and shows nothing, so no second browser tab opens. The
-    sign and the lock end before this function's own last message: it sends
-    the person back to the Start menu, or says that a removal of the folder
-    began. A message of the start step or
-    of the certificate step is shown while the start still runs: the lock
-    ends when the person has answered it.
+    sign and the lock are released before any modal dialog (a taken-address
+    question, a certificate prompt or message, or this function's own last
+    message), so a buried dialog never blocks a later Start-menu launch; when
+    work continues after a dialog, the lock and sign are taken again (or the
+    launch yields cleanly if another start is already running).
     """
     from . import windows_start
     from .windows_installation import owner_notice
     root, value = installation(root)
     if not open_browser:
         return await _start(root, value, False, progress)
-    with ExitStack() as running:
-        try:
-            running.enter_context(windows_start.only(root))
-        except windows_start.Running:
-            return {"browser": {"opened": False, "reason": "start-in-progress"}}
-        shown = running.enter_context(windows_start.sign())
-
-        def step(name):
-            shown.step(name)
-            if progress is not None:
-                progress(name)
-        result = await _start(root, value, True, step)
+    try:
+        with windows_start.session(root, loop=asyncio.get_running_loop()) as active:
+            def step(name):
+                active.step(name)
+                if progress is not None:
+                    progress(name)
+            result = await _start(root, value, True, step)
+    except windows_start.Running:
+        return {"browser": {"opened": False, "reason": "start-in-progress"}}
     if result.get("browser") == {"opened": False, "reason": "not-confirmed"}:
         from . import windows_uninstall
         from .windows_consumer_shell import listed
@@ -282,9 +279,9 @@ async def launch(root, *, open_browser=True, progress=None):
 
 async def _start(root, value, open_browser, progress):
     """The start itself, for a checked installation: the app, then trust, then the browser."""
-    from .windows_installation import (AddressUnavailable, address_message, change_address,
+    from .windows_installation import (AddressUnavailable, HostAlreadyRunning, address_message, change_address,
                                        prepare_background, owner_notice, review_browser_trust)
-    from . import windows_uninstall
+    from . import windows_start, windows_uninstall
     launcher = root / ("bin/amplifier-unified.exe" if value.get("kind") == "windows-consumer-packaged"
                        else "tools/amplifier-unified/Scripts/amplifier.exe")
     created = []
@@ -305,20 +302,32 @@ async def _start(root, value, open_browser, progress):
         from .deployment import load_server_config
         created.append(windows_tls.create_identity(locations.home(root), load_server_config(locations.home(root))))
     # The start step and an uninstall never run at the same time: a start must
-    # not register the app again while its folder is being deleted.
+    # not register the app again while its folder is being deleted. Neither the
+    # installation lock nor the start lock is held while a modal dialog waits.
+    problem = None
     with _one_at_a_time(root):
         if windows_uninstall.unfinished(root):
             raise Refused("removing")  # Never start on a folder that may be partly deleted.
         try:
             result = await prepare_background(root, launcher, launch_environment, identity=identity, progress=progress)
-        except AddressUnavailable as problem:
+        except AddressUnavailable as unavailable:
             # Another owner holds the saved address. Never adopt or stop it; only
             # the person's own Yes moves this installation to a new address.
             if not open_browser:
                 raise  # A non-interactive caller gets the refusal, not a dialog.
-            if not owner_notice(address_message(problem), confirm=True):
-                return {"background": False, "address": {"available": False, "reason": problem.kind}}
-            await change_address(root, launcher, launch_environment())
+            problem = unavailable
+    if problem is not None:
+        windows_start.release_for_dialog()
+        if not owner_notice(address_message(problem), confirm=True):
+            return {"background": False, "address": {"available": False, "reason": problem.kind}}
+        windows_start.resume_after_dialog()
+        with _one_at_a_time(root):
+            if windows_uninstall.unfinished(root):
+                raise Refused("removing")  # An uninstall may have begun while the dialog waited.
+            try:
+                await change_address(root, launcher, launch_environment())
+            except HostAlreadyRunning:
+                pass  # Another start already started the host while the dialog waited.
             result = await prepare_background(root, launcher, launch_environment, identity=identity, progress=progress)
     if open_browser:
         # Never silently import a CA or tell a user to bypass a browser warning.
@@ -331,6 +340,7 @@ async def _start(root, value, open_browser, progress):
         fresh = next((value for value in created if value is not None), None)
         if not await asyncio.to_thread(lambda: review_browser_trust(root, urls, pin, fresh=fresh)):
             return {**result, "browser": {"opened": False, "reason": "certificate-review-pending"}}
+        windows_start.resume_after_dialog()
         from . import windows_consumer_desktop as desktop
         try:
             if await asyncio.to_thread(desktop.launch, root):
