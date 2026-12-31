@@ -341,7 +341,7 @@ dependencies = [
 [[package]]
 name = "amplifier-module-loop-streaming"
 version = "1.0.0"
-source = { git = "https://github.com/microsoft/amplifier-module-loop-streaming?rev=main#30a9b1bdf2a9e930624600f2e9fd5d33994ed01e" }
+source = { git = "https://github.com/microsoft/amplifier-module-loop-streaming?rev=main#13ae660653badd12a5c635aaf8e1a730a041693e" }
 
 [[package]]
 name = "amplifier-module-provider-anthropic"
