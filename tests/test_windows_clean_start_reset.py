@@ -27,6 +27,7 @@ from filelock import FileLock
 
 from amplifier_web import clean_start_reset as reset
 from amplifier_web import linked_instances, notifications, recovery, terminal_devices, windows_files
+from client_records import without_activity_clocks
 
 
 class PrivateModel:
@@ -542,8 +543,11 @@ def test_combined_reset_order_preservation_and_sqlite_reopen(combined_home, monk
         async with _combined_service(combined_home) as (reopened, _client):
             service = reopened['service']
             reloaded = _combined_protected(service, paths)
-            assert {key: value for key, value in reloaded.items() if key != 'sessions'} == {
-                key: value for key, value in before.items() if key != 'sessions'}
+            # Reopening reattaches both clients, which restarts their clocks.
+            kept, saved = ({**{key: value for key, value in snapshot.items() if key != 'sessions'},
+                            'clients': without_activity_clocks(snapshot['clients'])}
+                           for snapshot in (reloaded, before))
+            assert kept == saved
             # Startup re-observes transient execution/host fields. Full rows
             # above were exact across Reset; these saved conversation/control
             # fields must also survive the real close/reopen unchanged.

@@ -5,6 +5,7 @@ from copy import deepcopy
 import pytest
 
 from amplifier_web.service import AppError, AppService
+from client_records import without_activity_clock
 
 
 async def command(app, client, action, args):
@@ -68,7 +69,7 @@ async def test_agent_draft_default_is_calling_chat_and_other_drafts_are_preserve
     try:
         await agent(app, sid, 'view.update', args)
         assert app.clients.records['caller']['drafts'][sid] == 'A requested draft'
-        assert app.clients.records['other'] == other
+        assert without_activity_clock(app.clients.records['other']) == without_activity_clock(other)
     finally:
         app.unsubscribe(queue)
 
@@ -91,7 +92,7 @@ async def test_background_agent_selects_only_its_matching_client_and_reads_same_
     assert (await read(app, sid, '/canvas/id'))['value'] == artifact
     assert (await read(app, sid, '/selectedSessionId'))['value'] == sid
     assert app.clients.records['caller']['canvas']['id'] == artifact
-    assert app.clients.records['other'] == other
+    assert without_activity_clock(app.clients.records['other']) == without_activity_clock(other)
     assert {key: app.state[key] for key in default} == default
 
 
@@ -142,8 +143,8 @@ async def test_multiple_matching_clients_require_explicit_selection_and_readback
     assert result['state']['canvasContext']['clientId'] == 'second-caller'
     assert result['state']['canvas']['id'] == artifact
     assert (await read(app, sid, '/canvas/id', clientId='second-caller'))['value'] == artifact
-    assert app.clients.records['caller'] == before['caller']
-    assert app.clients.records['other'] == before['other']
+    for untouched in ('caller', 'other'):
+        assert without_activity_clock(app.clients.records[untouched]) == without_activity_clock(before[untouched])
 
 
 async def test_bound_matching_client_is_preferred_and_visible_ui_matches_it(app):

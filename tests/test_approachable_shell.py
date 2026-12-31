@@ -6,6 +6,7 @@ import pytest
 
 from amplifier_web.service import AppError
 from test_workspace_experience import app
+from client_records import without_activity_clock
 
 
 async def make_work(app, tmp_path):
@@ -495,7 +496,7 @@ async def test_workspace_pin_shell_actions_are_passive_and_preserve_other_client
         assert workspace_query['pinnedWorkspaceIds'] == query['pinnedWorkspaceIds']
         assert workspace_query['workspaceShortcuts'] == query['workspaceShortcuts']
     with app.clients.bind('other'):
-        assert app.clients.record() == other
+        assert without_activity_clock(app.clients.record()) == without_activity_clock(other)
         assert app.shell.client('other') == other_shell
         assert app.state['pinnedWorkspaceIds'] == [ids[0][0], empty_id]
 

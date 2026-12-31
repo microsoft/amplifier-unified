@@ -1242,13 +1242,13 @@ async def test_publish_deliver_isolates_single_client_projection_error(app, monk
     original_browser_state = app.browser_state
     fault = {'mode': 'runtime'}
 
-    def flaky_browser_state(session_id=None):
+    def flaky_browser_state(session_id=None, **options):
         if app.clients.current.get() == 'bad-web':
             if fault['mode'] == 'runtime':
                 raise RuntimeError('synthetic client projection failure')
             if fault['mode'] == 'assertion':
                 raise AssertionError('invariant violation must propagate')
-        return original_browser_state(session_id=session_id)
+        return original_browser_state(session_id=session_id, **options)
 
     monkeypatch.setattr(app, 'browser_state', flaky_browser_state)
     try:
