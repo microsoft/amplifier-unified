@@ -106,7 +106,7 @@ class AccentProfileTests(unittest.TestCase):
         source = ast.parse((ROOT / 'amplifier_web/appearance_preferences.py').read_text())
         selected = [row for row in source.body
                     if isinstance(row, ast.FunctionDef) and row.name in {'compose_values', 'patch_values', 'fields', 'definitions'}
-                    or isinstance(row, ast.Assign) and any(isinstance(t, ast.Name) and t.id == 'DEFAULTS'
+                    or isinstance(row, ast.Assign) and any(isinstance(t, ast.Name) and t.id in {'DEFAULTS', '_LEGACY_OPTIONAL_DEFAULTS'}
                                                            for t in row.targets)]
         namespace = {'copy': copy, '__name__': 'amplifier_web.appearance_preferences',
                      '__package__': 'amplifier_web',

@@ -24,9 +24,12 @@ DEFAULTS = {
         'outputTokens', 'grossTotalTokens', 'cacheReadTokens', 'cacheWriteTokens',
         'reasoningTokens', 'voiceSeconds', 'costUsd', 'calls'],
     'conversationStatus': False, 'workStartView': 'appearance',
-    'collapseInterimReplies': True, 'planPlacement': 'composer',
+    'collapseInterimReplies': True, 'developerMode': False, 'planPlacement': 'composer',
     'decorations': True, 'density': 'comfortable',
 }
+# Keys added after the initial v2 schema may be absent in older persisted Global
+# or browser-local records; normalize them to their default on load/report.
+_LEGACY_OPTIONAL_DEFAULTS = frozenset({'developerMode'})
 
 
 def compose_values(*layers):
@@ -61,7 +64,7 @@ def definitions(schema, string):
     target = {'clientId': string(100)}
     revision = {'type': 'integer', 'minimum': 0}
     patch = schema(fields(patch=True), [])
-    profile = schema(fields(), list(DEFAULTS))
+    profile = schema(fields(), [key for key in DEFAULTS if key not in _LEGACY_OPTIONAL_DEFAULTS])
     local_cas = {**target, 'generation': string(100), 'expectedRevision': revision,
                  'expectedStorageVersion': string(100)}
     update = schema({**local_cas, 'scope': {'enum': ['shared', 'client']},
@@ -137,9 +140,10 @@ class AppearancePreferences:
                 or not isinstance(shared['owner'], str) or not re.fullmatch('[a-f0-9]{32}', shared['owner'])
                 or type(shared['revision']) is not int or shared['revision'] < 0):
             raise ValueError('Invalid saved appearance profile.')
-        self.validate_record('shared', shared['values'])
-        if shared['values'] is None:
+        validated = self.validate_record('shared', shared['values'])
+        if validated['values'] is None:
             raise ValueError('Saved Global profile must be complete.')
+        shared['values'] = validated['values']
         return shared
 
     def shared(self):
@@ -209,9 +213,14 @@ class AppearancePreferences:
             raise AppError('This browser requires an initialized complete profile.')
         if values is not None:
             self.validate_patch(values, selection=False, reset=False)
-            if set(DEFAULTS) - set(values):
+            required_keys = set(DEFAULTS) - _LEGACY_OPTIONAL_DEFAULTS
+            if required_keys - set(values):
                 raise AppError('Report a complete browser profile, not partial preferences.')
-        return {'activeScope': active_scope, 'values': copy.deepcopy(values)}
+            normalized = copy.deepcopy(values)
+            for key in _LEGACY_OPTIONAL_DEFAULTS:
+                normalized.setdefault(key, copy.deepcopy(DEFAULTS[key]))
+            return {'activeScope': active_scope, 'values': normalized}
+        return {'activeScope': active_scope, 'values': None}
 
     @staticmethod
     def record(mirror):
