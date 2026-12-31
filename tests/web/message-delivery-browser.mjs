@@ -89,13 +89,19 @@ try{
   assert.deepEqual(inputActions,['conversation.retry'],'Status events and reload must never resend');
   return saved;
  };
- // The client shows a status line in a message only for a failed turn; pending
- // delivery has its own indicator. Received, working and finished turns keep
- // their exact host evidence in the browser projection and show no status line,
- // no timer and no delivery notice in the message.
+ // The client shows a status line in a message for a failed turn or a v1
+ // receipt on the latest human message; pending delivery has its own indicator.
+ // Pre-receipt `no_evidence` turns show no status line, timer or delivery notice.
  const quiet=async()=>{
   await expect(original.locator('.a-input-status,.a-input-duration,.a-message-delivery')).toHaveCount(0);
   assert.doesNotMatch(await original.innerText(),/Received|Working|Turn finished|Status unknown|Delivery is still uncertain/);
+ };
+ const receiptObserved=async(kind,label)=>{
+  await expect(original.locator('.a-input-status,.a-input-duration,.a-message-delivery')).toHaveCount(0);
+  const status=original.locator(`.a-receipt[data-receipt="${kind}"]`);
+  await expect(status).toHaveCount(1);
+  await expect(status).toHaveText(label);
+  assert.doesNotMatch(await original.innerText(),/Received|Turn finished|Status unknown|Delivery is still uncertain/);
  };
  const noEvidence={version:1,inputId:'original-fixture-input',phase:'unknown',basis:'no_evidence'};
  const received=async()=>{
@@ -125,10 +131,10 @@ try{
  assert.equal(started.generation_id,'accepted-fixture-generation');
  assert.ok(Number.isFinite(started.observedAt)&&started.observedAt>0);
  const working={version:1,inputId:'original-fixture-input',generationId:started.generation_id,
-  phase:'working',basis:'generation_started',startedAt:started.observedAt,updatedAt:started.observedAt};
+  phase:'working',basis:'generation_started',startedAt:started.observedAt,updatedAt:started.observedAt,receipt:'working'};
  const workingObserved=async()=>{
   await expect.poll(async()=>(await savedInput())?.inputStatus).toEqual(working);
-  await quiet();
+  await receiptObserved('working','Working');
   const epoch=await page.evaluate(()=>window.amplifier.getState().sessions.find(s=>s.id===window.amplifier.getState().selectedSessionId).interruptionRevision);
   assert.equal(started.interruptionRevision,epoch);
   await retained();
@@ -142,10 +148,10 @@ try{
  assert.equal(finished.interruptionRevision,started.interruptionRevision);
  assert.deepEqual(finished.input_ids,['original-fixture-input']);assert.deepEqual(finished.active_job_ids,[]);
  assert.ok(finished.observedAt>=started.observedAt);
- const done={...working,phase:'done',basis:'generation_finished',updatedAt:finished.observedAt,endedAt:finished.observedAt};
+ const done={...working,phase:'done',basis:'generation_finished',updatedAt:finished.observedAt,endedAt:finished.observedAt,receipt:'empty'};
  const finishedObserved=async()=>{
   await expect.poll(async()=>(await savedInput())?.inputStatus).toEqual(done);
-  await quiet();
+  await receiptObserved('empty','Finished without a reply');
   await retained();
  };
  await finishedObserved();
