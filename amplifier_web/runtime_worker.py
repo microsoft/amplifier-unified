@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import copy
 from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import os
 import re
@@ -28,6 +29,10 @@ def configure_protocol():
     _PROTOCOL = os.fdopen(os.dup(sys.stdout.fileno()), "wb")
     os.dup2(sys.stderr.fileno(), sys.stdout.fileno())
     sys.stdout = sys.stderr
+
+
+# Set while the host, not the running turn, is the one asking for a decision.
+HOST_REQUEST = ContextVar('unified_host_approval_request', default=False)
 
 
 def publish(data):
@@ -122,6 +127,19 @@ class Worker:
             from ownership import WorkerOwnership
         self.ownership = WorkerOwnership(self, lambda data: publish(data))
 
+    def decision_provenance(self):
+        """The turn asking for a decision. A background call keeps its own turn."""
+        job_call = self._current_job_call()
+        if job_call is not None:
+            scope = self._job_assignment(job_call) or {}
+        else:
+            scope = getattr(getattr(self, 'runtime', None), 'generation', None) or {}
+        generation_id = scope.get('generationId') or scope.get('id')
+        inputs = scope.get('inputIds') or scope.get('input_ids')
+        if not generation_id or not inputs:
+            return {}
+        return {'generationId': generation_id, 'inputIds': list(inputs)}
+
     async def ask(self, prompt, options, identity=None):
         identity = identity or str(uuid.uuid4())
         future = asyncio.get_running_loop().create_future()
@@ -135,6 +153,7 @@ class Worker:
         if type(scope) is PreparedToolApproval and scope.claim():
             self.approval_scopes[identity] = scope
         publish({"type": "approval.requested", "id": identity, "prompt": prompt, "options": options,
+                 **({} if HOST_REQUEST.get() else self.decision_provenance()),
                  **({"requiresHuman": True} if REQUIRE_HUMAN.get() else {}),
                  **({'toolScope': scope.fact} if identity in self.approval_scopes else {})})
         try:
@@ -646,7 +665,10 @@ class Worker:
                     if grant.get('status') == 'pending':
                         # The host already saved the canonical card. Announce
                         # that exact wait to attached approval clients as well.
-                        publish({'type': 'approval.requested', 'id': identity})
+                        publish({'type': 'approval.requested', 'id': identity,
+                                 **({'generationId': args['_generationId'],
+                                     'inputIds': [row['inputId'] for row in args['_inputBindings']]}
+                                    if args.get('_generationId') else {})})
                         expiry = grant.get('expiresAt')
                         try:
                             if expiry is None:
@@ -811,6 +833,11 @@ class Worker:
         return bridge
 
 
+    def _has_goal(self):
+        coordinator = getattr(getattr(self, 'session', None), 'coordinator', None)
+        state = getattr(coordinator, 'session_state', None)
+        return bool(isinstance(state, dict) and state.get('goal'))
+
     def observe(self, event):
         """Publish lifecycle metadata, never provider reasoning or tool inputs."""
         event = dict(event)
@@ -867,6 +894,10 @@ class Worker:
             self.failed_generation = None
             self.response_blocks.reset()
             self.terminal_response_refs = None
+            self.goal_generation = self._has_goal()
+        if root_generation and event.get('type') == 'generation.finished' and (
+                getattr(self, 'goal_generation', False) or self._has_goal()):
+            event['goal_run'] = True  # Goal turns are never ended as quiet acknowledgments.
         if root_generation and event.get('type') == 'assistant.message':
             self.response_blocks.message(event)
         elif root_generation and event.get('type') in {'generation.finished', 'generation.failed', 'generation.detached'}:
@@ -2092,11 +2123,15 @@ class Worker:
                 prompt = data.get("prompt")
                 decision = None
                 if isinstance(prompt, str) and prompt.strip():
+                    # Requested by the host, not by whatever turn is running now.
+                    token = HOST_REQUEST.set(True)
                     try:
                         decision = await asyncio.wait_for(self.ask(prompt, ["allow", "deny"],
                             **({"identity": data["approval_id"]} if data.get("approval_id") else {})), 50)
                     except TimeoutError:
                         pass
+                    finally:
+                        HOST_REQUEST.reset(token)
                 result = {"allowed": decision == "allow", **({"pending": True} if decision in {None, "expired"} else {})}
             elif op == "start":
                 if self.start_task:

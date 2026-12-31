@@ -342,9 +342,8 @@ over completion; late calls/starts cannot reopen a settled generation. An
 explicit newer observed generation can start a retry under the same input ID.
 After loss/Stop marks an observation `execution_interrupted`, late terminals of
 any outcome cannot replace it; only a genuine newer generation start can retry.
-Waiting for a human requires exact input/generation question or approval
-evidence; ambient pending questions/approvals do not qualify. Current native
-approval events without that binding do not produce `human_decision`.
+A pending question or approval never changes the stored phase. `human_decision`
+is a retained value of older records; nothing writes it now.
 
 A failed exact input may also carry `inputStatus.failure`: the existing bounded
 diagnosis (`category`, `errorType`, `summary`, `guidance`, generation/input binding,
@@ -386,6 +385,80 @@ missing evidence stays unknown (or omits this field when no exact identity is
 available). This observation never changes delivery/admission authority:
 **Received** is a client fallback only for that input's exact
 `delivery.status: "accepted"`, not generic command acceptance or later activity.
+
+#### Receipt, needsInput and quietAck
+
+The host derives `receipt` each time it projects a row. It reads the stored
+phase, the decisions that are pending now and the workers that run now. It does
+not save `receipt` as a fact. Show nothing when the field is absent. The first
+matching row below applies.
+
+| `receipt` | Meaning |
+| --- | --- |
+| `needs_input` | A pending question or approval is bound to this input. |
+| `problem` | The phase is `failed`. Existing failure details and Retry apply. |
+| `interrupted` | Execution of this input was interrupted before it finished. |
+| `working` | The input is queued, included or in a live turn. |
+| `empty` | The turn finished without any reply. Say "Finished without a reply". This is not a failure and offers no Retry. |
+| `background` | The turn finished and delegated or background work is still running. |
+| `quiet` | The turn ended with one reaction emoji and no written reply. |
+| `done` | The turn finished. It does not mean that the goal was achieved. |
+
+Records saved before receipts existed report only `problem` and `needs_input`,
+so an old interruption is not relabelled. A failed background job never turns
+its input into `problem`. The host saves no job list on a receipt.
+
+`needsInput` is `{"kind":"question"|"approval","id":"…","count":1}` with an
+optional `messageId`. `id` names the first pending decision of that input:
+approvals come before questions, and each kind keeps the order in which the host
+saved it. It is not always the oldest decision. `count` counts both kinds. An
+approval that Full access settles itself never appears here. An approval that
+requires a person, or whose automatic delivery failed, does. The host binds a
+decision to the latest human input of the turn that asked. A background job
+keeps the turn that started it. A decision of unknown origin is bound to no
+message; its card and notification are unchanged.
+
+`quietAck` is `{"emoji":"👍","messageId":"…"}` on the input status. `messageId`
+is the person's message that received Amplifier's reaction. The saved assistant
+row can carry `quietAck: {"emoji":"👍","targetMessageId":"…"}`, so a client can
+show the reaction instead of a one-emoji bubble. `quietAck` stays present while
+`receipt` is `background`.
+
+`updatedAt` advances when a receipt or `needsInput` changes because a decision or
+a worker changed, so a client that keeps the newest copy does not keep an old
+state. It is a display time. Use `receipt` and `phase` for meaning.
+
+The conversation's `messageAnnotationRevision` advances with that change. A
+client with an open historical window then reads
+`POST /api/conversation/annotations` `{sessionId, messageIds}` again. Each item
+has `reactions` and `assistantReactions`. It also has a freshly derived
+`inputStatus` when the message has a saved input record, and `quietAck` when the
+saved row has one. A pending decision also creates that record for an input with
+no lifecycle observation (`basis: "no_evidence"`). After the decision ends, the
+read returns that status with a newer `updatedAt` and no `needsInput`. The read does not load the transcript. An item without
+`inputStatus` gives no new status evidence; keep the current one.
+
+#### How a turn ends: reply, quiet reaction, empty
+
+One host classification drives unread marks, completion notifications and the
+receipt.
+
+- **Reply.** Any written text in the turn. Unread and notification behave as
+  before. Delegated work still delays the unread mark.
+- **Quiet reaction.** All of these are true: a person typed the input of an
+  ordinary top-level turn; the whole reply is exactly one of 👍 👎 ❤️ 🎉 😂 😮 🤔
+  👀 🙏 🔥 ✅; no other text was written in the turn; and no approval or question
+  of the turn is pending. The host adds that reaction as Amplifier's on the
+  person's message. It adds no unread mark and sends no completion notification.
+  It does not clear an earlier unread reply. Scheduled, observation, child,
+  background-job, peer, goal and voice turns are never quiet.
+- **Empty.** A person's turn produced no text and no delegated work is
+  outstanding. The host adds one unread item, "Finished without a reply", and
+  sends no completion notification. A stopped or failed turn is not empty.
+- A blank turn with a pending decision uses only the needs-input notification.
+  A blank turn that no person started announces nothing.
+
+No reaction has authority. It never approves, denies or answers anything.
 
 ### Next-message choices
 

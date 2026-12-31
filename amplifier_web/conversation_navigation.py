@@ -58,6 +58,14 @@ def source(session):
     return [(row['id'], row.get('role'), human_turn(row) if row.get('role') == 'user' else not row.get('observation'), i) for i,row in enumerate(rows)], lambda positions:[rows[i] for i in positions]
 
 
+@retry_indexed_read
+def saved_rows(session, identities):
+    """Requested native rows only, by the IDs a focused history window shows."""
+    facts, read = source(session)
+    wanted = set(identities)
+    return read([position for position, row in enumerate(facts) if row[0] in wanted])
+
+
 def with_window(session, messages):
     """A read-only overlay for work projection, never the retained chat window."""
     rows = {row['id']: row for row in session.get('messages', [])}

@@ -1,11 +1,14 @@
 """App-owned message references and reactions; never edits native history."""
+import asyncio
 import copy
 import hashlib
 import json
 import re
 
 QUOTE_LIMIT = 4000
-REACTIONS = ['👍', '❤️', '😂', '🎉', '😮', '😢', '👎', '✅']
+REACTIONS = ['👍', '❤️', '😂', '🎉', '😮', '😢', '👎', '✅', '🤔', '👀', '🙏', '🔥']
+# A final reply that is exactly one of these can end a person's turn quietly.
+QUIET_ACK_REACTIONS = ('👍', '👎', '❤️', '🎉', '😂', '😮', '🤔', '👀', '🙏', '🔥', '✅')
 ACTIONS = {'message.reply', 'message.replyClear', 'message.reaction', 'message.reveal'}
 
 
@@ -27,7 +30,7 @@ def definitions(schema, string):
                    ['sessionId', 'messageId'])),
         'message.replyClear': ('Remove the selected quoted reply from one browser composer, preserving its text. expectedReplyId prevents removing a newer quote.',
             schema({'sessionId': string(200), 'expectedReplyId': string(64), **client}, ['sessionId', 'expectedReplyId'])),
-        'message.reaction': ('Set or remove your emoji reaction on a saved message. The host attributes agent calls to Amplifier and interactive calls to the user; each changes only its own reactions. Agents may react only to human messages in their own conversation. present is the desired state, so retries never toggle twice. A reaction can acknowledge a simple request without a written reply; it does not claim work completed, send a turn, or notify anyone.',
+        'message.reaction': ('Set or remove your emoji reaction on a saved message. The host attributes agent calls to Amplifier and interactive calls to the user; each changes only its own reactions. Agents may react only to human messages in their own conversation. present is the desired state, so retries never toggle twice. A reaction is not a reply: to acknowledge without a written reply, do not call this; make the whole final reply that one emoji instead. A reaction does not claim work completed, send a turn, or notify anyone.',
             schema({**target, 'emoji': {'enum': REACTIONS}, 'present': {'type': 'boolean'}}, ['sessionId', 'messageId', 'emoji', 'present'])),
         'message.reveal': ('Reveal a saved message in a connected browser displaying the calling chat. Loads presentation history only; never runs or replays work. Unavailable originals keep their quoted snapshot.',
             schema({**target, **client, 'loadedOnly': {'type': 'boolean'}}, ['sessionId', 'messageId'])),
@@ -40,6 +43,22 @@ def message(session, identity):
     if row is None or row.get('role') not in {'user', 'assistant'} or row.get('observation'):
         raise AppError('The original message is not available in this chat. Load earlier history if needed; its saved quote is still available.', 404)
     return row
+
+
+def set_reaction(session, row, actor, emoji, present):
+    """Write one actor's desired reaction state. It has no other authority."""
+    key = 'assistantReactions' if actor == 'assistant' else 'reactions'
+    annotations = session.setdefault('messageAnnotations', {}).setdefault(row['id'], {})
+    selected = set(annotations.get(key, []))
+    (selected.add if present else selected.discard)(emoji)
+    updated = [value for value in REACTIONS if value in selected]
+    if updated != annotations.get(key, []):
+        session['messageAnnotationRevision'] = session.get('messageAnnotationRevision', 0) + 1
+        if actor == 'user':
+            session['messageReactionOrder'] = [identity for identity in session.get('messageReactionOrder', [])
+                if identity != row['id']][-31:] + [row['id']]
+    annotations[key] = updated
+    return annotations
 
 
 def matches_native_terminal(session, event, native):
@@ -196,17 +215,7 @@ def command(service, action, args, *, origin="ui"):
                 or row.get('via') in {'peer', 'schedule'}
                 or service.peer_attribution.resolve(session, [row])[0].get('attribution')):
             raise AppError('Amplifier can react only to a human message in this conversation.', 400)
-        key = 'assistantReactions' if actor == 'assistant' else 'reactions'
-        annotations = session.setdefault('messageAnnotations', {}).setdefault(row['id'], {})
-        selected = set(annotations.get(key, []))
-        (selected.add if args['present'] else selected.discard)(args['emoji'])
-        updated = [emoji for emoji in REACTIONS if emoji in selected]
-        if updated != annotations.get(key, []):
-            session['messageAnnotationRevision'] = session.get('messageAnnotationRevision', 0) + 1
-            if actor == 'user':
-                session['messageReactionOrder'] = [identity for identity in session.get('messageReactionOrder', [])
-                    if identity != row['id']][-31:] + [row['id']]
-        annotations[key] = updated
+        annotations = set_reaction(session, row, actor, args['emoji'], args['present'])
         return {'sessionId': session['id'], 'messageId': row['id'], **copy.deepcopy(annotations),
                 'annotationRevision': session.get('messageAnnotationRevision', 0), 'reactionActor': actor, 'sent': False}
     client = service.clients.record()
@@ -540,17 +549,63 @@ async def prepare_input(coordinator, text, quote, *, max_chars):
     return quoted_text(expanded, quote)
 
 
-def read_annotations(session, identities):
-    """Read only requested app-owned reactions; never load transcript bodies."""
+def _resident_rows(session, identities, db):
+    """Requested rows already in memory, or their exact cold SQLite records.
+
+    Never hydrates the transcript: a cold session keeps its body cold.
+    """
+    wanted = set(identities)
+    if dict.__contains__(session, 'messages'):
+        rows = dict.__getitem__(session, 'messages')
+    else:
+        from . import message_store
+        reference = dict.get(session, '_coldFields', {}).get('messages')
+        rows = ()
+        if db is not None and message_store.is_sqlite_reference(reference):
+            try:
+                rows = message_store.read_rows_by_id(
+                    db, reference, identities, owner=session['id'],
+                    expected_generation=getattr(session, '_sqlite_messages_generation', None))
+            except ValueError:
+                pass  # Reactions stay readable without the saved rows.
+    return {key: row for row in rows for key in (row.get('id'), row.get('nativeMessageId'))
+            if key in wanted}
+
+
+def read_annotations(session, identities, *, db=None, saved_rows=()):
+    """Read only requested app-owned metadata; never load the transcript.
+
+    ``inputStatus`` is derived now, so an already open historical window drops a
+    resolved decision. ``saved_rows`` are exact native rows the caller read for
+    IDs that the session does not hold.
+    """
     if (not isinstance(identities, list) or not 1 <= len(identities) <= 100
             or any(not isinstance(key, str) or not 0 < len(key) <= 200 for key in identities)
             or len(set(identities)) != len(identities)):
         raise ValueError('Choose between 1 and 100 distinct message IDs.')
+    from .input_status import annotate as input_annotation
     annotations = session.get('messageAnnotations', {})
+    items = {key: {field: [emoji for emoji in annotations.get(key, {}).get(field, [])
+                           if emoji in REACTIONS]
+                   for field in ('reactions', 'assistantReactions')} for key in identities}
+    rows = {row['id']: row for row in saved_rows if row.get('id') in items}
+    rows.update(_resident_rows(session, identities, db))
+    for key, row in rows.items():
+        status = input_annotation(session, row).get('inputStatus')
+        # Without lifecycle evidence, only a decision or its removal is news.
+        # A tracked removal carries the newer time that replaces the old copy.
+        if status and (status['basis'] != 'no_evidence'
+                       or 'needsInput' in status or 'updatedAt' in status):
+            items[key]['inputStatus'] = status
+        if row.get('quietAck'):
+            items[key]['quietAck'] = copy.deepcopy(row['quietAck'])
     return {'sessionId': session['id'], 'revision': session.get('messageAnnotationRevision', 0),
-            'items': {key: {field: [emoji for emoji in annotations.get(key, {}).get(field, [])
-                                  if emoji in REACTIONS]
-                            for field in ('reactions', 'assistantReactions')} for key in identities}}
+            'items': items}
+
+
+def _has_input_status(session):
+    from .input_status import PREFIX
+    return any(key.startswith(PREFIX) for key in session.get('messageAnnotations', {}))
 
 
 def reaction_status(service, args):
@@ -577,7 +632,8 @@ def reaction_status(service, args):
             current = read_annotations(session, [args['messageId']])
             result.update(status='accepted' if receipt['accepted'] else 'rejected',
                           receipt=receipt, revision=current['revision'],
-                          current=current['items'][args['messageId']])
+                          current={field: current['items'][args['messageId']][field]
+                                   for field in ('reactions', 'assistantReactions')})
     return result
 
 
@@ -623,10 +679,23 @@ def install_routes(app):
             raise ValueError('Choose an explicit conversation and message IDs.')
         service = app['service']
         # Auth/origin/client middleware is shared with other conversation reads.
-        # No await after resolving the exact owner; no runtime admission.
+        # No runtime admission. Status is derived after the only await.
         session = service._session(args.get('sessionId'), hydrate=False)
-        return web.json_response(read_annotations(session, args.get('messageIds')),
-                                 headers={'Cache-Control': 'no-store'})
+        identities, db = args.get('messageIds'), getattr(service, 'db', None)
+        result = read_annotations(session, identities, db=db)
+        # Native history rows outside the retained window are read by exact ID.
+        missing = (set(identities) - set(_resident_rows(session, identities, db))
+                   if session.get('nativeProject') and session.get('historyManaged')
+                   and _has_input_status(session) else None)
+        if missing:
+            from .conversation_navigation import saved_rows
+            try:
+                rows = await asyncio.to_thread(saved_rows, session, missing)
+            except (OSError, ValueError):
+                rows = ()  # Unavailable native history leaves reactions readable.
+            session = service._session(args['sessionId'], hydrate=False)
+            result = read_annotations(session, identities, db=db, saved_rows=rows)
+        return web.json_response(result, headers={'Cache-Control': 'no-store'})
 
     app.router.add_post('/api/conversation/annotations', annotations)
 

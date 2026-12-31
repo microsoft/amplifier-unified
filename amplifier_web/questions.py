@@ -236,13 +236,30 @@ class Questions:
         creator = {"origin": origin, "clientId": client_id}
         if origin == 'agent' and access is not None and access.session_id == args['sessionId']:
             creator.update(conversationId=access.session_id, participantId=access.participant)
-        return {"id": str(uuid.uuid4()), "sessionId": args["sessionId"], "revision": 1,
+        return {**(self._provenance(args["sessionId"]) if origin == "agent" else {}),
+                "id": str(uuid.uuid4()), "sessionId": args["sessionId"], "revision": 1,
                 "status": "pending", "createdAt": now, "updatedAt": now, "prompt": prompt,
                 "options": options, **({"fields": fields} if fields else {}),
                 "allowFreeText": allow_text, "required": args["required"],
                 "dependency": dependency, "createdBy": creator,
                 "artifacts": self._artifacts(args["sessionId"], args.get("artifacts", [])),
                 "contentRevision": 1, "answer": None, "delivery": None}
+
+    def _provenance(self, session_id):
+        """The asking turn, only when the host's transport envelope identifies it."""
+        from .attention import decision_provenance
+        from .collaboration import BINDING
+        binding = BINDING.get() or {}
+        session = self.app._session(session_id)
+        native = session.get("runtimeSessionId") or session.get("nativeIdentity") or session["id"]
+        child = binding.get("_childOrigin") or {}
+        if (binding.get("_runtimeSessionId") != native
+                and child.get("rootSessionId") not in {native, session["id"]}):
+            return {}
+        found = decision_provenance(
+            session, [row.get("inputId") for row in binding.get("_inputBindings") or ()],
+            binding.get("_generationId"))
+        return {"sourceInputId": found["inputId"], "generationId": found["generationId"]} if found else {}
 
     def _artifacts(self, session_id, references):
         """Freeze bounded metadata, never copy a body or infer access from a URL."""
@@ -483,6 +500,8 @@ class Questions:
         if action == "question.supersede":
             replacement = self._new(args, origin, client_id)
             replacement["supersedes"] = record["id"]
+            if "sourceInputId" not in replacement and record.get("sourceInputId"):
+                replacement.update(sourceInputId=record["sourceInputId"], generationId=record.get("generationId"))
             record.update(status="superseded", supersededBy=replacement["id"])
         elif action == "question.cancel":
             record.update(status="cancelled", cancellation={"reason": args.get("reason", ""), "origin": origin, "clientId": client_id})

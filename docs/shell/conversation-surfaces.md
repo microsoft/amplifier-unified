@@ -354,9 +354,19 @@ cannot supply the actor. Each channel uses the existing desired-state and durabl
 receipt semantics and cannot remove the other's reaction. Browser, retained
 history, bounded viewport annotations and restart share that same metadata.
 Assistant reactions are labeled Amplifier and never shown as user-removal buttons.
-They may acknowledge a simple request without an extra written acknowledgment;
-they do not mean the requested work completed and never start a new turn.
+A reaction action is not a reply: a turn that only calls it and writes nothing
+finishes without a reply. Reactions do not mean the requested work completed and
+never start a new turn.
 Existing unattributed reactions are not retroactively assigned an actor.
+
+When a person's ordinary turn is answered by exactly one reaction emoji, the
+host records it as Amplifier's reaction on that message, without an unread mark
+or completion notification. The input status then carries `quietAck` and
+`receipt: "quiet"`, and the saved assistant row carries
+`quietAck.targetMessageId`. Status that needs the person arrives as
+`receipt: "needs_input"` with `needsInput`; it points at the existing card and
+never submits a decision. Field meanings and the exact conditions are in
+[per-input work observations](../clients/live-sessions.md#per-input-work-observations).
 
 Interactive reaction clicks show pending local intent immediately. Their
 authenticated metadata write does not wait for a conversational step, start or
