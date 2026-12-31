@@ -334,10 +334,10 @@ def is_multi_participant(session) -> bool:
     """True when the conversation has more than one participant or shared participation."""
     if not isinstance(session, dict):
         return False
-    explicit = _explicit_participants(session)
-    if explicit is not None:
-        return len(explicit) > 1
     external = _get(session, 'externalAgent')
     if isinstance(external, dict) and external.get('participation') == 'shared':
         return True
+    explicit = _explicit_participants(session)
+    if explicit is not None:
+        return len(explicit) > 1
     return len(participants_for(session)) > 1

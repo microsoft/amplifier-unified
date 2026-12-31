@@ -132,11 +132,32 @@ def test_session_creation_and_migrate_ignore_native_identity_without_runtime_id(
     tpl, _ = session_creation.template(service, source)
     assert tpl['plan']['session']['marker'] == 'web'
 
-    # apply writes under sessions/<id>/, not <nativeIdentity>.
+    # apply writes under sessions/<id>/, not <nativeIdentity> (spy write_private for Windows owned_root safety).
+    written = []
+    monkeypatch.setattr(session_creation, 'write_private', lambda path, _text, **_kw: written.append(path))
     target = {'id': 'target-web', 'workspace': str(ws), 'nativeIdentity': 'target-nat'}
     session_creation.apply(service, target, {'plan': {'session': {}}, 'controls': {'mode': 'focus'}})
-    assert (tmp_path / 'sessions' / 'target-web' / 'configuration.json').is_file()
-    assert not (tmp_path / 'sessions' / 'target-nat').exists()
+    assert written == [
+        tmp_path / 'sessions' / 'target-web' / 'configuration.json',
+        tmp_path / 'sessions' / 'target-web' / 'control-state.json',
+    ]
+
+    # _project_host_policy prefers runtimeSessionId over nativeIdentity.
+    policy_sids = []
+    from amplifier_web.host import config as host_config
+    real_read_config = host_config.read_config
+
+    def spy_read_config(workspace, *, session_id=None, **kwargs):
+        policy_sids.append(session_id)
+        return real_read_config(workspace, session_id=session_id, **kwargs)
+
+    monkeypatch.setattr(host_config, 'read_config', spy_read_config)
+    session_creation._project_host_policy(
+        service,
+        {'id': 'p-conv', 'workspace': str(ws), 'runtimeSessionId': 'p-rt', 'nativeIdentity': 'p-nat'},
+        {'tools': []},
+    )
+    assert policy_sids == ['p-rt']
 
     # source_settings resolves settings_paths using session['id'], not nativeIdentity.
     seen_session_ids = []
@@ -234,7 +255,8 @@ def test_legacy_shared_external_room_requires_participant_id_for_execution_sessi
     assert is_mixed_conversation(room) is False
     assert is_multi_participant(room) is True
 
-    # Single-member shared room is still shared/multi-participant and requires participant_id.
+    # Single-member shared room is still shared/multi-participant and requires participant_id,
+    # even after attaching its canonical participants projection (PR 3B dual-format compatibility).
     single_shared = {
         'id': 'conv-room-single',
         'externalAgent': {
@@ -245,6 +267,10 @@ def test_legacy_shared_external_room_requires_participant_id_for_execution_sessi
     assert is_multi_participant(single_shared) is True
     assert execution_session_id(single_shared) is None
     assert execution_session_id(single_shared, 'solo') == 'rem-solo'
+    dual = {**single_shared, 'participants': participants_for(single_shared)}
+    assert is_multi_participant(dual) is True
+    assert execution_session_id(dual) is None
+    assert execution_session_id(dual, 'solo') == 'rem-solo'
 
 
 def test_explicit_mixed_participants_and_decoupled_native_execution_id(tmp_path):
@@ -283,6 +309,64 @@ def test_explicit_mixed_participants_and_decoupled_native_execution_id(tmp_path)
     hydrate(tmp_path, persisted, db=None)
     assert persisted['sessions'][0]['id'] == 'conv-mixed-1'
     assert persisted['sessions'][0]['messages'][0]['text'] == 'hi mixed'
+
+
+@pytest.mark.parametrize('legacy_runtime_id,explicit_exec_id,expected_sidecar_id', [
+    ('ABSENT', 'exec-new', 'exec-new'),
+    (None, 'exec-new', 'exec-new'),
+    ('exec-old', 'exec-new', 'exec-new'),
+    ('exec-old', None, 'conv-rt-case'),
+])
+def test_dbless_persist_hydrate_roundtrips_explicit_participants_with_stale_runtime_id(
+    tmp_path, legacy_runtime_id, explicit_exec_id, expected_sidecar_id,
+):
+    ws = tmp_path / 'ws'
+    ws.mkdir()
+    session = {
+        'id': 'conv-rt-case',
+        'workspace': str(ws),
+        'messages': [{'id': 'm1', 'role': 'user', 'text': 'roundtrip'}],
+        'participants': [make_native_participant(execution_session_id=explicit_exec_id)],
+    }
+    if legacy_runtime_id != 'ABSENT':
+        session['runtimeSessionId'] = legacy_runtime_id
+
+    persisted = persist(tmp_path, {'sessions': [session]}, {}, db=None)
+    assert persisted['sessions'][0]['runtimeSessionId'] == expected_sidecar_id
+    hydrate(tmp_path, persisted, db=None)
+    assert persisted['sessions'][0]['id'] == 'conv-rt-case'
+    assert persisted['sessions'][0]['messages'][0]['text'] == 'roundtrip'
+
+
+def test_persist_history_managed_catalog_id_prefers_native_identity(tmp_path):
+    import uuid
+    expected_catalog_id = uuid.uuid5(uuid.NAMESPACE_URL, 'amplifier-session:proj-1/nat-canon').hex
+    # When session['id'] equals the nativeIdentity-derived catalog ID (and no other customization),
+    # persist() treats the historyManaged row as uncustomized and omits it.
+    row = {
+        'id': expected_catalog_id,
+        'historyManaged': True,
+        'nativeProject': 'proj-1',
+        'nativeIdentity': 'nat-canon',
+        'runtimeSessionId': 'rt-other',
+        'nativeRevision': [10**9],
+        'recentActivityAt': 0,
+        'titleSource': 'native',
+    }
+    saved = persist(tmp_path, {'sessions': [row]}, {}, db=None)
+    assert saved['sessions'] == []
+
+
+def test_single_explicit_external_participant_gets_direct_capabilities():
+    session = {
+        'id': 'conv-ext-direct',
+        'participants': [{'id': 'soren', 'kind': EXTERNAL_PARTICIPANT_KIND, 'executionSessionId': 'rem-1'}],
+    }
+    rows = participants_for(session)
+    assert len(rows) == 1
+    assert rows[0]['capabilities'] == capabilities_dict(EXTERNAL_DIRECT_CAPABILITIES)
+    assert rows[0]['capabilities']['retry'] is True
+    assert execution_session_id(session) == 'rem-1'
 
 
 def test_explicit_unbound_native_participant_does_not_fabricate_conversation_id():

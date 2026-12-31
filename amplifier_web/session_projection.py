@@ -854,9 +854,9 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
             'executionRevision', 'interruptionRevision', 'externalAgent') if key in session}, '$view': 1,
             **({'$viewPayload': payload} if payload else {}),
             **({MARKER: copy.deepcopy(value[MARKER])} if value.get(MARKER) else {})}
-        if 'runtimeSessionId' not in descriptor and capabilities_for(session).native_history_io:
-            sidecar_id = native_execution_id(session, include_native_identity=False)
-            if sidecar_id and sidecar_id != session['id']:
+        if capabilities_for(session).native_history_io:
+            sidecar_id = native_execution_id(session, include_native_identity=False) or session['id']
+            if sidecar_id != (descriptor.get('runtimeSessionId') or session['id']):
                 descriptor['runtimeSessionId'] = sidecar_id
         result['sessions'].append(descriptor)
     if references is not None:
