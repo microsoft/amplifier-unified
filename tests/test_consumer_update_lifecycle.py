@@ -380,9 +380,12 @@ async def test_payload_not_verified_at_staging_is_still_checked_before_the_activ
     assert app_updates.components.installed_graph() == BASELINE
 
     resolve = app_updates.installed_target
-    monkeypatch.setattr(app_updates, 'installed_target', AsyncMock(side_effect=ValueError('not resolvable yet')))
+    discovery = AsyncMock(side_effect=ValueError('not resolvable yet'))
+    monkeypatch.setattr(app_updates, 'installed_target', discovery)
     await app_updates.stage(manager)
     assert service.state['updates']['phase'] == 'app-staged'
+    # Unpackaged and not composed: staging does no launcher discovery at all.
+    discovery.assert_not_awaited()
     assert getattr(manager, '_bootstrap_read', None) is None
     check.assert_not_awaited()
 

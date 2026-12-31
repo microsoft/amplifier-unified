@@ -679,12 +679,7 @@ async def _require_launcher_reads(manager, candidate, record):
     packaged = await asyncio.to_thread(running_runtime, manager.home) is not None
     if not packaged and (record.get('consumerBundle') or {}).get('kind') != 'composed':
         return False  # Staging needs no uv discovery; activation must still ask.
-    try:
-        bootstrap = await _stable_bootstrap(manager.home)
-    except (OSError, RuntimeError, ValueError):
-        if packaged:
-            raise
-        return False  # Nothing was verified; activation must still ask.
+    bootstrap = await _stable_bootstrap(manager.home)
     return await _bootstrap_can_promote(manager, bootstrap, candidate['prefix'],
                                         record, record['generation'])
 

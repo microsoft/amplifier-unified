@@ -506,12 +506,13 @@ application generation is `0.145.31+`. Keep `DEFAULT_COMPACT_ROOTS = False` in
 `0.145.31+` `bootstrap/python`.
 
 The on-disk launcher must read a complete payload before Amplifier waits for
-active work to finish. A packaged host asks the launcher at staging. An
-unpackaged host asks at staging only for a composed payload. A payload that is
-refused at staging is not offered as ready. If staging did not ask, or could not
-locate the launcher, the check runs before the wait. In each case, a refusal
-leaves active work running and the running app unchanged. The launcher check
-runs again before the switch.
+active work to finish. A packaged host always asks the launcher at staging. An
+unpackaged host does the same for a composed payload. In these cases, staging
+fails if Amplifier cannot locate the launcher or the launcher cannot read the
+payload. The payload is not offered as ready. An unpackaged host does not ask at
+staging for a payload that is not composed. It asks at activation, before the
+wait. In each case, a refusal leaves active work running and the running app
+unchanged. The launcher check runs again before the switch.
 
 Available updates are listed immediately at the top of Settings. The application has its own card showing the installed version even before the first check, plus the latest published release after a successful check. The complete source inventory is behind **Show all sources**; failed checks are called out separately. Successfully installed application releases are removed from the pending count on restart. An installation newer than the published release is identified explicitly; application updates follow stable GitHub Releases, not every commit on main.
 
