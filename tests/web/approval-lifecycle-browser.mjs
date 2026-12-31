@@ -434,12 +434,14 @@ try{
  const selectionResponse=responseFor(command=>command.action==='canvas.select'&&command.args.id===newerDocumentId);
  const documentControl=panel.getByRole('button',{name:/^Open documents, /});
  await documentControl.click();
- const documents=page.getByRole('dialog',{name:'Open documents',exact:true});
+ const documents=page.getByRole('dialog',{name:'Documents in this chat',exact:true});
  await documents.getByRole('button',{name:/^Newer document choice markdown/}).click();releaseHeld();
  const openedRow=await acceptedResponse(historyOpening),selectedRow=await acceptedResponse(selectionResponse);
  await page.unroute('**/api/actions',holdSelectionHistory);
- await expect(documentControl).toHaveAttribute('aria-label',/^Open documents, \d+ open, Newer document choice$/);
- await expect(documentControl).toBeFocused();
+ const isCompact=await panel.getAttribute('data-navigation')==='compact';
+ const expectedFocus=isCompact?documentControl:panel.getByRole('tab',{name:'Newer document choice',exact:true});
+ if(isCompact)await expect(documentControl).toHaveAttribute('aria-label',/^Open documents, \d+ open, Newer document choice$/);
+ await expect(expectedFocus).toBeFocused();
  // Allow the presentation frame, then flush queued housekeeping before the host read.
  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
  // One explicit operation. Node bounds the wait; page defaultTimeout does not
@@ -476,7 +478,7 @@ try{
  assert.equal(selected.selectedSessionId,sid);assert.equal(selected.canvas.id,newerDocumentId);
  assert.equal(selected.view.canvasDraft.library,false);
  assert.ok(selected.revision>=(selectedRow.body.stateRevision??selectedRow.body.revision));
- await expect(history).toBeHidden();await expect(documentControl).toBeFocused();
+ await expect(history).toBeHidden();await expect(expectedFocus).toBeFocused();
  checks.push({name:'Held history/newer document wins',opened:openedRow,selected:selectedRow,server:selected});
  await page.screenshot({path:join(output,'newer-document-retained.png'),animations:'disabled'});
  await action('canvas.select',{id:unfinishedId});
@@ -484,8 +486,8 @@ try{
  const source='export default ({React})=>function Editor({host}){const [text,setText]=React.useState("");const [mount]=React.useState(()=>crypto.randomUUID());const [dirty,setDirty]=React.useState("unrequested");return React.createElement("label",null,"Retained local edit",React.createElement("input",{"data-mount":mount,"data-dirty-settlement":dirty,value:text,onChange:event=>{setText(event.target.value);setDirty("pending");host.setDirty(true).then(result=>setDirty(JSON.stringify(result)),error=>setDirty("error: "+error.message))}}))}';
  const staged=await action('shell.packages.stage',{manifest,source}),digest=staged.result.digest;
  assert.equal((await action('shell.packages.validate',{digest})).result.status,'passed');
- await panel.locator('summary[aria-label="More canvas options"]').click();
- await panel.locator('.a-canvas-more-menu').getByRole('button',{name:'Canvas details',exact:true}).click();
+ await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+ await page.getByRole('menuitem',{name:'Document details & metadata',exact:true}).click();
  await page.getByRole('combobox',{name:'Open with',exact:true}).selectOption(digest);
  const edit=page.getByLabel('Retained local edit', {exact:true});
  await panel.getByRole('button',{name:'Close canvas details',exact:true}).click();

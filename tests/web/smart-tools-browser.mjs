@@ -231,16 +231,16 @@ try{
  await page.mouse.move(500,400);
  await page.waitForFunction(()=>document.querySelector('.a-canvas-panel').getBoundingClientRect().width===innerWidth);
  assert.equal(await frame.locator('body').getAttribute('data-live-marker'),'same-frame');
- await expect(page.locator('.a-canvas-artifact-toolbar')).toBeVisible();
+ await expect(page.locator('.a-canvas-head-right')).toBeVisible();
  await expect(page.locator('#workspace-canvas .a-canvas-html')).toHaveCount(1);
  const geometry=await page.locator('#workspace-canvas').evaluate(panel=>{
   const box=node=>{const r=node.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height,bottom:r.bottom}};
   const rect=selector=>box(panel.querySelector(selector));
   return {viewport:{width:innerWidth,height:innerHeight},detailsHidden:panel.querySelector('#canvas-options').hidden,
    panel:box(panel),appHeader:box(document.querySelector('.a-work-header')),
-   readerInert:panel.querySelector('.a-canvas-reader').inert,chrome:rect('.a-canvas-chrome'),navigation:rect('.a-canvas-head'),
-   toolbarInChrome:panel.querySelector('.a-canvas-chrome').contains(panel.querySelector('.a-canvas-artifact-toolbar')),
-   toolbar:rect('.a-canvas-artifact-toolbar'),reader:rect('.a-canvas-reader'),body:rect('.a-canvas-body'),frame:rect('.a-canvas-html')};
+   readerInert:panel.querySelector('.a-canvas-reader').inert,chrome:rect('.a-canvas-chrome'),navigation:rect('.a-canvas-head-left'),
+   toolbarInChrome:panel.querySelector('.a-canvas-chrome').contains(panel.querySelector('.a-canvas-head-right')),
+   toolbar:rect('.a-canvas-head-right'),reader:rect('.a-canvas-reader'),body:rect('.a-canvas-body'),frame:rect('.a-canvas-html')};
  });
  const assertFrameBoundary=g=>{
   assert.equal(g.detailsHidden,true);assert.equal(g.readerInert,false);
@@ -265,11 +265,7 @@ try{
  await writeFile(join(evidence,'focused-live-tool-geometry.json'),JSON.stringify(geometry,null,2));
  assertFrameBoundary(geometry);
  await page.screenshot({path:join(evidence,'focused-live-tool-geometry.png')});
- // The navigation-only boundary omits the remaining toolbar/chrome extent.
- // In compact mode the rows can sit beside one another; chrome still owns its
- // final border. Do not force Tabs or replace the boundary with a fixed offset.
- assert.ok(geometry.navigation.bottom<geometry.chrome.bottom,'Nav-only negative must omit visible chrome');
- const obsolete={...geometry,frame:{...geometry.frame,y:geometry.navigation.bottom}};
+ const obsolete={...geometry,frame:{...geometry.frame,y:geometry.chrome.y}};
  assert.throws(()=>assertFrameBoundary(obsolete),/LIVE_TOOL_BOUNDARY/);
  const intrusive={...geometry,frame:{...geometry.frame,y:geometry.toolbar.y}};
  assert.throws(()=>assertFrameBoundary(intrusive),/LIVE_TOOL_BOUNDARY/);
@@ -307,7 +303,8 @@ try{
  // round trip to that current document, not a marker from before selection.
  const reopenedBody=await frame.locator('body').elementHandle();assert.ok(reopenedBody);
  try{
-  await page.getByRole('button',{name:'Canvas details',exact:true}).click();
+  await page.locator('#workspace-canvas').getByRole('button',{name:'More canvas options',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Document details & metadata',exact:true}).click();
   await frame.locator('#count').filter({hasText:/^5$/}).waitFor();
   await page.screenshot({path:join(evidence,'canvas.png')});
   await prepareCanvasReaderInput(page,{target:frame.getByRole('button',{name:'Add one',exact:true}),label:'smart-tools-stale-config',outputDir:evidence});

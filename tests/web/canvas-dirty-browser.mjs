@@ -65,14 +65,18 @@ try {
  const panel=page.locator('#workspace-canvas'),overview=page.getByRole('region',{name:'Chat overview',exact:true});
  const overviewTab=panel.getByRole('tab',{name:'Chat overview',exact:true}),editableTab=panel.getByRole('tab',{name:'Editable artifact',exact:true});
  const toggle=page.locator('#canvas-toggle');
+ const navLabels={auto:'Auto',tabs:'Tabs',compact:'Compact'};
  const navigation=async value=>{
-  const menu=panel.locator('.a-canvas-more');
-  if(!await menu.evaluate(el=>el.open))await menu.locator('summary').click();
-  await menu.getByRole('combobox',{name:'Canvas navigation',exact:true}).selectOption(value);
+  await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+  await page.getByRole('menu',{name:'More canvas options',exact:true}).getByRole('radiogroup',{name:'Canvas navigation',exact:true}).getByRole('radio',{name:navLabels[value],exact:true}).click();
   await expect(panel).toHaveAttribute('data-navigation-preference',value);
   await page.keyboard.press('Escape');
   await toggle.focus();
   if(value!=='auto')await expect(panel).toHaveAttribute('data-navigation',value);
+ };
+ const toggleDetails=async()=>{
+  await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Document details & metadata',exact:true}).click();
  };
  await navigation('tabs');
  const manifest={id:'example.dirty-editor',label:'Unsaved editor',version:'1.0.0',apiVersion:'1.0',profile:'trusted-native-renderer-v1',stateSchema:'canvas-view-v1',resourceKinds:['markdown'],capabilities:['canvas.resource.read','canvas.view.update']};
@@ -81,7 +85,7 @@ try {
  const digest=(await action('shell.packages.stage',{manifest,source})).result.digest;
  assert.equal((await action('shell.packages.validate',{digest})).result.status,'passed');
  // Primary edits block all transitions that would replace the primary mount.
- await panel.getByRole('button',{name:'Canvas details',exact:true}).click();
+ await toggleDetails();
  await page.getByRole('combobox',{name:'Open with',exact:true}).selectOption(digest);
  const primary=page.locator('[data-canvas-view="primary"]').getByLabel('Unsaved renderer edit');
  // Slow the dirty declaration: the separate navigation queue must not overtake it.
@@ -126,7 +130,7 @@ try {
  const controlsHost=await panel.locator('[data-part="canvas-view-controls"]').elementHandle();
  // Real unsaved React state and canonical dirty/lease identities distinguish
  // navigation changes from a replacement editor with the same saved source.
- await panel.getByRole('button',{name:'Canvas details',exact:true}).click();
+ await toggleDetails();
  await expect(details).toBeHidden();
  for(const value of ['compact','tabs','auto']){
   await navigation(value);await retained();
@@ -135,13 +139,13 @@ try {
  await action('view.update',{patch:{canvasFocused:true}});
  await primary.focus();
  await expect(panel).toHaveAttribute('data-navigation','tabs');await retained();
- await page.setViewportSize({width:1500,height:570});
+ await page.setViewportSize({width:580,height:900});
  await expect(panel).toHaveAttribute('data-navigation','compact');await retained();
  await page.setViewportSize({width:1500,height:1050});
  await expect(panel).toHaveAttribute('data-navigation','tabs');await retained();
  await action('view.update',{patch:{canvasFocused:false}});
  await navigation('tabs');await retained();
- await panel.getByRole('button',{name:'Canvas details',exact:true}).click();
+ await toggleDetails();
  await expect(details).toBeVisible();
  report.checks.push({name:'Tabs/Compact/Auto wide-short-wide changes preserve unsaved React input, mount token, dirty flag and exact lease',status:'passed',mount,before});
  await action('view.update',{patch:{canvasWidth:800}});
@@ -163,7 +167,7 @@ try {
  assert.equal(await primary.evaluate(el=>!!el.closest('[inert]')),false);await retained();
  for(const width of [390,320]){
   await page.setViewportSize({width,height:850});
-  await panel.getByRole('button',{name:'Canvas details',exact:true}).click();await expect(details).toBeVisible();
+  await toggleDetails();await expect(details).toBeVisible();
   await toggle.click();await expect(panel).toBeHidden();
   await toggle.click();await expect(details).toBeVisible();await retained();
   await closeDetails().click();await expect(details).toBeHidden();await retained();
@@ -205,7 +209,7 @@ try {
  };
  for(const width of [390,320]){
   await page.setViewportSize({width,height:480});
-  await panel.getByRole('button',{name:'Canvas details',exact:true}).click();await expect(details).toBeVisible();
+  await toggleDetails();await expect(details).toBeVisible();
   // Actual File/version/renderer controls overflow the short narrow sheet.
   // Do not manufacture overflow or let a locator scroll Close back into view.
   await sheetScroll(-2000);await expect.poll(()=>details.evaluate(el=>el.scrollTop)).toBeLessThanOrEqual(1);
@@ -231,14 +235,14 @@ try {
   // Pointer input at the already-measured DOM center cannot autoscroll a locator.
   await page.mouse.click(reachable.close.left+reachable.close.width/2,reachable.close.top+reachable.close.height/2);
   await expect(details).toBeHidden();await retained();
-  await expect(panel.getByRole('button',{name:'Canvas details',exact:true})).toBeFocused();
+  await expect(panel.getByRole('button',{name:'More canvas options',exact:true})).toBeFocused();
   assert.equal(await panel.locator('[data-part="canvas-view-controls"]').evaluate((el,original)=>el===original,controlsHost),true);
  }
  report.checks.push({name:'390/320 overflowing Details keeps Close hit reachable and preserves dirty mount, value, lease and focus',status:'passed'});
  await controlsHost.dispose();
  await page.setViewportSize({width:1500,height:1050});
  await action('view.update',{patch:{canvasWidth:720}});
- await panel.getByRole('button',{name:'Canvas details',exact:true}).click();await expect(details).toBeVisible();await retained();
+ await toggleDetails();await expect(details).toBeVisible();await retained();
  report.checks.push({name:'wide Details, responsive side sheet and header hide retain the same dirty renderer/controls',status:'passed'});
  // Browsing retains the dirty mount; explicitly reopening the same chat must
  // neither block nor discard its edit just because return shortcuts are gone.
@@ -298,7 +302,7 @@ try {
   await retained(true);assert.equal((await state()).canvas.id,first.resourceId);
  }
  await panel.getByRole('button',{name:'Open documents, 2 open',exact:true}).click();
- const openDocuments=page.getByRole('dialog',{name:'Open documents',exact:true});
+ const openDocuments=page.getByRole('dialog',{name:'Documents in this chat',exact:true});
  const [selectionResponse]=await Promise.all([page.waitForResponse(response=>isAction(response.request())&&
   unwrap(response.request().postDataJSON()).action==='canvas.select'&&
   unwrap(response.request().postDataJSON()).args.id===otherArtifact.resourceId,{timeout:8000}),

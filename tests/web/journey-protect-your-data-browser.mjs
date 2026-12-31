@@ -68,8 +68,9 @@ await runJourney({name:'protect-your-data',fixture:'portability_ui_server.py'},a
   await expect(mine.getByText('Preserve this task',{exact:true})).toBeVisible();
  });
  await step('Save the chat to a file: a Markdown copy after a preview, and a JSON export',async()=>{
-  await banner.getByRole('button',{name:'Chat',exact:true}).click();
-  await banner.getByRole('button',{name:'Share or save',exact:true}).click();
+  await banner.getByRole('button',{name:'Open canvas',exact:true}).click();
+  await page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true}).click();
+  await page.getByRole('menu',{name:'Chat actions',exact:true}).getByRole('menuitem',{name:'Share or save',exact:true}).click();
   await share.getByRole('button',{name:'Preview Markdown',exact:true}).click();
   await expect(share.getByRole('textbox',{name:'Reviewed Markdown',exact:true})).toHaveValue(/Preserve this task/);
   await Promise.all([page.waitForEvent('download'),share.getByRole('button',{name:'Download Markdown',exact:true}).click()]);
@@ -79,6 +80,7 @@ await runJourney({name:'protect-your-data',fixture:'portability_ui_server.py'},a
   // The file as the browser saved it, under the name the browser offered.
   exported={name:file.suggestedFilename(),mimeType:'application/json',buffer:readFileSync(await file.path())};
   await share.getByRole('button',{name:'Close panel',exact:true}).click();
+  await banner.getByRole('button',{name:'Hide canvas',exact:true}).click();
  });
  await step('Back in Settings, find the backup page by search and make a newer backup',async()=>{
   await banner.getByRole('button',{name:'Settings',exact:true}).click();

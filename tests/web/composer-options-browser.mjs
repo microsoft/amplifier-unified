@@ -183,12 +183,14 @@ try{
  // Model controls, Chat actions and navigation More are different layers.
  // Exercise ordinary clicks/Escape under reduced motion without losing a draft.
  await page.emulateMedia({reducedMotion:'reduce'});
- const chat=page.getByRole('button',{name:'Chat',exact:true}),chatActions=page.getByRole('group',{name:'Chat',exact:true});
+ const openCanvas=page.getByRole('button',{name:'Open canvas',exact:true}),chatActionsButton=page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true}),chatActions=page.getByRole('menu',{name:'Chat actions',exact:true});
  await options.click();await expect(menu.locator('#chat-provider')).toBeFocused();
  await expect.poll(()=>menu.evaluate(el=>el.getBoundingClientRect().top>=document.querySelector('.a-work-header').getBoundingClientRect().bottom)).toBe(true);
- await chat.click();await expect(menu).toHaveCount(0);await expect(chatActions).toBeVisible();
+ await openCanvas.click();await expect(menu).toHaveCount(0);await expect(chatActionsButton).toBeVisible();
+ await chatActionsButton.click();await expect(chatActions).toBeVisible();
  assert.ok(await chatActions.evaluate(el=>el.contains(document.activeElement)));
- await page.keyboard.press('Escape');await expect(chatActions).toBeHidden();await expect(chat).toBeFocused();
+ await page.keyboard.press('Escape');await expect(chatActions).toBeHidden();await expect(chatActionsButton).toBeFocused();
+ await page.getByRole('button',{name:'Hide canvas',exact:true}).click();
  await options.click();await expect(menu.locator('#chat-provider')).toBeFocused();
  await expect(menu.locator('#chat-effort')).toHaveAttribute('aria-valuetext','high');
  await page.getByRole('button',{name:'Open navigation',exact:true}).click();

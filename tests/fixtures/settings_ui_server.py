@@ -220,6 +220,14 @@ async def main(home):
      'session':{key:copy.deepcopy(current.get(key)) for key in (
       'id','title','status','messages','interruptionRevision','lastInterruption','executionRevision','queuedInputs')}})
   app.router.add_get('/fixture/update-channel-observations',channel_observations)
+ async def browser_session(request):
+  if request.headers.get('Authorization')!='Bearer fixture-browser-control-token':
+   raise web.HTTPForbidden()
+  from amplifier_web.auth import SESSION_COOKIE,new_session
+  response=web.json_response({'ready':True})
+  response.set_cookie(SESSION_COOKIE,new_session(app['session_secret']),httponly=True,samesite='Strict')
+  return response
+ app.router.add_post('/fixture/browser-session',browser_session)
  return app
 async def serve():
  with tempfile.TemporaryDirectory(prefix='amplifier-settings-ui-') as tmp:

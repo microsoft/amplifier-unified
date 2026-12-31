@@ -50,7 +50,10 @@ try{
  for(const [revision,title] of [[2,'Saved two'],[3,'Saved three']]){
   await publish('canvas.versions.revise',{id,sessionId:session,expectedRevision:revision-1,content:'# '+title});
   await expect(panel.getByRole('heading',{name:title,exact:true})).toBeVisible();
-  await expect(panel.getByRole('button',{name:'Choose artifact version',exact:true})).toContainText('v'+revision);
+  await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+  const moreMenu=page.getByRole('menu',{name:'More canvas options',exact:true});
+  await expect(moreMenu.getByRole('menuitemradio',{name:`v${revision} · Latest`,exact:true})).toHaveAttribute('aria-checked','true');
+  await page.keyboard.press('Escape');
   assert.equal((await state()).canvasWorkspace.views.find(v=>v.viewId==='primary').versions.length,revision);
   report.checks.push('Latest discovers revision '+revision+' without chat link or inspect');
  }
@@ -70,7 +73,10 @@ try{
   const status=()=>panel.locator('.a-canvas-freshness');
   const showDetails=async()=>{
    const details=panel.getByRole('region',{name:'Canvas details',exact:true});
-   if(!await details.isVisible())await panel.getByRole('button',{name:'Canvas details',exact:true}).click();
+   if(!await details.isVisible()){
+    await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+    await page.getByRole('menuitem',{name:'Document details & metadata',exact:true}).click();
+   }
    await expect(details).toBeVisible();await expect(refresh()).toBeVisible();
   };
   await showDetails();
@@ -80,7 +86,6 @@ try{
   await expect(panel.getByRole('heading',{name:'Saved one',exact:true})).toBeVisible();
   assert.equal((await state()).canvas.selectedVersion,1);
   await expect(refresh()).toBeFocused();
-  await panel.getByRole('button',{name:'Choose artifact version',exact:true}).click();
   const versions=page.getByRole('combobox',{name:'Artifact version',exact:true});
   await expect(versions).toHaveValue('1');
   for(const revision of [1,2,3,4])await expect(versions.locator('option[value="'+revision+'"]')).toHaveCount(1);

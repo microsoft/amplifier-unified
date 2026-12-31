@@ -1625,18 +1625,31 @@
           "title": "Notifications",
           "scope": "This app and optional phone connection",
           "readActions": [
-            "notifications.get"
+            "notifications.get",
+            "notifications.status"
           ],
           "writeActions": [
             "notifications.save",
+            "notifications.configure",
+            "notifications.test",
+            "notifications.telegram.pairStart",
+            "notifications.telegram.pairPoll",
+            "notifications.telegram.pairCancel",
+            "notifications.telegram.approvePairing",
             "notification.request"
           ],
           "keywords": [
             "phone notifications",
+            "Telegram",
+            "BotFather",
+            "two-way replies",
+            "quiet hours",
+            "do not disturb",
             "ntfy",
             "browser notifications",
             "alerts",
-            "response preview"
+            "response preview",
+            "test notification"
           ],
           "sections": [
             {
@@ -1649,7 +1662,8 @@
                     "desktop notifications"
                   ],
                   "readActions": [
-                    "notifications.get"
+                    "notifications.get",
+                    "notifications.status"
                   ],
                   "writeActions": [
                     "notifications.save"
@@ -1662,7 +1676,8 @@
                     "decision alerts"
                   ],
                   "readActions": [
-                    "notifications.get"
+                    "notifications.get",
+                    "notifications.status"
                   ],
                   "writeActions": [
                     "notifications.save"
@@ -1675,22 +1690,109 @@
                     "finished responses"
                   ],
                   "readActions": [
-                    "notifications.get"
+                    "notifications.get",
+                    "notifications.status"
                   ],
                   "writeActions": [
                     "notifications.save"
                   ]
-                },
+                }
+              ]
+            },
+            {
+              "title": "Privacy & quiet hours",
+              "controls": [
                 {
                   "label": "Include a response preview",
                   "keywords": [
-                    "preview content"
+                    "Message detail",
+                    "preview content",
+                    "minimal",
+                    "redaction"
                   ],
                   "readActions": [
-                    "notifications.get"
+                    "notifications.get",
+                    "notifications.status"
                   ],
                   "writeActions": [
-                    "notifications.save"
+                    "notifications.save",
+                    "notifications.configure"
+                  ]
+                },
+                {
+                  "label": "Quiet hours",
+                  "keywords": [
+                    "do not disturb",
+                    "mute",
+                    "schedule",
+                    "timezone",
+                    "urgent alerts"
+                  ],
+                  "readActions": [
+                    "notifications.status"
+                  ],
+                  "writeActions": [
+                    "notifications.configure"
+                  ]
+                }
+              ]
+            },
+            {
+              "title": "Telegram",
+              "controls": [
+                {
+                  "label": "Telegram",
+                  "keywords": [
+                    "Telegram notifications",
+                    "BotFather",
+                    "bot token",
+                    "QR code",
+                    "pair Telegram",
+                    "phone alerts",
+                    "silent"
+                  ],
+                  "readActions": [
+                    "notifications.status"
+                  ],
+                  "writeActions": [
+                    "notifications.configure",
+                    "notifications.telegram.pairStart",
+                    "notifications.test"
+                  ]
+                },
+                {
+                  "label": "Allow replies from my paired Telegram chat",
+                  "keywords": [
+                    "Two-way Telegram replies",
+                    "Telegram replies",
+                    "swipe reply",
+                    "Who can message this bot",
+                    "DM policy",
+                    "allowlist",
+                    "pairing code",
+                    "approve sender"
+                  ],
+                  "readActions": [
+                    "notifications.status"
+                  ],
+                  "writeActions": [
+                    "notifications.configure",
+                    "notifications.telegram.approvePairing"
+                  ]
+                },
+                {
+                  "label": "Send test",
+                  "keywords": [
+                    "Test notification",
+                    "verify delivery",
+                    "Telegram test",
+                    "ntfy test"
+                  ],
+                  "readActions": [
+                    "notifications.status"
+                  ],
+                  "writeActions": [
+                    "notifications.test"
                   ]
                 }
               ]
@@ -1701,15 +1803,19 @@
                 {
                   "label": "Phone notifications",
                   "keywords": [
+                    "On another device",
                     "ntfy",
                     "notification topic",
                     "another device"
                   ],
                   "readActions": [
-                    "notifications.get"
+                    "notifications.get",
+                    "notifications.status"
                   ],
                   "writeActions": [
-                    "notifications.save"
+                    "notifications.save",
+                    "notifications.configure",
+                    "notifications.test"
                   ]
                 },
                 {
@@ -1719,11 +1825,10 @@
                     "subscribe on your phone"
                   ],
                   "readActions": [
-                    "notifications.get"
+                    "notifications.get",
+                    "notifications.status"
                   ],
-                  "writeActions": [
-                    "notifications.save"
-                  ]
+                  "writeActions": []
                 },
                 {
                   "label": "Notification server",
@@ -1732,10 +1837,12 @@
                     "server & account"
                   ],
                   "readActions": [
-                    "notifications.get"
+                    "notifications.get",
+                    "notifications.status"
                   ],
                   "writeActions": [
-                    "notifications.save"
+                    "notifications.save",
+                    "notifications.configure"
                   ]
                 }
               ]

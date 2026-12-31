@@ -158,6 +158,12 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
             'reason': 'Sign-in passwords must be entered privately by the user in Settings, never through agent actions.',
         },
     },
+    'notifications.topic-name': {
+        'write': {
+            'code': 'credential-boundary',
+            'reason': 'The ntfy topic name is a write-only credential stored in private keys.env via browser POST /api/notifications/credentials, never through agent actions.',
+        },
+    },
     'companion': {
         'read': {
             'code': 'desktop-companion-native-only',
@@ -471,30 +477,34 @@ def _bash_command_safety_entry(registries=None):
 
 
 def _notification_delivery_entry(notifications=None):
-    """Host-owned delivery settings that have no Settings control in the client."""
+    """Agent-facing guidance for notification delivery, Telegram, quiet hours, redaction, and two-way controls."""
     base_crumbs = (
         list(notifications['breadcrumbs'])
         if notifications
         else ['Settings', *_FALLBACK_PAGES['notifications']]
     )
-    label = 'Telegram, quiet hours and delivery test (agent actions)'
+    label = 'Telegram, quiet hours, redaction and delivery test'
     entry = {
         'id': 'notifications.delivery-actions',
         'label': label,
         'breadcrumbs': [*base_crumbs, label],
         'pageId': 'notifications',
         'scope': 'app',
-        'keywords': ['telegram', 'bot token', 'chat id', 'quiet hours', 'do not disturb', 'test notification', 'two-way', 'pairing'],
+        'keywords': [
+            'telegram', 'bot token', 'chat id', 'quiet hours', 'do not disturb',
+            'redaction', 'preview', 'test notification', 'two-way', 'pairing',
+        ],
         'readActions': ['notifications.get', 'notifications.status'],
         'writeActions': ['notifications.save', 'notifications.configure', 'notifications.test'],
         'guidance': (
-            'There is no Settings control in the client for Telegram, quiet hours, or delivery test yet. '
+            'Telegram, quiet hours, message detail/redaction, Send test, and opt-in two-way reply controls '
+            'are available in Settings -> Appearance & notifications -> Notifications. '
             'Use notifications.status/notifications.get to inspect and notifications.configure/notifications.save '
             'for non-secret preferences (triggers, quietHours, previewMode, channel switches). '
             'notifications.test sends a test message even during quiet hours. '
             'Credentials (botToken, token, topic) are write-only in private keys.env via browser POST /api/notifications/credentials '
             'and chatId is write-only and never read back; '
-            'routing targets, Telegram owner pairing, and opt-in two-way reply controls require a human UI session.'
+            'routing targets, Telegram owner pairing, and opt-in two-way reply approval require a human UI session.'
         ),
     }
     if notifications:

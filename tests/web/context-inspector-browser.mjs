@@ -29,10 +29,15 @@ try{
  const panel=page.locator('.a-context-inspector');
  await expect(panel.getByRole('region',{name:'Request capacity',exact:true})).toBeVisible();record('overview entry opens actual context.inspect result');
  await expect(page.locator('.a-overlay')).toHaveCount(0);
- await expect(canvas).toHaveAttribute('data-navigation','compact');
- await expect(canvas.getByRole('button',{name:/^Open documents, \d+ open, Context inspector$/})).toBeVisible();
+ const navMode=await canvas.getAttribute('data-navigation');
+ assert.ok(['compact','tabs'].includes(navMode));
+ if(navMode==='compact'){
+  await expect(canvas.getByRole('button',{name:/^Open documents, \d+ open, Context inspector$/})).toBeVisible();
+ }else{
+  await expect(canvas.getByRole('tab',{name:'Context inspector',exact:true})).toHaveAttribute('aria-selected','true');
+ }
  const inspectorId=await page.evaluate(()=>window.amplifier.getState().canvas.id);
- record('native compact Canvas current-document control, no superseded modal');
+ record('native Canvas current-document control, no superseded modal');
  assert.ok(requests.length===1);record('sidebar did not read history or prompt bodies before open');
  const initial=await panel.getAttribute('data-selected-call');assert.ok(initial.startsWith('llm:'));
  // Elevated composition bar & legend are immediately visible without expanding <details>.

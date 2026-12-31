@@ -1,4 +1,4 @@
-import {showFixtureConversation} from './browser-chat-pages.mjs';
+import {openChatActionsMenu,showFixtureConversation} from './browser-chat-pages.mjs';
 import './composer-test-helpers.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
@@ -151,10 +151,15 @@ try{
   await expect(questions.locator('..')).toHaveAttribute('open','');
   if(output)await page.screenshot({path:join(output,label.replace(/\W+/g,'-')+'-after.png')});
  };
- const history=async({stableUsage=false,usageCalls=0,label='history'}={})=>{
+ const history=async({stableUsage=false,usageCalls=0,label='history',viaAction=false}={})=>{
   const held=stableUsage?await holdUsageRead():null;
-  await page.getByRole('button',{name:'Chat',exact:true}).click();
-  await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Chat info',exact:true}).click();
+  if(viaAction){
+   await page.evaluate(()=>window.amplifier.dispatch('view.update',{patch:{panel:'session-details'}}));
+  }else{
+   const menu=await openChatActionsMenu(page);
+   await menu.getByRole('menuitem',{name:'Chat info',exact:true}).click();
+   if(menu._openedCanvas)await page.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
+  }
   const questions=page.getByText('Questions & answers',{exact:true});
   if(held){
    await completeUsageDuringClick(questions,held,label+' initial');
@@ -818,7 +823,7 @@ try{
  await expect(frame.locator('#value')).toHaveText('1');
  await finishReviewEvidence();
  assert.equal((await check()).sent.length,4);
- await history();await expect(q).toHaveCount(1);
+ await history({viaAction:true});await expect(q).toHaveCount(1);
  await expect(page.locator('.a-question-history').locator(`[data-question-id="${review.question.id}"]`)).toHaveCount(0);
  await close();
  assert.equal(await mountedFrame.evaluate(element=>element.isConnected),true,'History inspection does not duplicate or replace the review');
@@ -1006,8 +1011,19 @@ try{
     'Only the explicit passive check probes the exact saved input');
    assert.equal(confirmed.sent.filter(row=>row.inputId===data.inputId).length,1);
    // Accepted answers leave the active warning but retain exact review/history.
-   await activate(p.getByRole('button',{name:'Chat',exact:true}));
-   await activate(p.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Chat info',exact:true}));
+   const pCanvas=p.locator('#workspace-canvas'),pCanvasWasOpen=await pCanvas.isVisible();
+   if(!pCanvasWasOpen){
+    await activate(p.getByRole('button',{name:'Open canvas',exact:true}));
+    await p.waitForFunction(()=>!window.amplifier.getState().canvas?.visibilityPending&&!!window.amplifier.getState().canvas?.open);
+   }
+   await pCanvas.waitFor({state:'visible'});
+   if(await pCanvas.getAttribute('data-mode')!=='overview'){
+    await activate(pCanvas.getByRole('button',{name:'Chat overview',exact:true}).or(pCanvas.getByRole('tab',{name:'Chat overview',exact:true})));
+    await expect(pCanvas).toHaveAttribute('data-mode','overview');
+   }
+   await activate(pCanvas.getByRole('button',{name:'Chat actions',exact:true}));
+   await activate(p.getByRole('menu',{name:'Chat actions',exact:true}).getByRole('menuitem',{name:'Chat info',exact:true}));
+   if(!pCanvasWasOpen)await p.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
    await expect(p.getByRole('region',{name:'Conversation usage',exact:true}).getByRole('button',{name:'Refresh usage',exact:true})).toBeEnabled();
    await activate(p.getByText('Questions & answers',{exact:true}));
    await activate(p.locator('.a-question-history > summary'));

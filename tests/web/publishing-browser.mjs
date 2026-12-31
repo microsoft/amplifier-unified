@@ -10,10 +10,19 @@ const expect=playwrightExpect.configure({timeout:15000});
 async function openPublishing(page){
  await page.waitForFunction(()=>window.amplifier?.getState()?.selectedSessionId);
  const canvas=page.locator('#workspace-canvas');
- if(!await canvas.isVisible())await page.getByRole('button',{name:'Open canvas',exact:true}).click();
- const overview=canvas.getByRole('button',{name:'Chat overview',exact:true}).or(canvas.getByRole('tab',{name:'Chat overview',exact:true}));
- if(await canvas.getAttribute('data-mode')!=='overview')await overview.click();
+ if(!await page.evaluate(()=>!!window.amplifier.getState().canvas?.open)){
+  await page.getByRole('button',{name:'Open canvas',exact:true}).click();
+  await page.waitForFunction(()=>!window.amplifier.getState().canvas?.visibilityPending&&!!window.amplifier.getState().canvas?.open);
+ }
+ await canvas.waitFor({state:'visible'});
+ await page.evaluate(async()=>{
+  const s=window.amplifier.getState();
+  const draft={...(s.view?.canvasDraft||{}),library:true,delivery:'publishing'};
+  const res=await window.amplifier.dispatch('view.update',{patch:{canvasDraft:draft}});
+  if(!res?.accepted)throw Error('Could not open Publishing in Chat overview');
+ });
  const delivery=canvas.locator('[data-overview-section="publishing"]');
+ await delivery.waitFor({state:'visible'});
  if(!await delivery.evaluate(el=>el.open))await delivery.locator(':scope > summary').click();
  await expect(canvas.getByRole('region',{name:'Managed publishing'})).toBeVisible();
 }
@@ -87,7 +96,7 @@ try{
  if(process.env.AMPLIFIER_PUBLISHING_SCREENSHOTS)await page.screenshot({path:process.env.AMPLIFIER_PUBLISHING_SCREENSHOTS+'-mobile.png',animations:'disabled'});
  await panel.getByRole('button',{name:'Stop site',exact:true}).click();await expect(status).toContainText('stopped');await expect(panel.getByRole('link',{name:'Open deployed site'})).toHaveCount(0);
  await panel.getByRole('button',{name:'Remove site',exact:true}).click();await expect(status).toContainText('removed');
- await page.reload();await page.getByRole('region',{name:'Managed publishing'}).waitFor();await expect(panel.getByRole('button',{name:/fixture-site.*removed/})).toBeVisible();
+ await page.reload();await openPublishing(page);await expect(panel.getByRole('button',{name:/fixture-site.*removed/})).toBeVisible();
  snapshot=await list();assert.equal(snapshot.publishing.releases.length,2);assert.equal(snapshot.publishing.sites[0].status,'removed');assert.ok(snapshot.publishing.receipts.length>=10);assert.equal(snapshot.selected,ready.sessionId);assert.equal(snapshot.draft,'Keep publishing draft');assert.deepEqual(snapshot.sent,[]);assert.deepEqual(errors,[]);
  // Configure an existing service through shared app controls. The fixture's
  // PATH-scoped fake SSH executes the real socket request CLI locally; it does

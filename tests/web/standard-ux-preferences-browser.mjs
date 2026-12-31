@@ -81,7 +81,7 @@ for(const variant of variants){
   });
   await probe('notification-defaults',['notifications.phone','notifications.browser'],async()=>{
    await section('notifications');const badge=page.getByRole('checkbox',{name:'Response badge',exact:true});await expect(badge).toHaveAccessibleDescription(/^Count finished responses in the app badge\./);await expect(badge).not.toBeChecked();evidence.assertion('Badge initially off',(await state()).notificationSettings?.completionBadge??false,false);
-   await act('Open phone notification setup',page.getByText('Set up phone notifications',{exact:true}));await expect(page.getByRole('checkbox',{name:'Include a response preview',exact:true})).not.toBeChecked();evidence.assertion('Response preview initially off',(await state()).notificationSettings?.preview??false,false);
+   await act('Open phone notification setup',page.getByText('Set up phone notifications',{exact:true}));await expect(page.getByRole('radio',{name:'Include a response preview',exact:true})).not.toBeChecked();evidence.assertion('Response preview initially off',(await state()).notificationSettings?.preview??false,false);
    evidence.assertion('No permission prompt before explicit request',await page.evaluate(()=>window.__notificationRequests),[]);
   });
   await probe('badge-pending',['notifications.badge','settings.save'],async()=>{

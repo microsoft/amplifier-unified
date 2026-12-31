@@ -642,8 +642,19 @@ try{
 
  await question.getByRole('button',{name:'Skip question',exact:true}).click();
  await expect(question).toHaveCount(0,'Optional question leaves the active transcript after cancellation');
- await page.getByRole('button',{name:'Chat',exact:true}).click();
- await page.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Chat info',exact:true}).click();
+ const fadeCanvas=page.locator('#workspace-canvas'),fadeCanvasWasOpen=await fadeCanvas.isVisible();
+ if(!fadeCanvasWasOpen){
+  await page.getByRole('button',{name:'Open canvas',exact:true}).click();
+  await page.waitForFunction(()=>!window.amplifier.getState().canvas?.visibilityPending&&!!window.amplifier.getState().canvas?.open);
+ }
+ await fadeCanvas.waitFor({state:'visible'});
+ if(await fadeCanvas.getAttribute('data-mode')!=='overview'){
+  await fadeCanvas.getByRole('button',{name:'Chat overview',exact:true}).or(fadeCanvas.getByRole('tab',{name:'Chat overview',exact:true})).click();
+  await expect(fadeCanvas).toHaveAttribute('data-mode','overview');
+ }
+ await fadeCanvas.getByRole('button',{name:'Chat actions',exact:true}).click();
+ await page.getByRole('menu',{name:'Chat actions',exact:true}).getByRole('menuitem',{name:'Chat info',exact:true}).click();
+ if(!fadeCanvasWasOpen)await page.evaluate(()=>{const s=window.amplifier.getState();return window.amplifier.dispatch('canvas.visibility',{open:false,sessionId:s.selectedSessionId??null,canvasId:s.canvas?.id??null})});
  await page.getByText('Questions & answers',{exact:true}).click();
  const history=page.locator('.a-question-history');
  await expect(history).toBeVisible();

@@ -17,7 +17,10 @@ const diagnosticSnapshot=()=>page.evaluate(()=>{
 });
 try{
  browser=await chromium.launch({headless:true});
- page=await browser.newPage({viewport:{width:1280,height:900},extraHTTPHeaders:{Authorization:'Bearer fixture-browser-control-token'}});
+ const context=await browser.newContext({viewport:{width:1280,height:900}});
+ const auth=await context.request.post(base+'/fixture/browser-session',{headers:{Authorization:'Bearer fixture-browser-control-token',Origin:base}});
+ assert.equal(auth.status(),200);
+ page=await context.newPage();
  page.on('pageerror',error=>errors.push(error.message));
  await page.goto(base+'/');await page.waitForSelector('#amp-one');
  const state=()=>page.evaluate(()=>window.amplifier.getState());
@@ -59,7 +62,7 @@ try{
  await page.getByLabel(/^Topic/).fill('fixture-private-topic');
  await page.getByLabel(/^Access token/).fill('fixture-private-token');
  await page.getByRole('checkbox',{name:/^On another device/}).check();
- await page.getByLabel('Include a response preview',{exact:true}).check();
+ await page.getByRole('radio',{name:'Include a response preview',exact:true}).check();
  await openSettingsPage(page,'appearance');await openSettingsPage(page,'notifications');
  assert.equal(await page.getByLabel(/^Topic/).inputValue(),'fixture-private-topic');
  assert.equal(await page.getByLabel(/^Access token/).inputValue(),'fixture-private-token');
@@ -69,7 +72,7 @@ try{
  await page.waitForFunction(()=>[...document.querySelectorAll('input[type=password]')].every(input=>input.value===''));
  assert.equal(await page.getByLabel(/^Access token/).inputValue(),'');
  await openPhoneNotificationSettings(page);
- await page.getByLabel('Include a response preview',{exact:true}).uncheck();
+ await page.getByRole('radio',{name:'Minimal (recommended)',exact:true}).check();
  await page.waitForFunction(()=>window.amplifier.getState().notificationSettings?.preview===false);
  await page.reload();await openPhoneNotificationSettings(page);
  await page.waitForFunction(()=>window.amplifier.getState().notificationSettings?.server==='https://notify.example');

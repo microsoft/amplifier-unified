@@ -64,12 +64,14 @@ await runJourney({name:'with-other-people',fixture:'external_multiparty_ui_serve
   await expect(box).toHaveText('');
  });
  await step('Look up who takes part: the chat\'s info lists Alpha and Beta',async()=>{
-  await banner.getByRole('button',{name:'Chat',exact:true}).click();
-  await banner.getByRole('group',{name:'Chat',exact:true}).getByRole('button',{name:'Chat info',exact:true}).click();
+  await banner.getByRole('button',{name:'Open canvas',exact:true}).click();
+  await page.locator('#workspace-canvas').getByRole('button',{name:'Chat actions',exact:true}).click();
+  await page.getByRole('menu',{name:'Chat actions',exact:true}).getByRole('menuitem',{name:'Chat info',exact:true}).click();
   const info=page.getByRole('dialog',{name:'Chat info',exact:true});
   await expect(info.getByText('Alpha, Beta',{exact:true})).toBeVisible();
   await info.getByRole('button',{name:'Close panel',exact:true}).click();
   await expect(info).toBeHidden();
+  await banner.getByRole('button',{name:'Hide canvas',exact:true}).click();
  });
  await step('Send the next message: Alpha puts a question to Beta, and Beta is shown still working',async()=>{
   await send('busy exchange');

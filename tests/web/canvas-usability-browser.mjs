@@ -22,10 +22,11 @@ try{
  const action=(name,args={})=>page.evaluate(([name,args])=>window.amplifier.dispatch(name,args),[name,args]);
  await action('session.create',{});
  const panel=page.locator('#workspace-canvas');
+ const navLabels={auto:'Auto',tabs:'Tabs',compact:'Compact'};
  const navigation=async value=>{
-  const menu=panel.locator('.a-canvas-more');
-  if(!await menu.evaluate(node=>node.open))await menu.locator('summary').click();
-  await menu.getByRole('combobox',{name:'Canvas navigation',exact:true}).selectOption(value);
+  await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+  const menu=page.getByRole('menu',{name:'More canvas options',exact:true});
+  await menu.getByRole('radiogroup',{name:'Canvas navigation',exact:true}).getByRole('radio',{name:navLabels[value],exact:true}).click();
   await expect(panel).toHaveAttribute('data-navigation-preference',value);
   await page.keyboard.press('Escape');await page.locator('#canvas-toggle').focus();
  };
@@ -60,13 +61,14 @@ try{
  await expect(picker).toBeVisible();
  const box=await picker.boundingBox();assert.ok(box.width>0&&box.height>0&&box.x>=0&&box.x+box.width<=390);
  await picker.click();
- const documents=page.getByRole('dialog',{name:'Open documents',exact:true});
+ const documents=page.getByRole('dialog',{name:'Documents in this chat',exact:true});
  await expect(documents.locator('li')).toHaveCount(8);
  await expect(documents.locator('li[aria-current="true"]')).toHaveCount(1);
  const selectedDocument=documents.locator('li[aria-current="true"]');
  await expect(selectedDocument.locator('strong')).toHaveText('Document 7 with a long descriptive name');
  await expect(selectedDocument.locator('small')).toHaveText('markdown · Selected');
- await documents.getByRole('button',{name:'Close open documents',exact:true}).click();
+ await page.keyboard.press('Escape');
+ await expect(documents).toBeHidden();
  await expect(picker).toBeFocused();
  await expect(primary).toHaveCount(1);assert.equal(await primary.evaluate((node,old)=>node===old,viewer),true);
  assert.equal(await page.evaluate(()=>window.amplifier.getState().canvas.id),ids[7]);
@@ -89,9 +91,12 @@ try{
  await expect(activeFileTab).toHaveText('Friendly file title');
  await expect(activeFileTab).toHaveAttribute('data-tooltip','Friendly file title \u2014 actual-name.md');
  const filePath=panel.locator('.a-canvas-inspector details.a-canvas-file-path');
- const details=panel.getByRole('button',{name:'Canvas details',exact:true});
- await details.click();await expect(filePath).toBeHidden();
- await details.click();await expect(filePath).toBeVisible();
+ const toggleDetails=async()=>{
+  await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+  await page.getByRole('menuitem',{name:'Document details & metadata',exact:true}).click();
+ };
+ await toggleDetails();await expect(filePath).toBeHidden();
+ await toggleDetails();await expect(filePath).toBeVisible();
  await filePath.getByText('File details',{exact:true}).click();
  await expect(filePath.locator('code')).toHaveText([workspace+'/actual-name.md',workspace,'actual-name.md']);
  await expect(filePath.getByRole('button',{name:'Copy full path',exact:true})).toBeEnabled();

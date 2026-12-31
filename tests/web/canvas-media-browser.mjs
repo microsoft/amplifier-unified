@@ -73,7 +73,10 @@ try{
    return state?.client?.id===clientId&&state.revision>=revision&&state.canvas?.renderReports?.preview?.status==='ready';
   },{revision:receipt.revision,clientId:response.request().headers()['x-amplifier-client']});
   const details=page.getByRole('region',{name:'Canvas details',exact:true});
-  if(!await details.isVisible())await page.getByRole('button',{name:'Canvas details',exact:true}).click();
+  if(!await details.isVisible()){
+   await page.locator('#workspace-canvas').getByRole('button',{name:'More canvas options',exact:true}).click();
+   await page.getByRole('menuitem',{name:'Document details & metadata',exact:true}).click();
+  }
   // Isolation is an enforced frame/response boundary, not a retired caption.
   const iframe=page.locator('.a-canvas-workspace iframe.a-canvas-html');
   await expect(iframe).toHaveCount(1);

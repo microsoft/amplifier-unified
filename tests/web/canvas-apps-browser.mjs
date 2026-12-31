@@ -58,9 +58,10 @@ try{
  await expect(frame().getByRole('textbox')).toHaveValue('Keep the green, soften the contrast');
  assert.equal((await state()).canvasArtifacts.length,1);
  await page.locator('#workspace-canvas .a-open-documents').click();
- const documents=page.getByRole('dialog',{name:'Open documents',exact:true});
+ const documents=page.getByRole('dialog',{name:'Documents in this chat',exact:true});
  await expect(documents.locator('li').filter({has:page.getByRole('button',{name:'Close tab Your custom themes',exact:true})})).toHaveCount(1);
- await documents.getByRole('button',{name:'Close open documents',exact:true}).click();
+ await page.keyboard.press('Escape');
+ await expect(documents).toBeHidden();
  const before=await settledAppearance(page),appearanceEvidence=[];
  const originalAccent=await page.locator('#amp-one').evaluate(el=>getComputedStyle(el).getPropertyValue('--a-accent').trim());
  await frame().getByRole('button',{name:'Preview',exact:true}).click();

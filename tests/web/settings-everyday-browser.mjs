@@ -144,7 +144,7 @@ try{
  await page.waitForFunction(()=>window.amplifier.getState().notificationSettings.desktop===false);
  const notification=page.getByText('Set up phone notifications',{exact:true});
  assert.equal(await notification.locator('..').getAttribute('open'),null);await notification.click();
- await page.getByRole('checkbox',{name:'Include a response preview'}).check();await page.waitForFunction(()=>window.amplifier.getState().notificationSettings.preview===true);
+ await page.getByRole('radio',{name:'Include a response preview'}).check();await page.waitForFunction(()=>window.amplifier.getState().notificationSettings.preview===true);
  await page.getByText('Server & account',{exact:true}).click();await page.getByLabel(/^Access token/).fill('notification-private-fixture');await openSettingsPage(page,'privacy');await openSettingsPage(page,'notifications');
  // Settings keeps an unfinished page as it was left, so both disclosures may still
  // be open on return. The client's helper opens only what is closed.

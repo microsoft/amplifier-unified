@@ -1,5 +1,5 @@
 import {fixturePython} from './fixture-python.mjs';
-import {showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
+import {openChatActionsMenu,showFixtureConversation,scrollEarlierConversation} from './browser-chat-pages.mjs';
 import {spawn} from 'node:child_process';
 import {fileURLToPath} from 'node:url';
 import assert from 'node:assert/strict';
@@ -200,15 +200,14 @@ try{
  assert.ok(focusedReads.some(args=>args.get('group')?.startsWith('event-window:')),'Recorded work is read only after explicit diagnostic disclosure');
  const header=page.locator('.a-work-header');
  await expect(header.getByRole('button',{name:'Chat overview',exact:true})).toHaveCount(0);
- // Assert the current public menu, not a superseded icon implementation.
- const chat=header.getByRole('button',{name:'Chat',exact:true});
- await expect(chat).toBeVisible();
- await chat.click();
- const chatMenu=page.getByRole('group',{name:'Chat',exact:true});
- await expect(chatMenu.getByRole('button',{name:'Help & diagnostics',exact:true})).toBeVisible();
- await expect(chatMenu.getByRole('button',{name:'Advanced',exact:true})).toBeVisible();
+ // Chat actions moved from the retired header "i" menu into Canvas -> Chat overview.
+ await expect(header.getByRole('button',{name:'Chat',exact:true})).toHaveCount(0);
+ const chatMenu=await openChatActionsMenu(page);
+ await expect(chatMenu.getByRole('menuitem',{name:'Help & diagnostics',exact:true})).toBeVisible();
+ await expect(chatMenu.getByRole('menuitem',{name:'Advanced',exact:true})).toBeVisible();
  await page.keyboard.press('Escape');
  await expect(chatMenu).toHaveCount(0);
+ if(chatMenu._openedCanvas)await page.getByRole('button',{name:'Hide canvas',exact:true}).click();
  await expect(header.locator('.lucide-ellipsis')).toHaveCount(0);
  await openSettingsPage(page,'diagnostics');
  await expect(page.getByText('Saved recording setting: Off',{exact:true})).toBeVisible();

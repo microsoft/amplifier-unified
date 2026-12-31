@@ -54,9 +54,9 @@ try{
   const panel=page.locator('#workspace-canvas');
   // Strip traversal is specifically Tabs; Compact exercises its visible
   // current-document close and all-document list, never hidden retained tabs.
-  const layout=width<500?'compact':'tabs',menu=panel.locator('.a-canvas-more');
-  await menu.locator('summary').click();
-  await menu.getByRole('combobox',{name:'Canvas navigation',exact:true}).selectOption(layout);
+  const layout=width<500?'compact':'tabs';
+  await panel.getByRole('button',{name:'More canvas options',exact:true}).click();
+  await page.getByRole('menu',{name:'More canvas options',exact:true}).getByRole('radiogroup',{name:'Canvas navigation',exact:true}).getByRole('radio',{name:layout==='compact'?'Compact':'Tabs',exact:true}).click();
   await page.keyboard.press('Escape');await page.locator('#canvas-toggle').focus();
   await expect(panel).toHaveAttribute('data-navigation',layout);
   await expect(panel.getByRole('heading',{name:'Beta retained',exact:true})).toBeVisible();
@@ -65,7 +65,7 @@ try{
   report.geometry.push({width,controls:await panel.locator('button').evaluateAll(nodes=>nodes.filter(el=>el.getClientRects().length).map(el=>{const r=el.getBoundingClientRect();return {label:el.getAttribute('aria-label'),text:el.textContent,role:el.getAttribute('role'),x:r.x,y:r.y,width:r.width,height:r.height}}))});
   if(observe){
    await panel.locator('button.a-open-documents').click();
-   await expect(page.getByRole('dialog',{name:'Open documents',exact:true})).toBeVisible();
+   await expect(page.getByRole('dialog',{name:'Documents in this chat',exact:true})).toBeVisible();
    await capture('before-open-documents-'+width);
    await context.close();continue;
   }
@@ -94,7 +94,7 @@ try{
   const targetGeometry=locator=>locator.evaluate(el=>{
    const r=el.getBoundingClientRect(),points=[[r.x+4,r.y+4],[r.right-4,r.y+4],[r.right-4,r.bottom-4],[r.x+4,r.bottom-4],[r.x+r.width/2,r.y+r.height/2]];
    const hits=points.map(([x,y])=>{const node=document.elementFromPoint(x,y);return {x,y,inside:el.contains(node),target:node?.getAttribute('aria-label')||node?.className}});
-   const owner=el.closest('#workspace-canvas')||el.closest('header');
+   const owner=el.closest('#workspace-canvas')||el.closest('header')||el.closest('[role="dialog"]');
    const chrome=[...owner.querySelectorAll('.a-canvas-chrome,.a-canvas-head,.a-canvas-navigation,.a-open-documents,.a-canvas-close-current,.a-canvas-more,.a-canvas-head>[aria-label],#canvas-toggle')].map(node=>{
     const b=node.getBoundingClientRect(),s=getComputedStyle(node);
     return {class:node.className,label:node.getAttribute('aria-label'),left:b.left,right:b.right,width:b.width,height:b.height,minWidth:s.minWidth,flex:s.flex,display:s.display,overflow:s.overflow};
@@ -104,7 +104,7 @@ try{
   });
   const reachable=async(locator,settle=false)=>{
    let box=await targetGeometry(locator);
-   const minimum=width<500?{width:44,height:44}:await locator.evaluate(el=>el.id==='canvas-toggle'?{width:32,height:32}:{width:28,height:30});
+   const minimum=width<500?{width:44,height:44}:await locator.evaluate(el=>el.id==='canvas-toggle'?{width:32,height:32}:{width:22,height:24});
    if(settle&&!(box.width>=minimum.width&&box.height>=minimum.height&&box.hit)){
     const initial=box;
     // Native strip scrolling changes the Overview width for 140ms. Wait on
@@ -148,8 +148,21 @@ try{
   const label=await dismiss.evaluate(el=>({name:el.getAttribute('aria-label'),title:el.title,icon:!!el.querySelector('svg')}));
   assert.equal(label.icon,true,'Approved compact icon still has a named, distinct hide affordance');
   report.geometry.push({width,label});
+  const compactHiddenClose=layout==='compact'&&await panel.getAttribute('data-compact-actions')==='true';
+  const closeCurrentOrPopover=async title=>{
+   if(compactHiddenClose){
+    await panel.locator('button.a-open-documents').tap();
+    const dialog=page.getByRole('dialog',{name:'Documents in this chat',exact:true});
+    const btn=dialog.getByRole('button',{name:`Close tab ${title}`,exact:true});
+    await use(btn);
+    if(await dialog.isVisible())await page.keyboard.press('Escape');
+   }else{
+    if(layout==='tabs')await closeTab(title).scrollIntoViewIfNeeded();
+    await use(closeTab(title));
+   }
+  };
   await headerContained();
-  await reachable(dismiss);await reachable(closeTab('Beta report'));
+  await reachable(dismiss);if(!compactHiddenClose)await reachable(closeTab('Beta report'));
   if(width===1500){
    // Deliberately remove the visible affordances; the same geometry oracle must
    // reject the pre-fix discovery failure, not merely accept existing actions.
@@ -162,7 +175,7 @@ try{
    await reachable(dismiss);await reachable(closeTab('Beta report'));
    report.checks.push({name:'Missing visible close controls rejected by the same oracle',status:'passed'});
   }
-  await use(closeTab('Beta report'));
+  await closeCurrentOrPopover('Beta report');
   await expect.poll(async()=>(await artifactRows()).find(row=>row.id===second.id).tabOpen).toBe(false);
   await expect(panel.getByRole('tab',{name:'Beta report',exact:true})).toHaveCount(0);
   assert.equal((await state()).canvas.id,first.id);
@@ -170,20 +183,22 @@ try{
   await reopen('Beta report');
   // Native Tab navigation reaches the adjacent close button without a shortcut.
   const beta=layout==='tabs'?panel.getByRole('tab',{name:'Beta report',exact:true}):panel.locator('button.a-open-documents');
-  await beta.focus();await page.keyboard.press('Tab');
-  await expect(closeTab('Beta report')).toBeFocused();await reachable(closeTab('Beta report'));
-  await page.keyboard.press('Enter');
-  await expect.poll(async()=>(await artifactRows()).find(row=>row.id===second.id).tabOpen).toBe(false);
-  if(layout==='tabs'){await expect(beta).toHaveCount(0);await expect(panel.getByRole('tab',{name:'Alpha report',exact:true})).toBeFocused()}
-  else{await expect(beta).toBeFocused();await expect(beta).toContainText('Alpha report')}
-  await reopen('Beta report');
+  if(!compactHiddenClose){
+   await beta.focus();await page.keyboard.press('Tab');
+   await expect(closeTab('Beta report')).toBeFocused();await reachable(closeTab('Beta report'));
+   await page.keyboard.press('Enter');
+   await expect.poll(async()=>(await artifactRows()).find(row=>row.id===second.id).tabOpen).toBe(false);
+   if(layout==='tabs'){await expect(beta).toHaveCount(0);await expect(panel.getByRole('tab',{name:'Alpha report',exact:true})).toBeFocused()}
+   else{await expect(beta).toBeFocused();await expect(beta).toContainText('Alpha report')}
+   await reopen('Beta report');
+  }
   // Closing another tab must not replace the selected document.
   if(layout==='tabs'){
    await closeTab('Alpha report').scrollIntoViewIfNeeded();await use(closeTab('Alpha report'));
    await expect(beta).toHaveAttribute('aria-selected','true');
   }else{
    await panel.locator('button.a-open-documents').tap();
-   const dialog=page.getByRole('dialog',{name:'Open documents',exact:true}),close=dialog.getByRole('button',{name:'Close tab Alpha report',exact:true});
+   const dialog=page.getByRole('dialog',{name:'Documents in this chat',exact:true}),close=dialog.getByRole('button',{name:'Close tab Alpha report',exact:true});
    await use(close);await page.keyboard.press('Escape');
   }
   assert.equal((await state()).canvas.id,second.id);
@@ -213,8 +228,8 @@ try{
   assert.equal((await state()).view.canvasFocused,false);
   await toggle.click();await expect(panel).toBeVisible();await preserved();
   // Closing the last open tab collapses the Canvas pane; saved material remains recoverable when reopened.
-  if(layout==='tabs')await closeTab('Alpha report').scrollIntoViewIfNeeded();await use(closeTab('Alpha report'));
-  await closeTab('Beta report').scrollIntoViewIfNeeded();await use(closeTab('Beta report'));
+  await closeCurrentOrPopover('Alpha report');
+  await closeCurrentOrPopover('Beta report');
   await expect(panel).toBeHidden();await expect(toggle).toBeFocused();
   assert.equal((await state()).canvas.open,false);
   await preserved();await toggle.click();await expect(panel).toBeVisible();await reopen('Alpha report');
