@@ -27,8 +27,23 @@ from .runtime_protocol import MAX_MESSAGE_BYTES
 from . import approval_policy, agent_instance
 
 RETIREMENT = 'com.microsoft.amplifier.retirement'
+SESSION_META = 'com.microsoft.amplifier.session'
 # Implementation-specific failure; ACP reserves -32000 for authentication.
 _REQUEST_FAILED = -31000
+
+
+def _session_agent_created(kwargs):
+    meta = kwargs.get(SESSION_META)
+    if meta is None:
+        return None
+    if not isinstance(meta, dict) or not set(meta).issubset({'agentCreated'}):
+        raise ValueError('Session metadata must be an object with optional boolean agentCreated.')
+    if 'agentCreated' not in meta:
+        return None
+    value = meta['agentCreated']
+    if type(value) is not bool:
+        raise ValueError('Session metadata agentCreated must be a boolean.')
+    return value
 
 
 def _http_servers(servers):
@@ -254,12 +269,15 @@ class HostAgent:
         async with self.creation:
             try:
                 metadata = self.instance_metadata(kwargs)
+                agent_created = _session_agent_created(kwargs)
                 servers = _http_servers([row.model_dump(mode='json', by_alias=True)
                                          for row in (mcp_servers or [])])
                 if metadata is not None:
-                    identity, info = await self.instance.connect(cwd, metadata, servers)
+                    identity, info = await self.instance.connect(
+                        cwd, metadata, servers, agent_created=agent_created)
                 else:
-                    identity = await self.owner.create(cwd, mcp_servers=servers)
+                    identity = await self.owner.create(
+                        cwd, mcp_servers=servers, agent_created=agent_created)
             except (AppError, ValueError, OSError) as error:
                 raise RequestError(_REQUEST_FAILED, str(error)) from None
         return NewSessionResponse(session_id=identity, config_options=await self.config_options(identity) or None, field_meta=(
@@ -429,12 +447,19 @@ async def attach(request):
         bundle = request.query.get('bundle') or request.app['service'].state['settings']['bundle']
         if not isinstance(bundle, str) or not bundle.strip():
             raise ValueError('A configured bundle is required.')
+        raw_agent_created = request.query.get('agentCreated')
+        if raw_agent_created in (None, '', '0', 'false', 'False'):
+            agent_created = False
+        elif raw_agent_created in ('1', 'true', 'True'):
+            agent_created = True
+        else:
+            raise ValueError('agentCreated must be a boolean query flag.')
     except (ValueError, OSError) as error:
         raise web.HTTPBadRequest(text=str(error)) from None
     socket = web.WebSocketResponse(max_msg_size=MAX_MESSAGE_BYTES)
     await socket.prepare(request)
     owner = ExecutionOwner(request.app['service'], workspace=workspace, bundle=bundle,
-                           origin='ui', enable_mcp=True)
+                           origin='ui', enable_mcp=True, agent_created=agent_created)
     connection = AgentSideConnection(HostAgent(owner), WebSocketTransport(socket), listening=False)
     done = asyncio.Event()
     request.app['acp_connections'][socket] = done

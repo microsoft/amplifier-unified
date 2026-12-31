@@ -88,6 +88,8 @@ async def run(args, data_dir):
     params = {'workspace': args.workspace}
     if args.bundle:
         params['bundle'] = args.bundle
+    if getattr(args, 'agent_created', False):
+        params['agentCreated'] = '1'
     timeout = aiohttp.ClientTimeout(total=None, sock_connect=15)
     async def refuse_redirect(*_):
         raise ValueError('The selected host redirected the ACP connection. No input was sent.')
