@@ -4,6 +4,7 @@ from copy import deepcopy
 import pytest
 
 from amplifier_web.service import AppError, AppService
+from client_records import without_activity_clock
 
 
 @pytest.fixture
@@ -110,7 +111,7 @@ async def test_draft_navigation_preserves_history_artifacts_tabs_and_other_clien
     assert client['canvasTabs'] == tabs
     assert app._state['canvasArtifacts'][0]['body'] == artifact['body']
     assert session['messages'] == history
-    assert app.clients.records['two'] == other
+    assert without_activity_clock(app.clients.records['two']) == without_activity_clock(other)
     assert len(app._state['sessions']) == 1
     # Both normal restoration and the explicit open action still work later.
     await command(app, 'session.select', {'id': session_id})

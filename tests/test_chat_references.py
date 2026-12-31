@@ -16,6 +16,7 @@ from test_conversation_export import exported
 from test_coordination_generation import agent
 from test_output_media import canonical_corpus, cold_alias_corpus
 from test_service import Runtime
+from client_records import without_activity_clocks
 
 
 class NoExecution(Runtime):
@@ -91,7 +92,7 @@ def effects(app):
 def publication_state(app):
     """Promised state, plus complete client records (including every cache)."""
     return deepcopy({
-        "clients": app.clients.records,
+        "clients": without_activity_clocks(app.clients.records),
         "shared": {key: app._state.get(key) for key in
                    ("selectedSessionId", "selectedWorkspaceId", "view", "canvas", "canvasArtifacts")},
         "sessions": {row["id"]: {key: row.get(key) for key in

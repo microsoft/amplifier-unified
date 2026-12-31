@@ -31,7 +31,7 @@ static_hashes = {str(path.relative_to(static)): hashlib.sha256(path.read_bytes()
 assert 'build.json' in static_hashes
 source_path = root / 'tests/web/mcp-recovery-browser.mjs'
 source = source_path.read_text()
-assert hashlib.sha256(source_path.read_bytes()).hexdigest() == 'ecdd8c89968b3e6c1f1cddf8cd678521e75e5100fa6cac16a9c033fe0a11123d'
+assert hashlib.sha256(source_path.read_bytes()).hexdigest() == '02780d54857447c32bc998e9e13a733231f49f29918b262fc787e3dfba2812f0'
 positive = []
 for number in range(1, 4):
     name = f'mcp-recovery-repeat-{number}'

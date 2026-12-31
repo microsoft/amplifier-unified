@@ -76,6 +76,7 @@ COMPOSITION = {'type': 'object', 'additionalProperties': False, 'required': ['in
         'interfaceDetail': {'enum': ['minimal', 'standard', 'detailed']},
         'workStartView': {'enum': ['appearance', 'focus', 'brief', 'studio']},
         'collapseInterimReplies': {'type': 'boolean'},
+        'developerMode': {'type': 'boolean'},
         'planPlacement': {'enum': ['composer', 'inline', 'active', 'overview']},
         'decorations': {'type': 'boolean'},
         'density': {'enum': ['comfortable', 'compact']}, 'accent': {'type': 'string', 'pattern': '^#[0-9a-fA-F]{6}$'},

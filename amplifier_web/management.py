@@ -17,7 +17,7 @@ class Management:
         self.settings=SettingsStore(service.data_dir)
         self.lock=asyncio.Lock()
         from .notifications import Notifications
-        self.notifications=Notifications(service.data_dir)
+        self.notifications=Notifications(service.data_dir, shared_home=lambda: self.settings.shared_home)
         service.state["notificationSettings"]=self.notifications.public()
         from .provider_catalog import CATALOG_REFRESH_INTERVAL_SECONDS, ProviderCatalog
         self.provider_catalog=ProviderCatalog(service.data_dir / "cache" / "provider-catalogs.json", ttl=CATALOG_REFRESH_INTERVAL_SECONDS)
@@ -1994,12 +1994,118 @@ class Management:
                         if mutating and configuration_operation is None:
                             current['configurationBusy'] = False
                         self.service._publish_progress(session_ids={session['id']}, record_only=True)
-        elif action=='notifications.get':
+        elif action in {'notifications.get', 'notifications.status'}:
+            had_setup_pairing = self.notifications._setup_pairing is not None
+            public = self.notifications.public()
+            await self.publish(notificationSettings=public)
+            if had_setup_pairing and self.notifications._setup_pairing is None:
+                reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+                if callable(reconcile):
+                    reconcile()
+            return public
+        elif action in {'notifications.save', 'notifications.configure'}:
+            from .errors import AppError
+            from .notifications import contains_routing_fields, contains_secret_fields
+            origin = (source or {}).get('origin')
+            is_non_human = origin not in {'ui', 'user'}
+            patch = args['patch'] if isinstance(args.get('patch'), dict) else {
+                k: v for k, v in args.items() if k != 'patch'
+            }
+            if is_non_human and contains_secret_fields(patch):
+                raise AppError(
+                    'Notification credentials (botToken, token, topic) cannot be set by an agent. '
+                    'Update them in Amplifier notification settings.',
+                    403,
+                )
+            if is_non_human and contains_routing_fields(patch):
+                raise AppError(
+                    'Notification routing targets (ntfy server, Telegram chatId, two-way settings) '
+                    'require a human UI session.',
+                    403,
+                )
+            public = self.notifications.save(
+                patch,
+                allow_credentials=not is_non_human,
+                allow_routing=not is_non_human,
+            )
+            await self.publish(notificationSettings=public)
+            reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+            if callable(reconcile):
+                reconcile()
+            return public
+        elif action == 'notifications.test':
+            channel = args.get('channel', 'all')
+            report, deliveries = await self.notifications.test_delivery_with_results(channel=channel)
+            public = self.notifications.public()
+            errors = [d for d in deliveries if d.status == 'error']
+            sent = [d for d in deliveries if d.status == 'sent']
+            if errors:
+                notification_error = errors[0].detail
+            elif sent:
+                notification_error = None
+            else:
+                notification_error = self.service.state.get('notificationError')
+            await self.publish(
+                notificationSettings=public,
+                notificationError=notification_error,
+            )
+            if channel in {'ntfy', 'telegram'} and deliveries:
+                return {**deliveries[0].to_dict(), **report}
+            return report
+        elif action == 'notifications.telegram.pairStart':
+            from .errors import AppError
+            if (source or {}).get('origin') not in {'ui', 'user'}:
+                raise AppError(
+                    'Telegram pairing and authorization actions require a human UI session.',
+                    403,
+                )
+            stop_poller = getattr(self.service, 'stop_notification_poller', None)
+            if callable(stop_poller):
+                await stop_poller()
+            try:
+                result = await self.notifications.telegram_pair_start()
+            finally:
+                reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+                if callable(reconcile):
+                    reconcile()
             await self.publish(notificationSettings=self.notifications.public())
-        elif action=='notifications.save':
-            await self.publish(notificationSettings=self.notifications.save(args['patch']))
-        elif action=='notifications.test':
-            return await self.notifications.test_delivery(channel=args.get('channel','all'))
+            return result
+        elif action == 'notifications.telegram.pairPoll':
+            from .errors import AppError
+            if (source or {}).get('origin') not in {'ui', 'user'}:
+                raise AppError(
+                    'Telegram pairing and authorization actions require a human UI session.',
+                    403,
+                )
+            result = await self.notifications.telegram_pair_poll()
+            await self.publish(notificationSettings=self.notifications.public())
+            reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+            if callable(reconcile):
+                reconcile()
+            return result
+        elif action == 'notifications.telegram.pairCancel':
+            from .errors import AppError
+            if (source or {}).get('origin') not in {'ui', 'user'}:
+                raise AppError(
+                    'Telegram pairing and authorization actions require a human UI session.',
+                    403,
+                )
+            result = self.notifications.telegram_pair_cancel()
+            await self.publish(notificationSettings=self.notifications.public())
+            reconcile = getattr(self.service, 'reconcile_notification_poller', None)
+            if callable(reconcile):
+                reconcile()
+            return result
+        elif action == 'notifications.telegram.approvePairing':
+            from .errors import AppError
+            if (source or {}).get('origin') not in {'ui', 'user'}:
+                raise AppError(
+                    'Telegram pairing and authorization actions require a human UI session.',
+                    403,
+                )
+            result = await self.notifications.telegram_approve_pairing(args['code'], args['approve'])
+            await self.publish(notificationSettings=self.notifications.public())
+            return result
         elif action in {'permissions.get', 'permissions.save', 'permissions.reset'} and args.get('scope') == 'session':
             from .chat_permissions import target, snapshot, change, PENDING_DETAIL
             if action == 'permissions.get':

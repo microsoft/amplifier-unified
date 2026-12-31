@@ -1,8 +1,11 @@
 # Appearances: shell, components and artifact viewers
 
-Start with the [Appearances vision and ownership contract](appearances.md).
+Start with the [Appearances vision and ownership contract](appearances.md)
+and the [Amplifier design language](design-language.md).
 Themes, modular shell customization and interaction presentation are parts of
-that user-facing umbrella.
+that user-facing umbrella. Per CX8, always refer to the product as **Amplifier**
+in user-facing copy and UI—never "Unified" or "Amplifier Unified"
+(`amplifier-unified` is only the backend repository and CLI command name).
 
 Agents and extension authors can start with the
 [repository-owned shell skill](../../skills/amplifier-shell/SKILL.md).

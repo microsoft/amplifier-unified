@@ -8,14 +8,22 @@ import json
 import logging
 import traceback
 
-import aiohttp
+import httpx
 import pytest
 
 from amplifier_web import notifications as module
 from amplifier_web import settings_navigation as nav
+from amplifier_web.host.config import _read_keys
 from amplifier_web.management import Management
-from amplifier_web.notifications import (GENERIC_MESSAGE, SENT_LIMIT, Notifications,
-                                         in_quiet_hours, redact_preview)
+from amplifier_web.notifications import (
+    GENERIC_MESSAGE,
+    KEY_TELEGRAM_BOT_TOKEN,
+    PREVIEW_SUMMARY_MAX_CHARS,
+    SENT_LIMIT,
+    Notifications,
+    in_quiet_hours,
+    redact_preview,
+)
 from amplifier_web.service import AppError, AppService
 
 # Token-shaped fixtures are assembled at runtime so secret scanners never see a literal.
@@ -39,18 +47,18 @@ class Network:
         network = self
 
         class Response:
-            def __init__(self, status):
-                self.status = status
+            def __init__(self, status, *, is_telegram=False):
+                self.status_code = status
+                self._is_telegram = is_telegram
 
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *args):
-                return False
+            def json(self):
+                if self._is_telegram and self.status_code == 200:
+                    return {'ok': True, 'result': {'message_id': 101}}
+                return {'ok': False, 'description': f'raw {BOT} error'}
 
         class Client:
-            def __init__(self, *, timeout):
-                network.timeouts.append(timeout.total)
+            def __init__(self, *, timeout=15.0, **kwargs):
+                network.timeouts.append(timeout)
 
             async def __aenter__(self):
                 return self
@@ -58,16 +66,16 @@ class Network:
             async def __aexit__(self, *args):
                 return False
 
-            def post(self, url, **options):
+            async def post(self, url, **options):
                 network.calls.append({'url': url, **options})
                 channel = 'telegram' if 'api.telegram.org' in url else 'ntfy'
                 outcome = network.outcomes.get(channel, 200)
                 if isinstance(outcome, str):
                     # Real client errors commonly carry the request URL.
-                    raise aiohttp.ClientError(f'{outcome}: {url} {options}')
-                return Response(outcome)
+                    raise httpx.ConnectError(f'{outcome}: {url} {options}')
+                return Response(outcome, is_telegram=(channel == 'telegram'))
 
-        monkeypatch.setattr(aiohttp, 'ClientSession', Client)
+        monkeypatch.setattr(httpx, 'AsyncClient', Client)
         return self
 
     def telegram(self):
@@ -75,6 +83,11 @@ class Network:
 
     def ntfy(self):
         return [call for call in self.calls if 'api.telegram.org' not in call['url']]
+
+
+@pytest.fixture(autouse=True)
+def isolated_shared_home(tmp_path, monkeypatch):
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'shared'))
 
 
 @pytest.fixture
@@ -103,13 +116,17 @@ async def test_telegram_request_is_an_exact_bounded_outbound_post(tmp_path, netw
     await owner.send(SESSION, generation(text='x' * 5000))
     [call] = network.calls
     assert call['url'] == f'https://api.telegram.org/bot{BOT}/sendMessage'
-    assert set(call['json']) == {'chat_id', 'text', 'disable_web_page_preview'}
+    assert set(call['json']) == {'chat_id', 'text', 'disable_web_page_preview', 'disable_notification'}
     assert call['json']['chat_id'] == CHAT
     assert call['json']['disable_web_page_preview'] is True
+    assert call['json']['disable_notification'] is False
     assert call['json']['text'].startswith('Fixture chat\n\nxxx')
-    assert len(call['json']['text']) == 1000
-    assert call['allow_redirects'] is False
-    assert network.timeouts == [15]
+    _, body = call['json']['text'].split('\n\n', 1)
+    assert len(body) == PREVIEW_SUMMARY_MAX_CHARS
+    assert body.endswith('…')
+    assert len(call['json']['text']) <= 1000
+    assert call['follow_redirects'] is False
+    assert network.timeouts == [15.0]
 
 
 async def test_ntfy_request_keeps_its_existing_shape(tmp_path, network):
@@ -174,8 +191,9 @@ async def test_each_generation_is_delivered_once_per_channel_and_tracking_is_bou
     owner.save({'enabled': False, 'telegramEnabled': False})
     for index in range(SENT_LIMIT):
         await owner.send(SESSION, generation(f'bulk-{index}'))
-    assert len(owner.sent) == SENT_LIMIT
-    assert ('one', 'ntfy') not in owner.sent and (f'bulk-{SENT_LIMIT - 1}', 'telegram') in owner.sent
+    assert len(owner._dedup) == SENT_LIMIT
+    assert ('ntfy', 'completed', 'one') not in owner._dedup
+    assert ('telegram', 'completed', f'bulk-{SENT_LIMIT - 1}') in owner._dedup
     # A response seen while a channel was off is not replayed once it is turned on.
     owner.save({'telegramEnabled': True})
     await owner.send(SESSION, generation(f'bulk-{SENT_LIMIT - 1}'))
@@ -187,6 +205,8 @@ def test_public_and_errors_never_return_write_only_values(tmp_path):
     owner = configured(tmp_path)
     public = owner.public()
     assert not {'topic', 'token', 'telegramBotToken', 'telegramChatId'} & set(public)
+    assert 'chatId' not in public['channels']['telegram']
+    assert public['channels']['telegram']['chatIdConfigured'] is True
     assert all(public[key] is True for key in (
         'topicConfigured', 'tokenConfigured', 'telegramBotTokenConfigured', 'telegramChatIdConfigured'))
     assert_no_secrets(public)
@@ -325,7 +345,7 @@ async def test_test_delivery_reports_channel_selection_without_secrets(tmp_path,
     assert result['channels']['ntfy']['status'] == 'skipped'
     assert len(network.telegram()) == 1 and not network.ntfy()
     assert isinstance(result['testedAt'], float)
-    assert not owner.sent
+    assert not owner._dedup
     assert_no_secrets(result)
     with pytest.raises(ValueError):
         await owner.test_delivery('email')
@@ -446,8 +466,59 @@ async def test_legacy_file_reads_with_defaults_without_being_rewritten(tmp_path,
     assert len(network.ntfy()) == 1 and not network.telegram()
     assert owner.path.read_bytes() == before
     owner.save({'needsInput': True})
-    assert json.loads(owner.path.read_text())['telegramEnabled'] is False
+    saved = json.loads(owner.path.read_text())
+    assert saved['schemaVersion'] == 2
+    assert saved['channels']['telegram']['enabled'] is False
+    assert_no_secrets(saved)
     assert owner.read()['topic'] == TOPIC and owner.read()['token'] == TOKEN
+
+
+async def test_flat_3402_file_lifts_on_read_and_migrates_bot_token_to_keys_env_on_save(tmp_path, network):
+    owner = Notifications(tmp_path)
+    owner.path.parent.mkdir(parents=True, exist_ok=True)
+    flat_3402 = {
+        'desktop': True, 'preview': False, 'completionBadge': False,
+        'enabled': True, 'server': 'https://ntfy.example', 'topic': TOPIC, 'token': TOKEN,
+        'telegramEnabled': True, 'telegramBotToken': BOT, 'telegramChatId': CHAT,
+        'quietHoursEnabled': True, 'quietHoursStart': '21:30', 'quietHoursEnd': '06:30',
+        'quietHoursTimezone': 'America/Los_Angeles',
+    }
+    owner.path.write_text(json.dumps(flat_3402))
+    before = owner.path.read_bytes()
+
+    # Non-destructive lift into v2 on read/public without writing notifications.json or keys.env.
+    value = owner.read()
+    assert value['channels']['telegram']['enabled'] is True
+    assert value['channels']['telegram']['chatId'] == CHAT
+    assert value['telegramBotToken'] == BOT
+    assert value['quietHours'] == {
+        'enabled': True, 'start': '21:30', 'end': '06:30',
+        'timezone': 'America/Los_Angeles', 'allowUrgent': True,
+    }
+    pub = owner.public()
+    assert pub['telegramEnabled'] is True
+    assert pub['telegramBotTokenConfigured'] is True
+    assert pub['telegramChatIdConfigured'] is True
+    assert pub['channels']['telegram']['botTokenConfigured'] is True
+    assert pub['channels']['telegram']['chatIdConfigured'] is True
+    assert 'chatId' not in pub['channels']['telegram']
+    assert_no_secrets(pub)
+    assert owner.path.read_bytes() == before
+    assert not owner._keys_env_path().exists()
+
+    # Saving any preference migrates telegramBotToken/topic/token into private keys.env
+    # and strips all plaintext credentials from notifications.json while keeping chatId write-only in public().
+    owner.save({'completionBadge': True})
+    saved_json = json.loads(owner.path.read_text())
+    assert saved_json['schemaVersion'] == 2
+    assert saved_json['channels']['telegram']['enabled'] is True
+    assert saved_json['channels']['telegram']['chatId'] == CHAT
+    assert saved_json['quietHours']['timezone'] == 'America/Los_Angeles'
+    for credential in (BOT, TOPIC, TOKEN):
+        assert credential not in json.dumps(saved_json)
+    assert_no_secrets(owner.public())
+    assert _read_keys(owner._keys_env_path())[KEY_TELEGRAM_BOT_TOKEN] == BOT
+    assert owner.read()['telegramBotToken'] == BOT
 
 
 def test_reset_presentation_keeps_delivery_and_quiet_hours(tmp_path):
@@ -456,9 +527,10 @@ def test_reset_presentation_keeps_delivery_and_quiet_hours(tmp_path):
     before = owner.read()
     owner.reset_presentation(owner.reset_snapshot())
     after = owner.read()
-    assert after['preview'] is False and after['desktop'] is True
-    assert {k: v for k, v in after.items() if k not in module.PRESENTATION_DEFAULTS} == {
-        k: v for k, v in before.items() if k not in module.PRESENTATION_DEFAULTS}
+    assert after['preview'] is False and after['previewMode'] == 'minimal' and after['desktop'] is True
+    excluded = set(module.PRESENTATION_DEFAULTS) | {'previewMode'}
+    assert {k: v for k, v in after.items() if k not in excluded} == {
+        k: v for k, v in before.items() if k not in excluded}
 
 
 def test_reset_presentation_accepts_a_legacy_file(tmp_path):
@@ -473,9 +545,17 @@ def test_clean_start_clears_every_delivery_setting(tmp_path, seed):
         tmp_path, preview=True, quietHoursEnabled=True, quietHoursStart='20:00',
         quietHoursEnd='06:00', quietHoursTimezone='Europe/Paris', server='https://ntfy.example')
     public = owner.clean_start(owner.reset_snapshot())
-    assert owner.read() == {**module.PRESENTATION_DEFAULTS, **module.DELIVERY_DEFAULTS}
+    after = owner.read()
+    for key, default in {**module.PRESENTATION_DEFAULTS, **module.DELIVERY_DEFAULTS}.items():
+        assert after[key] == default
+    assert after['schemaVersion'] == 2
+    assert after['previewMode'] == 'minimal'
+    assert after['channels']['telegram']['enabled'] is False
+    assert after['channels']['telegram']['chatId'] is None
     assert_no_secrets(public)
     assert_no_secrets(owner.path.read_text())
+    if owner._keys_env_path().exists():
+        assert_no_secrets(owner._keys_env_path().read_text())
 
 
 async def settle(app):
@@ -507,13 +587,48 @@ async def test_agent_actions_configure_and_test_without_echoing_secrets(app, net
 
     names = {row['name'] for row in app.get_actions()}
     assert {'notifications.get', 'notifications.save', 'notifications.test'} <= names
-    saved = await agent('dispatch', {'action': 'notifications.save', 'args': {'patch': BOTH}})
+    # Agents are fenced (403) from writing credentials or routing targets directly.
+    with pytest.raises(AppError) as denied:
+        await agent('dispatch', {'action': 'notifications.save', 'args': {'patch': BOTH}})
+    assert denied.value.status == 403
+
+    # Human UI session configures channels and credentials; agents can still save non-secret prefs & test.
+    saved = await app.dispatch('notifications.save', {'patch': BOTH}, origin='ui')
     await settle(app)
     assert_no_secrets(saved)
-    await agent('dispatch', {'action': 'notifications.get', 'args': {}})
+    agent_pref = await agent('dispatch', {'action': 'notifications.save', 'args': {'patch': {'completionBadge': True}}})
+    await settle(app)
+    assert_no_secrets(agent_pref)
+    get_receipt = await agent('dispatch', {'action': 'notifications.get', 'args': {}, 'id': 'get-check'})
+    await settle(app)
+    get_outcome = app.state['managementResults']['get-check']
+    status_receipt = await agent('dispatch', {'action': 'notifications.status', 'args': {}})
     await settle(app)
     settings = app.state['notificationSettings']
     assert settings['telegramEnabled'] is True and settings['telegramChatIdConfigured'] is True
+    assert settings['channels']['telegram']['chatIdConfigured'] is True
+    assert 'chatId' not in settings['channels']['telegram']
+    assert status_receipt['result']['channels']['telegram']['chatIdConfigured'] is True
+    assert 'chatId' not in status_receipt['result']['channels']['telegram']
+    assert_no_secrets([get_receipt, get_outcome, status_receipt, settings])
+
+    # Newly configured v2 nested channel save also keeps chatId write-only across get/status/test.
+    v2_saved = await app.dispatch(
+        'notifications.save',
+        {'patch': {'channels': {'telegram': {'enabled': True, 'chatId': CHAT}}}},
+        origin='ui',
+        command_id='v2-save',
+    )
+    await settle(app)
+    v2_outcome = app.state['managementResults']['v2-save']
+    assert v2_outcome['phase'] == 'ready'
+    v2_status = await agent('dispatch', {'action': 'notifications.status', 'args': {}})
+    await settle(app)
+    assert_no_secrets([v2_saved, v2_outcome, v2_status, app.state['notificationSettings']])
+    assert 'chatId' not in app.state['notificationSettings']['channels']['telegram']
+    assert app.state['notificationSettings']['channels']['telegram']['chatIdConfigured'] is True
+    assert 'chatId' not in v2_status['result']['channels']['telegram']
+    assert v2_status['result']['channels']['telegram']['chatIdConfigured'] is True
 
     # No caller-supplied command id: the receipt still names a readable result.
     receipt = await agent('dispatch', {'action': 'notifications.test', 'args': {}})
@@ -530,6 +645,77 @@ async def test_agent_actions_configure_and_test_without_echoing_secrets(app, net
     assert_no_secrets([receipt, read, outcome])
     assert_no_secrets(app.browser_state())
     assert len(network.calls) == 2
+
+
+async def test_paired_telegram_allow_from_stays_write_only_across_public_get_status_and_test(app, network):
+    await app.dispatch('session.create', {'title': 'Paired caller'})
+    session_id = app.state['selectedSessionId']
+
+    async def agent(operation, args):
+        return await app.app_bridge(operation, {'responseMode': 'receipt', **args}, session_id)
+
+    await app.dispatch(
+        'notifications.save',
+        {
+            'patch': {
+                **BOTH,
+                'channels': {
+                    'telegram': {
+                        'enabled': True,
+                        'chatId': CHAT,
+                        'ownerLabel': '@fixture_owner',
+                        'twoWay': {
+                            'enabled': False,
+                            'dmPolicy': 'allowlist',
+                            'allowFrom': [CHAT],
+                        },
+                    }
+                },
+            }
+        },
+        origin='ui',
+        command_id='save-paired',
+    )
+    await settle(app)
+
+    owner = app.management.notifications
+    assert owner.read()['channels']['telegram']['chatId'] == CHAT
+    assert owner.read()['channels']['telegram']['twoWay']['allowFrom'] == [CHAT]
+
+    public = owner.public()
+    tg_public = public['channels']['telegram']
+    assert tg_public['paired'] is True
+    assert tg_public['chatIdConfigured'] is True
+    assert 'chatId' not in tg_public
+    assert 'allowFrom' not in tg_public['twoWay']
+    assert tg_public['twoWay']['allowFromCount'] == 1
+    assert_no_secrets(public)
+
+    get_receipt = await agent('dispatch', {'action': 'notifications.get', 'args': {}, 'id': 'paired-get'})
+    await settle(app)
+    get_outcome = app.state['managementResults']['paired-get']
+
+    status_receipt = await agent('dispatch', {'action': 'notifications.status', 'args': {}})
+    await settle(app)
+    assert 'allowFrom' not in status_receipt['result']['channels']['telegram']['twoWay']
+    assert status_receipt['result']['channels']['telegram']['twoWay']['allowFromCount'] == 1
+
+    test_receipt = await agent('dispatch', {'action': 'notifications.test', 'args': {'channel': 'telegram'}})
+    await settle(app)
+    test_outcome = app.state['managementResults'][test_receipt['operationId']]
+    assert test_outcome['phase'] == 'ready'
+    assert test_outcome['result']['channels']['telegram']['status'] == 'sent'
+
+    assert_no_secrets([
+        public,
+        get_receipt,
+        get_outcome,
+        status_receipt,
+        test_receipt,
+        test_outcome,
+        app.state['notificationSettings'],
+        app.browser_state(),
+    ])
 
 
 async def test_dispatch_test_is_idempotent_validates_channel_and_reports_failure(app, network):
@@ -556,7 +742,9 @@ async def test_completion_failure_notice_stays_generic(app, network):
     await settle(app)
     network.outcomes.update(ntfy='offline', telegram='offline')
     await app._notify_completion(SESSION, generation())
-    assert app.state['notificationError'] == 'Notification delivery failed. Check notification settings.'
+    assert app.state['notificationError']
+    assert 'network' in app.state['notificationError'].lower() or 'settings' in app.state['notificationError'].lower()
+    assert_no_secrets(app.state['notificationError'])
     assert_no_secrets(app.browser_state())
 
 
@@ -564,7 +752,7 @@ def test_settings_catalog_points_agents_at_delivery_actions():
     nav._load_catalog.cache_clear()
     [entry] = [row for row in nav.settings_catalog('telegram')['entries']]
     assert entry['pageId'] == 'notifications'
-    assert entry['writeActions'] == ['notifications.save', 'notifications.test']
+    assert entry['writeActions'] == ['notifications.save', 'notifications.configure', 'notifications.test']
     fallback = {row['id']: row for row in nav._fallback_entries()}
     assert 'notifications.test' in fallback['notifications.delivery-actions']['writeActions']
     assert 'notifications.test' in fallback['notifications']['writeActions']

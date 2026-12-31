@@ -132,7 +132,7 @@ ACTION_DEFINITIONS = {
     "session.selection": ("Read current non-content selection metadata for your exact saved navigation command. Passive: does not select, read drafts/history, prepare a runtime or repeat the command. A selected host view is not proof of browser rendering.", schema({"commandId": string(200)}, ["commandId"])),
     "peer.preview": ("Inspect a receipt-bound source in a read-only Canvas preview without selecting or starting it.", schema({
         "proof": string(4096), "sourceSessionId": string(200)}, ["proof", "sourceSessionId"])),
-    "session.warm": ("Prepare a conversation in the background without sending input or requesting takeover", schema({"id": string(200)})),
+    "session.warm": ("Prepare a conversation in the background without sending input or requesting takeover. A Full-access agent may prepare another Full-access chat, except another manager's commissioned worker.", schema({"id": string(200)})),
     "runtime.retention.update": ("Set this host's idle worker count, lifetime, and optional warm RSS budget", schema({"patch": {
         "type": "object", "properties": {
             "max_warm_workers": {"type": "integer", "minimum": 0},
@@ -161,7 +161,7 @@ ACTION_DEFINITIONS = {
     "attachment.remove": ("Remove an attachment from a conversation draft", schema({"sessionId":{"type":["string","null"],"maxLength":200},"id":string(32)},["id"])),
     "conversation.delivery": ("Check a saved input's delivery without sending or starting work. Missing evidence remains uncertain.", schema({"sessionId": string(200), "inputId": string(200)}, ["sessionId", "inputId"])),
     "conversation.pause": ("Pause this exact active run at its native boundary. The request does not claim completion; repeat the same command ID to inspect its outcome without sending it again.", schema({"sessionId": {**string(200), "minLength": 1}, "generationId": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "generationId", "interruptionRevision"])),
-    "conversation.resume": ("Resume the exact saved pause in this conversation. Preserve its original turn and input; Cancel or changed ownership refuses admission. Repeat the same command ID to observe an uncertain request without replay.", schema({"sessionId": {**string(200), "minLength": 1}, "epoch": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "epoch", "interruptionRevision"])),
+    "conversation.resume": ("Resume the exact saved pause in this conversation. Preserve its original turn and input; Cancel or changed ownership refuses admission. A Full-access agent may resume another Full-access chat, except another manager's commissioned worker. Repeat the same command ID to observe an uncertain request without replay.", schema({"sessionId": {**string(200), "minLength": 1}, "epoch": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "epoch", "interruptionRevision"])),
     "conversation.retry": ("Explicitly resend an unconfirmed latest message, preserving its input identity and attachments. Unknown delivery requires confirmUncertain after the user accepts that prior effects might repeat. Never call as a passive check.", schema({"sessionId": string(200), "inputId": string(200), "confirmUncertain": {"type": "boolean"}}, ["sessionId", "inputId"])),
     "conversation.stop": ("Stop session execution. Optional expectedExecution fences the original Stop intent against newer input or another interruption.", schema({"sessionId": string(200), "expectedExecution": schema({
         "interruptionRevision": {"type": "integer", "minimum": 0},
@@ -228,8 +228,25 @@ ACTION_DEFINITIONS = {
     "sources.remove": ("Remove a scoped source override",schema({"kind":{"enum":["module","bundle"]},"name":string(200),"scope":{"enum":["global","project","local"]}},["kind","name"])),
     "history.importFile": ("Import a transcript as an independent conversation",schema({"content":string(1000000),"format":{"enum":["json","jsonl"]},"title":string(200),"bundle":string(2000)},["content","format"])),
     "notifications.get": ("Inspect notification delivery preferences",schema()),
-    "notifications.save": ("Configure browser, ntfy and outbound-only Telegram notifications. patch keys: desktop, preview, completionBadge, needsInput, enabled, server, topic, token (ntfy); telegramEnabled, telegramBotToken, telegramChatId; quietHoursEnabled, quietHoursStart and quietHoursEnd (24-hour HH:MM), quietHoursTimezone (IANA name, or empty for the host's local time). topic, token, telegramBotToken and telegramChatId are write-only: omit to keep, send empty text to clear a turned-off channel.",schema({"patch":{"type":"object"}})),
-    "notifications.test": ("Send a test message now to the turned-on phone channels, or to one named channel that is set up. Sends even during quiet hours. Read the per-channel result at /managementResults/<operationId>; it never includes credentials.",schema({"channel":{"enum":["all","ntfy","telegram"],"default":"all"}},[])),
+    "notifications.status": ("Inspect notification delivery preferences, channel status, quiet hours, and Telegram pairing status",schema()),
+    "notifications.save": ("Configure Amplifier browser, ntfy, and Telegram notification preferences",schema({"patch":{"type":"object"}})),
+    "notifications.configure": ("Configure Amplifier notification preferences, triggers, quiet hours, and channel toggles. Credentials (botToken, token, topic) must be saved via POST /api/notifications/credentials; routing targets and two-way settings require a human UI session.",schema({
+        "patch":{"type":"object"},
+        "desktop":{"type":"boolean"},
+        "needsInput":{"type":"boolean"},
+        "completionBadge":{"type":"boolean"},
+        "preview":{"type":"boolean"},
+        "previewMode":{"enum":["minimal","summary"]},
+        "quietHours":{"type":"object"},
+        "channels":{"type":"object"},
+        "enabled":{"type":"boolean"},
+        "server":string(4000),
+    },[])),
+    "notifications.test": ("Send a test notification to turned-on channels or one named configured channel (bypasses quiet hours). Read per-channel results in the return payload or at /managementResults/<operationId>; it never includes credentials.",schema({"channel":{"enum":["all","ntfy","telegram"],"default":"all"}},[])),
+    "notifications.telegram.pairStart": ("Start 2-stroke Telegram owner pairing; returns a deep link and inline SVG QR code",schema()),
+    "notifications.telegram.pairPoll": ("Poll once for a matching /start <nonce> message from the Telegram owner",schema()),
+    "notifications.telegram.pairCancel": ("Cancel an active Telegram owner pairing session",schema()),
+    "notifications.telegram.approvePairing": ("Approve or reject a pending two-way Telegram DM pairing code (chat access only, never tool approvals)",schema({"code":{**string(32),"minLength":1},"approve":{"type":"boolean"}},["code","approve"])),
     "permissions.get": ("Inspect scoped write settings. scope=session requires sessionId and returns this chat’s overrides, inherited workspace defaults and a revision for save/reset; this is saved policy, not mounted access.",schema({"sessionId":string(200),"scope":{"enum":["global","project","local","session"]}},[])),
     "permissions.save": ("Save scoped write settings. scope=session changes only this chat and requires sessionId plus expectedRevision from permissions.get. Agents require file_access authority at the selected scope.",schema({"sessionId":string(200),"scope":{"enum":["global","project","local","session"]},"expectedRevision":string(64),"allowed":{"type":"array","maxItems":256,"items":string(4000)},"denied":{"type":"array","maxItems":256,"items":string(4000)}},["allowed","denied"])),
     "permissions.reset": ("Return this chat’s write overrides to workspace defaults. Removes only session allowed/denied write overrides, preserving read policy and shared settings. May widen access; agents need file_access/session authority. Preview with permissions.get first.",schema({"sessionId":string(200),"scope":{"enum":["session"]},"expectedRevision":string(64)},["sessionId","scope","expectedRevision"])),
@@ -493,6 +510,8 @@ for _access, _actions in {
         "setupProxy.status",
         "computers.handoff.status",
         "secrets.status",
+        "notifications.get",
+        "notifications.status",
         "settings.connection.services",
         "session.inspect", "session.titlePreview", "session.history", "session.deletePreview", "session.export",
         "session.exportDeliver", "session.sharePreview", "session.shareRead", "session.shareList",
@@ -519,6 +538,13 @@ for _access, _actions in {
         "computers.handoff.request",
         "secrets.request",
         "secrets.revoke",
+        "notifications.save",
+        "notifications.configure",
+        "notifications.test",
+        "notifications.telegram.pairStart",
+        "notifications.telegram.pairPoll",
+        "notifications.telegram.pairCancel",
+        "notifications.telegram.approvePairing",
         *configuration_recovery_definitions(schema, string),
         *patch_placement_definitions(schema, string),
         "worktree.create", "worktree.attach", "worktree.handoff",
@@ -649,6 +675,9 @@ class AppService:
         self.ink_overlay = InkOverlayManager(self)
         self.update_manager = None
         self.management = None
+        self._telegram_poller_task = None
+        self._telegram_pairing_expiry_task = None
+        self._telegram_pairing_expiry_at = None
         self.smart_tools = None
         self.computers = Computers(self)
         self._deep_verification_grants: set[str] = set()
@@ -2621,6 +2650,30 @@ class AppService:
             command_id = command_id or str(uuid.uuid4())
         if action not in ACTION_DEFINITIONS:
             raise AppError("Unknown action: " + action, 404)
+        if action.startswith("notifications.") and origin not in {"ui", "user"}:
+            from .notifications import (
+                HUMAN_ONLY_NOTIFICATION_ACTIONS,
+                contains_routing_fields,
+                contains_secret_fields,
+            )
+            if action in HUMAN_ONLY_NOTIFICATION_ACTIONS:
+                raise AppError(
+                    "Telegram pairing and authorization actions require a human UI session.",
+                    403,
+                )
+            if action in {"notifications.save", "notifications.configure"}:
+                if contains_secret_fields(args):
+                    raise AppError(
+                        "Notification credentials (botToken, token, topic) cannot be set by an agent. "
+                        "Update them in Amplifier notification settings.",
+                        403,
+                    )
+                if contains_routing_fields(args):
+                    raise AppError(
+                        "Notification routing targets (ntfy server, Telegram chatId, two-way settings) "
+                        "require a human UI session.",
+                        403,
+                    )
         try:
             validate(args, ACTION_DEFINITIONS[action][1])
             if action == "canvas.view":
@@ -4395,6 +4448,25 @@ class AppService:
                 draft[:]=[row for row in draft if row['id']!=args['id']]
             elif action.startswith('question.'):
                 diagnostic_result = self.questions.dispatch(action, args, origin, client_id, pending)
+                if (
+                    action == 'question.create'
+                    and isinstance(diagnostic_result, dict)
+                    and diagnostic_result.get('required') is True
+                    and self.management is not None
+                ):
+                    q_session = self._session(diagnostic_result['sessionId'], hydrate=False)
+                    if q_session.get('sessionKind', 'root') not in {'internal', 'worker'} and not q_session.get('parentSessionId'):
+                        from .notifications import NotificationEvent
+                        pending.append((
+                            self._notify_event,
+                            (NotificationEvent(
+                                kind='needs_input',
+                                event_id=f"question:{diagnostic_result['id']}",
+                                session_id=q_session['id'],
+                                title=q_session.get('title') or 'Amplifier',
+                                urgent=True,
+                            ),),
+                        ))
             elif action == 'requestedReturn.cancel':
                 cancelled_by = 'human' if origin in {'ui', 'user'} else 'agent'
                 diagnostic_result = self.external_returns.cancel_by_host(
@@ -4937,6 +5009,30 @@ class AppService:
                     raise AppError(message, status) from None
             elif action.startswith(("bundle.","bundles.","configuration.","runtime.","permissions.","history.","maintenance.","notifications.","providers.","routing.","modules.","sources.","locations.")) or action in {'context.recovery.request', 'context.recovery.status'}:
                 if not self.management: raise AppError("Management service is unavailable.")
+                if action.startswith('notifications.') and origin not in {'ui', 'user'}:
+                    from .notifications import (
+                        HUMAN_ONLY_NOTIFICATION_ACTIONS,
+                        contains_routing_fields,
+                        contains_secret_fields,
+                    )
+                    if action in HUMAN_ONLY_NOTIFICATION_ACTIONS:
+                        raise AppError(
+                            "Telegram pairing and authorization actions require a human UI session.",
+                            403,
+                        )
+                    if action in {'notifications.save', 'notifications.configure'}:
+                        if contains_secret_fields(args):
+                            raise AppError(
+                                "Notification credentials (botToken, token, topic) cannot be set by an agent. "
+                                "Update them in Amplifier notification settings.",
+                                403,
+                            )
+                        if contains_routing_fields(args):
+                            raise AppError(
+                                "Notification routing targets (ntfy server, Telegram chatId, two-way settings) "
+                                "require a human UI session.",
+                                403,
+                            )
                 if action in {'context.recovery.request', 'context.recovery.status'}:
                     managed_action = 'runtime.control'
                     managed_args = {'sessionId': args['sessionId'], 'operation': action,
@@ -4962,7 +5058,7 @@ class AppService:
                 elif preparing_status:
                     # Host-only provenance; never accept it from request arguments.
                     values += ({'prepareRecoveryStatus': True},)
-                elif managed_action == 'history.cleanup':
+                elif managed_action == 'history.cleanup' or managed_action.startswith('notifications.'):
                     values += ({'origin': origin, 'callerSessionId': caller_session_id},)
                 elif managed_action == 'maintenance.reset' and set(managed_args.get('parts', [])) & {'preferences', 'cleanStart'}:
                     values += ({'origin': origin, 'callerSessionId': caller_session_id,
@@ -5384,7 +5480,45 @@ class AppService:
                             saved = {key: value for key, value in result.items() if key != "state"}
                             self.db.execute("UPDATE commands SET receipt=? WHERE id=?", (json.dumps(saved), command_id))
                             self.db.commit()
-            elif self.management is not None and fn == self.management.command and len(values) > 4 and (values[4] or {}).get('continuation'):
+            elif self.management is not None and fn == getattr(self.management, 'command', None) and action in {
+                'notifications.status',
+                'notifications.configure',
+                'notifications.test',
+                'notifications.telegram.pairStart',
+                'notifications.telegram.pairPoll',
+                'notifications.telegram.pairCancel',
+                'notifications.telegram.approvePairing',
+            }:
+                try:
+                    performed = await self.management.perform(
+                        values[0],
+                        values[1],
+                        command_id=values[2],
+                        source=values[4] if len(values) > 4 else None,
+                    )
+                except AppError as exc:
+                    if action == 'notifications.test' and command_id:
+                        async with self.lock:
+                            self.management._record_completion(command_id, 'error', str(exc))
+                            self._publish_changes(globals={'managementResults'})
+                    raise
+                except ValueError as exc:
+                    if action == 'notifications.test' and command_id:
+                        async with self.lock:
+                            self.management._record_completion(command_id, 'error', str(exc))
+                            self._publish_changes(globals={'managementResults'})
+                    raise AppError(str(exc), 400) from None
+                result['result'] = performed
+                async with self.lock:
+                    if action == 'notifications.test' and command_id:
+                        self.management._record_completion(command_id, 'ready', None, result=performed)
+                        self._publish_changes(globals={'managementResults'})
+                    receipt['result'] = performed
+                    receipt['revision'] = self.state['revision']
+                    if command_id:
+                        self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(receipt), command_id))
+                        self.db.commit()
+            elif self.management is not None and fn == getattr(self.management, 'command', None) and len(values) > 4 and (values[4] or {}).get('continuation'):
                 # The own-task boundary must be installed before its tool reply
                 # can permit another native goal turn. No work is retired here.
                 await fn(*values)
@@ -6893,6 +7027,24 @@ class AppService:
                             session['_lastPromptUsage'] = {'startedAt': failed_at}
                             session['lastRequestContext'] = None
                             session.pop('nextMessageImpact', None)
+                    if (
+                        self.management
+                        and not scheduled_generation
+                        and not payload.get('replay')
+                        and not payload.get('historical')
+                        and session.get('sessionKind', 'root') not in {'internal', 'worker'}
+                        and not session.get('parentSessionId')
+                    ):
+                        from .notifications import NotificationEvent
+                        fail_id = payload.get('generation_id') or str(event.get('at') or '')
+                        if fail_id:
+                            self._task(self._notify_event(NotificationEvent(
+                                kind='failed',
+                                event_id=f"failed:{fail_id}",
+                                session_id=session['id'],
+                                title=session.get('title') or 'Amplifier',
+                                urgent=True,
+                            )))
                 if root_generation and current_generation and payload.get("event") == "generation.finished":
                     suspended = session.get('executionSuspension') or {}
                     if (not payload.get('active_job_ids') and suspended.get('generationId') == payload.get('generation_id')
@@ -6907,7 +7059,14 @@ class AppService:
                     if not scheduled_generation:
                         from .attention import completed
                         completed(session,event)
-                    if self.management and not scheduled_generation:
+                    if (
+                        self.management
+                        and not scheduled_generation
+                        and not payload.get('replay')
+                        and not payload.get('historical')
+                        and session.get('sessionKind', 'root') not in {'internal', 'worker'}
+                        and not session.get('parentSessionId')
+                    ):
                         from .cold_display import cold_snapshot
                         self._task(self._notify_completion(cold_snapshot(session),copy.deepcopy(payload)))
                     pending = payload.get("active_job_ids", [])
@@ -6985,12 +7144,34 @@ class AppService:
                 from .input_status import human_wait
                 human_wait(session, payload)
                 self._activity(session, "approval", "Waiting for your approval")
+                requires_human = (
+                    not self.access_mode.full(session)
+                    or bool(approval.get('requiresHuman'))
+                    or bool(approval.get('deliveryError'))
+                )
                 if self.access_mode.full(session):
                     if approval.get('requiresHuman') or approval.get('deliveryError'):
                         self.ink_overlay.notify_approval(session["id"])
                     self._task(self.access_mode.settle(session["id"]))
                 else:
                     self.ink_overlay.notify_approval(session["id"])
+                if (
+                    requires_human
+                    and self.management
+                    and not payload.get('replay')
+                    and not payload.get('historical')
+                    and payload.get('sessionId', session['id']) == session['id']
+                    and session.get('sessionKind', 'root') not in {'internal', 'worker'}
+                    and not session.get('parentSessionId')
+                ):
+                    from .notifications import NotificationEvent
+                    self._task(self._notify_event(NotificationEvent(
+                        kind='needs_input',
+                        event_id=f"approval:{approval['id']}",
+                        session_id=session['id'],
+                        title=session.get('title') or 'Amplifier',
+                        urgent=True,
+                    )))
             elif kind == "approval.resolved":
                 resolved_id = payload.get("id")
                 if isinstance(resolved_id, str) and resolved_id.startswith(("provider-handoff:", "setup-proxy:", "browser-handoff:")):
@@ -7280,13 +7461,151 @@ class AppService:
             if claimed or previous!=bool(session.get('configurationPending')):self._publish_progress(session_ids={identity}, record_only=True)
         if claimed:await self._refresh_claimed_configuration(*claimed)
 
-    async def _notify_completion(self,session,generation):
+    def _cancel_telegram_pairing_expiry_task(self):
+        task = self._telegram_pairing_expiry_task
+        self._telegram_pairing_expiry_task = None
+        self._telegram_pairing_expiry_at = None
+        if task is not None and not task.done() and task is not asyncio.current_task():
+            task.cancel()
+
+    def _schedule_telegram_pairing_expiry(self, expires_at):
+        if self._close_started or not self.management or expires_at is None:
+            self._cancel_telegram_pairing_expiry_task()
+            return
+        current = self._telegram_pairing_expiry_task
+        if (
+            current is not None
+            and not current.done()
+            and self._telegram_pairing_expiry_at == expires_at
+        ):
+            return
+        self._cancel_telegram_pairing_expiry_task()
         try:
-            await self.management.notifications.send(session,generation)
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        notifications = self.management.notifications
+        self._telegram_pairing_expiry_at = expires_at
+
+        async def _wait_and_reconcile():
+            try:
+                while not self._close_started:
+                    remaining = float(expires_at) - float(notifications._clock())
+                    if remaining <= 0:
+                        break
+                    await asyncio.sleep(remaining)
+                if not self._close_started:
+                    self.reconcile_notification_poller()
+            except asyncio.CancelledError:
+                raise
+            finally:
+                if self._telegram_pairing_expiry_task is asyncio.current_task():
+                    self._telegram_pairing_expiry_task = None
+                    self._telegram_pairing_expiry_at = None
+
+        self._telegram_pairing_expiry_task = asyncio.create_task(_wait_and_reconcile())
+
+    def reconcile_notification_poller(self):
+        """Start or stop the background Telegram two-way long-poll task per current config."""
+        if self._close_started or not self.management:
+            return
+        notifications = self.management.notifications
+        should_run = notifications.should_run_two_way_poller()
+        current = self._telegram_poller_task
+        if should_run:
+            self._cancel_telegram_pairing_expiry_task()
+            if current is None or current.done():
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    return
+                self._telegram_poller_task = asyncio.create_task(
+                    notifications.run_two_way_poller(self)
+                )
+        else:
+            if current is not None:
+                if not current.done():
+                    current.cancel()
+                self._telegram_poller_task = None
+            expires_at = notifications.setup_pairing_expires_at()
+            if expires_at is not None and notifications.is_two_way_configured():
+                self._schedule_telegram_pairing_expiry(expires_at)
+            else:
+                self._cancel_telegram_pairing_expiry_task()
+
+    async def stop_notification_poller(self):
+        """Cleanly cancel and await the Telegram two-way long-poll and pairing-expiry tasks."""
+        expiry_task = self._telegram_pairing_expiry_task
+        self._telegram_pairing_expiry_task = None
+        self._telegram_pairing_expiry_at = None
+        if (
+            expiry_task is not None
+            and not expiry_task.done()
+            and expiry_task is not asyncio.current_task()
+        ):
+            expiry_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await expiry_task
+        task = self._telegram_poller_task
+        self._telegram_poller_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+
+    async def _notify_event(self, event):
+        if not self.management:
+            return
+        notifications = getattr(self.management, 'notifications', None)
+        dispatch_fn = getattr(notifications, 'dispatch', None)
+        if not callable(dispatch_fn):
+            return
+        try:
+            results = await dispatch_fn(event)
         except Exception:
             async with self.lock:
-                self.state['notificationError']='Notification delivery failed. Check notification settings.'
+                self.state['notificationError'] = 'Notification delivery failed. Check notification settings in Amplifier.'
                 self._publish_changes(globals={'notificationError'})
+            return
+        if not results:
+            return
+        errors = [r for r in results if r.status == 'error']
+        sent = [r for r in results if r.status == 'sent']
+        async with self.lock:
+            self.state['notificationSettings'] = notifications.public()
+            changed = {'notificationSettings'}
+            if errors:
+                self.state['notificationError'] = errors[0].detail or 'Notification delivery failed. Check notification settings in Amplifier.'
+                changed.add('notificationError')
+            elif sent and self.state.get('notificationError'):
+                self.state['notificationError'] = None
+                changed.add('notificationError')
+            self._publish_changes(globals=changed)
+
+    async def _notify_completion(self,session,generation):
+        if not self.management:
+            return
+        notifications = getattr(self.management, 'notifications', None)
+        if not callable(getattr(notifications, 'dispatch', None)):
+            try:
+                await notifications.send(session, generation)
+            except Exception:
+                async with self.lock:
+                    self.state['notificationError'] = 'Notification delivery failed. Check notification settings in Amplifier.'
+                    self._publish_changes(globals={'notificationError'})
+            return
+        identity = generation.get('generation_id') if isinstance(generation, dict) else None
+        if not identity:
+            return
+        from .notifications import NotificationEvent
+        event = NotificationEvent(
+            kind='completed',
+            event_id=str(identity),
+            session_id=session.get('id') if isinstance(session, dict) else None,
+            title=(session.get('title') if isinstance(session, dict) else None) or 'Amplifier',
+            summary=generation.get('text') if isinstance(generation, dict) else None,
+        )
+        await self._notify_event(event)
 
     def state_resource(self, identity):
         from .state_storage import resource
@@ -7983,6 +8302,7 @@ class AppService:
         self._close_started = True
         self._deep_verification_grants.clear()
         self.begin_shutdown()
+        await self.stop_notification_poller()
         await self.prompt_suggestions.close()
         await self.external_returns.close()
         await self.external_conversations.close()

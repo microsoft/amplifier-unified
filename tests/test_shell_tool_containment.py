@@ -59,6 +59,9 @@ def clean_imports(monkeypatch):
     monkeypatch.setattr(sys, "meta_path", [
         finder for finder in sys.meta_path
         if not getattr(finder, "_unified_shell_tool_containment", False)
+        # The host's environment scrub also wraps this module name; an earlier
+        # test in the same process may have installed it.
+        and not getattr(finder, "_unified_bash_env_scrub", False)
     ])
     try:
         yield

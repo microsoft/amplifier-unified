@@ -322,6 +322,10 @@ async def test_status_only_same_revision_stream_is_private_immutable_and_does_no
         from amplifier_web.auth import history_scope
         expected_original = copy.deepcopy(prior['one'])
         assert 'historyScope' not in expected_original['client']
+        # A bearer-token stream is not a browser, so it never receives the
+        # browser preferences that the in-process baseline carries.
+        assert expected_original['clientPreferences'] is not None
+        expected_original['clientPreferences'] = None
         expected_original['client']['historyScope'] = history_scope(
             app['session_secret'], app['control_token'], service.data_dir)
         assert original == expected_original

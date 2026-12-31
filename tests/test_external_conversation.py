@@ -46,6 +46,7 @@ async def test_host_transcript_identity_rename_pin_and_same_remote_resume_after_
         assert '_externalAgentSource' not in public
     assert app.directory.resolve(sid)['externalAgent']['id'] == 'fixture'
     assert view_path(app.data_dir, session).is_relative_to(app.data_dir / 'external-conversations')
+    assert not (app.data_dir / 'external-conversations').exists()
     assert not list((Path(app.default_workspace) / '.amplifier').glob('**/' + remote))
     await app.dispatch('session.rename', {'id': sid, 'title': 'External project chat'})
     await app.dispatch('session.pin', {'id': sid, 'pinned': True})
@@ -1055,3 +1056,140 @@ def test_request_error_info_preserves_env_secret_replacement_and_bounded_runtime
     elapsed = time.monotonic() - started
     assert bounded is not None and len(bounded) <= 300
     assert elapsed < 0.5
+
+
+async def test_external_view_persists_via_sqlite_payload_without_sidecar_and_reuses_cache(app_factory, tmp_path, monkeypatch):
+    from amplifier_web import cold_display, resource_files, state_records
+
+    app = app_factory()
+    session = await create(app, tmp_path)
+    sid = session['id']
+    await send(app, session, 'hello sqlite', 'ext-sqlite-1')
+
+    assert not (app.data_dir / 'external-conversations').exists()
+    cache_key = str(view_path(app.data_dir, session))
+    assert cache_key in app._view_cache
+    descriptor = next(row for row in state_records.load(app.db)['sessions'] if row['id'] == sid)
+    assert descriptor.get('$view') == 1 and isinstance(descriptor.get('$viewPayload'), dict)
+    saved_view = cold_display.load(app.db, descriptor['$viewPayload'])
+    assert [row['text'] for row in saved_view['messages']] == ['hello sqlite', 'Reply: hello sqlite']
+
+    # An unchanged save hits _view_cache, skips resource_files.put_prepared, and writes no sidecar.
+    put_calls = []
+    real_put_prepared = resource_files.put_prepared
+
+    def spy_put_prepared(db, prepared):
+        put_calls.append(prepared.digest)
+        return real_put_prepared(db, prepared)
+
+    monkeypatch.setattr(resource_files, 'put_prepared', spy_put_prepared)
+    app._save(session_ids={sid})
+    assert put_calls == []
+    descriptor_after = next(row for row in state_records.load(app.db)['sessions'] if row['id'] == sid)
+    assert descriptor_after['$viewPayload'] == descriptor['$viewPayload']
+    assert not (app.data_dir / 'external-conversations').exists()
+    await app.close()
+
+
+async def test_external_legacy_view_json_hydrates_read_only_and_promotes_to_sqlite_payload(app_factory, tmp_path):
+    import sqlite3
+    from amplifier_web import cold_display, state_records
+
+    app = app_factory()
+    session = await create(app, tmp_path)
+    sid = session['id']
+    await send(app, session, 'original sqlite turn', 'ext-legacy-1')
+
+    descriptor = next(row for row in state_records.load(app.db)['sessions'] if row['id'] == sid)
+    legacy_payload = cold_display.load(app.db, descriptor['$viewPayload'])
+    legacy_payload['messages'][0]['text'] = 'only in legacy view.json'
+    legacy_file = view_path(app.data_dir, session)
+    db_path = app.data_dir / 'app.sqlite3'
+    await app.close()
+
+    # Strip $viewPayload after close() so reopen truly exercises hydrate()'s legacy file branch.
+    legacy_file.parent.mkdir(parents=True, exist_ok=True)
+    legacy_text = json.dumps(legacy_payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+    legacy_file.write_text(legacy_text, encoding='utf-8')
+    with sqlite3.connect(db_path) as conn:
+        raw = conn.execute("SELECT value FROM state_records WHERE kind='session' AND id=?", (sid,)).fetchone()[0]
+        legacy_descriptor = {k: v for k, v in json.loads(raw).items() if k != '$viewPayload'}
+        conn.execute(
+            "UPDATE state_records SET value=? WHERE kind='session' AND id=?",
+            (json.dumps(legacy_descriptor), sid),
+        )
+        conn.commit()
+
+    reopened = app_factory()
+    reopened.server_config = {'externalAgents': [peer(tmp_path)]}
+    restored = reopened._session(sid)
+    assert [row['text'] for row in restored['messages']] == ['only in legacy view.json', 'Reply: original sqlite turn']
+
+    # Mutating and saving promotes the conversation to $viewPayload without touching the legacy view.json file.
+    await reopened.dispatch('session.rename', {'id': sid, 'title': 'Promoted external chat'})
+    promoted = next(row for row in state_records.load(reopened.db)['sessions'] if row['id'] == sid)
+    assert isinstance(promoted.get('$viewPayload'), dict)
+    assert cold_display.load(reopened.db, promoted['$viewPayload'])['title'] == 'Promoted external chat'
+    assert legacy_file.read_text(encoding='utf-8') == legacy_text
+    await reopened.close()
+
+
+async def test_hydrate_skips_view_path_when_view_payload_present(app_factory, tmp_path, monkeypatch):
+    from amplifier_web import resource_files, session_projection
+
+    app = app_factory()
+    payload = resource_files.put(app.db, {
+        'id': 'ext-1',
+        'workspace': str(tmp_path),
+        'messages': [{'id': 'm1', 'role': 'user', 'text': 'hi'}],
+        'externalAgent': {'id': 'fixture', 'label': 'Fixture'},
+    })
+    calls = []
+    real_view_path = session_projection.view_path
+
+    def spy_view_path(home, row):
+        calls.append(row['id'])
+        return real_view_path(home, row)
+
+    monkeypatch.setattr(session_projection, 'view_path', spy_view_path)
+
+    state = {'sessions': [{'id': 'ext-1', 'workspace': str(tmp_path), '$view': 1, '$viewPayload': payload}]}
+    session_projection.hydrate(app.data_dir, state, app.db)
+    assert calls == []
+    assert state['sessions'][0]['messages'][0]['text'] == 'hi'
+
+    # Legacy record without $viewPayload still resolves via view_path().
+    legacy = real_view_path(app.data_dir, {'id': 'ext-2', 'workspace': str(tmp_path), 'externalAgent': {'id': 'fixture'}})
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    legacy.write_text(json.dumps({
+        'id': 'ext-2',
+        'workspace': str(tmp_path),
+        'messages': [{'id': 'm2', 'role': 'user', 'text': 'legacy'}],
+        'externalAgent': {'id': 'fixture'},
+    }), encoding='utf-8')
+    legacy_state = {'sessions': [{
+        'id': 'ext-2',
+        'workspace': str(tmp_path),
+        'externalAgent': {'id': 'fixture'},
+        '$view': 1,
+    }]}
+    session_projection.hydrate(app.data_dir, legacy_state, app.db)
+    assert calls == ['ext-2']
+    assert legacy_state['sessions'][0]['messages'][0]['text'] == 'legacy'
+    await app.close()
+
+
+def test_persist_without_db_retains_external_view_json_fallback(tmp_path):
+    from amplifier_web import session_projection
+
+    session = {
+        'id': 'ext-no-db',
+        'workspace': str(tmp_path),
+        'messages': [{'id': 'm1', 'role': 'user', 'text': 'fallback'}],
+        'externalAgent': {'id': 'fixture', 'label': 'Fixture'},
+    }
+    cache = {}
+    session_projection.persist(tmp_path, {'sessions': [session]}, cache, db=None)
+    target = view_path(tmp_path, session)
+    assert target.is_file()
+    assert json.loads(target.read_text(encoding='utf-8'))['messages'][0]['text'] == 'fallback'
