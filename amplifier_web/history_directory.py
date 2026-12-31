@@ -981,6 +981,7 @@ class HistoryDirectory:
         if self._native_path:
             self.db.execute('DETACH DATABASE history_native')
         self.db.execute('ATTACH DATABASE ? AS history_native', (path,))
+        self.db.execute('PRAGMA history_native.mmap_size=536870912')
         if not self.snapshot and self._snapshot_pool_lock is not None:
             with self._snapshot_pool_lock:
                 self._native_path, self._native_namespace = path, catalog.namespace
@@ -1783,12 +1784,13 @@ class HistoryDirectory:
         try:
             db.execute('PRAGMA cache_size=-16000')
             db.execute('PRAGMA temp_store=MEMORY')
-            db.execute('PRAGMA mmap_size=134217728')
+            db.execute('PRAGMA mmap_size=536870912')
             if native_path:
                 db.execute(
                     'ATTACH DATABASE ? AS history_native',
                     (Path(native_path).resolve().as_uri() + '?mode=ro',),
                 )
+                db.execute('PRAGMA history_native.mmap_size=536870912')
             db.finish_statements()
         except BaseException:
             try:

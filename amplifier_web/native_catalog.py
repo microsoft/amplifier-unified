@@ -231,6 +231,7 @@ class NativeCatalog:
         db.execute('PRAGMA synchronous=NORMAL')
         db.execute('PRAGMA cache_size=-32000')
         db.execute('PRAGMA temp_store=MEMORY')
+        db.execute('PRAGMA mmap_size=536870912')
         db.create_function('native_match', 2, lambda value, pattern: fnmatch.fnmatchcase(value or '', pattern))
         return db
 

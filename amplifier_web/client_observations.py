@@ -28,6 +28,7 @@ MAX_SNAPSHOTS = 8  # Per collection: one busy resource cannot starve another.
 MAX_TRAVERSALS = 64  # Per collection, shared snapshots within a generation.
 RETRY_SECONDS = 30
 MAX_COMPLETED = 64  # Terminal-response retries, not retained catalogs.
+MAX_RESPONSE_CACHE = 64  # Bounded immutable single-page HTTP responses by semantic revision.
 CAPABILITIES = {
     'observations': {'version': 1, 'sessions': '/api/sessions?view=observation',
                      'attention': '/api/attention', 'activity': '/api/activity',
@@ -209,6 +210,7 @@ class Observations:
         self.snapshots = OrderedDict()
         self.leases = {}
         self.completed = OrderedDict()
+        self.response_cache = OrderedDict()
         self.directory_revision = None
         self.counts_revision = None
         self.ready_counts_cache = None
@@ -403,6 +405,7 @@ class Observations:
         self.snapshots.clear()
         self.leases.clear()
         self.completed.clear()
+        self.response_cache.clear()
 
     def snapshot(self, token, query):
         self.refresh()
@@ -614,13 +617,35 @@ class Observations:
         return self.finish(query, cursor, lease_id,
                            {'revision': snapshot['revision'], 'status': 'ready', 'nextCursor': None, **value})
 
-    def response(self, request, value, status=200):
-        value = {**value, 'hostIdentity': data_identity(self.service.data_dir), 'hostInstanceId': self.service.instance_id}
-        etag = '"' + hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() + '"'
+    def _encode_response(self, value):
+        enriched = {**value, 'hostIdentity': data_identity(self.service.data_dir), 'hostInstanceId': self.service.instance_id}
+        raw = json.dumps(enriched, sort_keys=True).encode('utf-8')
+        etag = '"' + hashlib.sha256(raw).hexdigest() + '"'
+        return etag, raw
+
+    @staticmethod
+    def _http_response(request, etag, raw, status=200):
         headers = {'ETag': etag, 'Cache-Control': 'private, no-cache', 'Vary': 'Authorization, Cookie, X-Amplifier-Client'}
         if etag in [part.strip() for part in request.headers.get('If-None-Match', '').split(',')]:
             return web.Response(status=304, headers=headers)
-        return web.json_response(value, headers=headers, status=status)
+        return web.Response(body=raw, headers={**headers, 'Content-Type': 'application/json; charset=utf-8'}, status=status)
+
+    def _can_cache_response(self):
+        directory = getattr(self.service, 'directory', None)
+        return directory is None or not directory.db.in_transaction
+
+    def _cache_key(self, collection, revision, scope_key):
+        return (collection, revision, self.saved_pins, data_identity(self.service.data_dir), self.service.instance_id, scope_key)
+
+    def _store_response_cache(self, key, etag, raw):
+        self.response_cache[key] = (etag, raw)
+        self.response_cache.move_to_end(key)
+        while len(self.response_cache) > MAX_RESPONSE_CACHE:
+            self.response_cache.popitem(last=False)
+
+    def response(self, request, value, status=200):
+        etag, raw = self._encode_response(value)
+        return self._http_response(request, etag, raw, status)
 
     def read_frame(self, project, *args):
         # Retain the old adapter's single-request scalar preparation at the
@@ -628,20 +653,76 @@ class Observations:
         directory = getattr(self.service, 'directory', None)
         return directory.read_frame(project, *args) if directory is not None else project(*args)
 
+    def _page_payload(self, collection, params):
+        query = self.query(params, collection)
+        if params.get('cursor') is None and self._can_cache_response():
+            self.refresh()
+            if self.leases or self.snapshots or self.completed:
+                self.reclaim()
+            revision = (self.directory_key(collection, self.directory_revision, chat_status=True)
+                        if query.get('chatStatus') else self.revision_for(collection))
+            saved_pins = self.saved_pins
+            scope_key = json.dumps(query, sort_keys=True, separators=(',', ':'))
+            cache_key = self._cache_key(collection, revision, scope_key)
+            cached = self.response_cache.get(cache_key)
+            if cached is not None:
+                self.response_cache.move_to_end(cache_key)
+                return cached[0], cached[1], 200
+            value = self.page(collection, params)
+            etag, raw = self._encode_response(value)
+            if (value.get('nextCursor') is None
+                    and value.get('revision') == revision
+                    and self._can_cache_response()
+                    and frozenset(self.service._state.get('pinnedSessionIds', ())) == saved_pins):
+                self._store_response_cache(cache_key, etag, raw)
+            return etag, raw, 200
+        etag, raw = self._encode_response(self.page(collection, params))
+        return etag, raw, 200
+
+    def _activity_payload(self, scope, cursor):
+        if scope not in {'roots', 'delegates', 'all'}:
+            raise AppError('Unsupported activity scope.')
+        if cursor is None and self._can_cache_response():
+            self.refresh()
+            if self.leases or self.snapshots or self.completed:
+                self.reclaim()
+            revision = self.revision_for('activity')
+            saved_pins = self.saved_pins
+            cache_key = self._cache_key('activity', revision, scope)
+            cached = self.response_cache.get(cache_key)
+            if cached is not None:
+                self.response_cache.move_to_end(cache_key)
+                return cached[0], cached[1], 200
+            value = self.activity(scope, cursor)
+            status = 202 if value['status'] == 'collecting' else 200
+            etag, raw = self._encode_response(value)
+            if (status == 200
+                    and value.get('nextCursor') is None
+                    and value.get('revision') == revision
+                    and self._can_cache_response()
+                    and frozenset(self.service._state.get('pinnedSessionIds', ())) == saved_pins):
+                self._store_response_cache(cache_key, etag, raw)
+            return etag, raw, status
+        value = self.activity(scope, cursor)
+        etag, raw = self._encode_response(value)
+        return etag, raw, 202 if value['status'] == 'collecting' else 200
+
     async def sessions(self, request):
         self.require_client()
-        return self.response(request, self.read_frame(self.page, 'sessions', request.query))
+        etag, raw, status = self.read_frame(self._page_payload, 'sessions', request.query)
+        return self._http_response(request, etag, raw, status)
 
     async def attention(self, request):
         self.require_client()
-        return self.response(request, self.read_frame(self.page, 'attention', request.query))
+        etag, raw, status = self.read_frame(self._page_payload, 'attention', request.query)
+        return self._http_response(request, etag, raw, status)
 
     async def summary(self, request):
         self.require_client()
         if set(request.query) - {'scope', 'clientId', 'cursor'} or any(len(request.query.getall(k)) != 1 for k in request.query):
             raise AppError('Unsupported activity parameter.')
-        value = self.read_frame(self.activity, request.query.get('scope', 'roots'), request.query.get('cursor'))
-        return self.response(request, value, 202 if value['status'] == 'collecting' else 200)
+        etag, raw, status = self.read_frame(self._activity_payload, request.query.get('scope', 'roots'), request.query.get('cursor'))
+        return self._http_response(request, etag, raw, status)
 
 
 def discovery(service):
