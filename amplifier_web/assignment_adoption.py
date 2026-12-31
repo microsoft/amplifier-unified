@@ -91,6 +91,7 @@ def inspect(app, source, target):
             AND json_extract(receipt,'$.delivery') IN ('queued','submitting','pending_steer') LIMIT 1""",
             (target['id'],)).fetchone():
         reason = 'This chat has queued input. Let it settle before changing responsibility.'
+    from .session_projection import compact_persisted_task
     token = fingerprint({
         'assignment': [assignment['id'], assignment['revision']],
         'target': target['id'], 'workspace': target['workspace'],
@@ -98,7 +99,7 @@ def inspect(app, source, target):
         'generation': active, 'human': (latest_human(target) or {}).get('id'),
         'stop': target.get('interruptionRevision', 0),
         'placement': [target.get('executionRevision'), target.get('workingDirectory')],
-        'task': target.get('task') or app.coordination.task(target['id']), 'reason': reason,
+        'task': compact_persisted_task(target.get('task') or app.coordination.task(target['id'])), 'reason': reason,
     })
     return {'sessionId': target['id'], 'title': target.get('title') or 'Untitled chat',
             'eligible': reason is None, 'reason': reason, 'revision': token,

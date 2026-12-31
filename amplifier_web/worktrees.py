@@ -278,8 +278,10 @@ class Worktrees:
                         detail = 'Recovery confirmed placement in the originally requested target folder.'
             except (OSError, ValueError, KeyError):
                 pass
-        return {**record, 'displayState': state, 'detail': detail,
-            'waitingFor': record.get('waitingFor', []) if record['phase'] == 'pending' else []}
+        from .session_projection import compact_worktree_handoff
+        projected = compact_worktree_handoff(record)
+        return {**projected, 'displayState': state, 'detail': detail,
+            'waitingFor': projected.get('waitingFor', []) if projected['phase'] == 'pending' else []}
 
     def receipts(self, sid):
         records = [json.loads(path.read_text()) for path in sorted(self.receipt_dir.glob('*.json'))]
@@ -700,7 +702,9 @@ class Worktrees:
                 if session.get('executionRevision', 0) != args['expectedExecutionRevision']: raise ValueError('The execution folder revision changed; inspect it again')
                 target = self.record(sid, args['id'])['path'] if args.get('id') else session['workspace']
                 target_binding = self.placement_binding(session, target, args.get('id'))
-            record = {'id': identity, 'sessionId': sid, 'signature': signature, 'revision': 1, 'phase': 'pending', 'executionHost': local_host_identity(), 'source': session.get('workingDirectory') or session['workspace'], 'target': target, 'historyHome': session['workspace'], 'executionRevision': session.get('executionRevision', 0), 'createdAt': time.time(), 'inputsReplayed': False, 'origin': origin, 'detail': 'Saving and releasing the old runtime before changing its execution folder.', 'preserved': {'messageIds': [m['id'] for m in session['messages']], 'taskId': session.get('task', {}).get('id') if session.get('task') else None}, 'reconciles': previous['id'] if previous else None, 'evidence': args.get('evidence')}
+            message_ids = [m['id'] for m in session['messages']]
+            preserved = {'messageCount': len(message_ids), 'messageDigest': digest(message_ids), 'taskId': session.get('task', {}).get('id') if session.get('task') else None}
+            record = {'id': identity, 'sessionId': sid, 'signature': signature, 'revision': 1, 'phase': 'pending', 'executionHost': local_host_identity(), 'source': session.get('workingDirectory') or session['workspace'], 'target': target, 'historyHome': session['workspace'], 'executionRevision': session.get('executionRevision', 0), 'createdAt': time.time(), 'inputsReplayed': False, 'origin': origin, 'detail': 'Saving and releasing the old runtime before changing its execution folder.', 'preserved': preserved, 'reconciles': previous['id'] if previous else None, 'evidence': args.get('evidence')}
             record['sourceBinding'] = self.placement_binding(session, record['source'], inherited=True)
             record['targetBinding'] = target_binding
             if previous:

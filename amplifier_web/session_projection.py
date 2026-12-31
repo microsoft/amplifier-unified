@@ -137,6 +137,115 @@ def compact_persisted_runtime_events(events: list) -> list:
     return [row for row in events if is_persisted_runtime_event(row)][-MAX_PERSISTED_RUNTIME_EVENTS:]
 
 
+PERSISTED_TASK_CHANGES_LIMIT = 64
+_PERSISTED_CHANGE_VALUE_KEYS = frozenset({'status', 'blockProvenance'})
+_DEPENDENCY_BLOCK_FIELD_KEYS = frozenset({'status', 'blockedReason', 'blockProvenance'})
+
+
+def compact_preserved(preserved):
+    """Replace unbounded ``preserved.messageIds`` lists with bounded count + digest provenance."""
+    if not isinstance(preserved, dict):
+        return preserved
+    message_ids = preserved.get('messageIds')
+    if not isinstance(message_ids, list):
+        return preserved
+    out = {k: v for k, v in preserved.items() if k != 'messageIds'}
+    out['messageCount'] = len(message_ids)
+    out['messageDigest'] = hashlib.sha256(json.dumps(message_ids, sort_keys=True).encode()).hexdigest()
+    return out
+
+
+def compact_worktree_handoff(receipt):
+    """Compact legacy ``preserved.messageIds`` inside one worktree handoff receipt."""
+    if not isinstance(receipt, dict):
+        return receipt
+    preserved = receipt.get('preserved')
+    if isinstance(preserved, dict) and isinstance(preserved.get('messageIds'), list):
+        return {**receipt, 'preserved': compact_preserved(preserved)}
+    return receipt
+
+
+def compact_worktree_inspection(inspection):
+    """Strip duplicated ``handoffs`` list from persisted ``worktreeInspection``."""
+    if not isinstance(inspection, dict) or 'handoffs' not in inspection:
+        return inspection
+    return {k: v for k, v in inspection.items() if k != 'handoffs'}
+
+
+def _slim_task_change(row):
+    if not isinstance(row, dict):
+        return row
+    fields = row.get('fields')
+    if not isinstance(fields, dict):
+        return row
+    slim_fields = {k: (v if k in _PERSISTED_CHANGE_VALUE_KEYS else True) for k, v in fields.items()}
+    return {**row, 'fields': slim_fields}
+
+
+def _dependency_block_suffix_start(changes: list) -> int:
+    """Earliest index of the trailing consecutive agent dependency-block transition chain."""
+    idx = len(changes)
+    while idx > 0:
+        row = changes[idx - 1]
+        if not isinstance(row, dict) or row.get('origin') != 'agent':
+            break
+        fields = row.get('fields')
+        if (not isinstance(fields, dict) or not fields
+                or set(fields) - _DEPENDENCY_BLOCK_FIELD_KEYS
+                or fields.get('status', 'blocked') != 'blocked'):
+            break
+        idx -= 1
+    return idx
+
+
+def _compact_task_changes(task: dict, out: dict) -> None:
+    changes = task.get('changes')
+    if not isinstance(changes, list):
+        if 'changes' in task:
+            out['changes'] = changes
+        return
+    prior_count = task.get('changeCount')
+    has_prior = type(prior_count) is int and prior_count >= 0
+    out['changeCount'] = max(prior_count, len(changes)) if has_prior else len(changes)
+    # Legacy blocked tasks without typed blockProvenance walk full change history in task_binding.
+    # Modern blocked tasks must retain the full trailing agent dependency-block suffix so
+    # WorkInvocation.dependency_binding() stays exact across >64 consecutive re-blocks.
+    if task.get('status') == 'blocked' and task.get('blockProvenance') is None:
+        start = 0
+    else:
+        start = max(0, len(changes) - PERSISTED_TASK_CHANGES_LIMIT)
+        if task.get('status') == 'blocked':
+            start = min(start, _dependency_block_suffix_start(changes))
+    out['changes'] = [_slim_task_change(row) for row in changes[start:]]
+
+
+def compact_persisted_task(task):
+    """Compact mirrored host ``task`` cache for persistence; canonical authority stays in control-state.json."""
+    if not isinstance(task, dict) or not task:
+        return task
+    out = {k: v for k, v in task.items() if k not in {'goalState', 'originalObjective', 'changes'}}
+    if isinstance(task.get('originalObjective'), str):
+        out['originalObjectiveAvailable'] = True
+    _compact_task_changes(task, out)
+    return out
+
+
+def compact_persisted_runtime_control(control):
+    """Compact persisted ``state_records(kind='runtime')`` payloads without mutating in-memory state."""
+    if not isinstance(control, dict):
+        return control
+    task_get = control.get('task.get')
+    if not isinstance(task_get, dict):
+        return control
+    tg = dict(task_get)
+    history = tg.pop('history', None)
+    if isinstance(history, list):
+        tg['historyCount'] = len(history)
+    if isinstance(tg.get('task'), dict):
+        tg['task'] = compact_persisted_task(tg['task'])
+    return {**control, 'task.get': tg}
+
+
 def _view_digest(text: str) -> bytes:
     return hashlib.blake2b(text.encode('utf-8'), digest_size=16).digest()
 
@@ -697,6 +806,12 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
                 value['runtimeEvents'] = persisted_events
             else:
                 value.pop('runtimeEvents', None)
+        if isinstance(value.get('worktreeHandoffs'), list):
+            value['worktreeHandoffs'] = [compact_worktree_handoff(row) for row in value['worktreeHandoffs']]
+        if isinstance(value.get('worktreeInspection'), dict):
+            value['worktreeInspection'] = compact_worktree_inspection(value['worktreeInspection'])
+        if isinstance(value.get('task'), dict):
+            value['task'] = compact_persisted_task(value['task'])
         # The compatible view and immutable resource represent the same value.
         # Encode once in the existing resource format, including exact Unicode.
         text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))

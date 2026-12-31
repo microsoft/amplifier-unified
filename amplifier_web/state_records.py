@@ -88,12 +88,14 @@ def checkpoint(db, state):
         WHERE state.value != excluded.value''', (json.dumps(base),))
     remaining = set(db.execute('SELECT kind,id FROM state_records'))
 
+    from .session_projection import compact_persisted_runtime_control
+
     def records():
         yield 'revision', '', state['revision']
         for row in state.get('sessions', []):
             yield 'session', row['id'], row
         for identity, value in state.get('runtimeControl', {}).items():
-            yield 'runtime', identity, value
+            yield 'runtime', identity, compact_persisted_runtime_control(value)
         for key, value in state.items():
             if key not in {'sessions', 'runtimeControl', 'revision'}:
                 yield 'global', key, {'present': True, 'value': value}
@@ -115,11 +117,12 @@ def save(db, state, references, session_ids, global_keys=()):
     after a clean shutdown. Unchanged runtime/configuration records stay put.
     """
     from .cold_display import saved
+    from .session_projection import compact_persisted_runtime_control
     values = [('revision', '', state['revision'])]
     controls = state.get('runtimeControl', {})
     for identity in session_ids:
         values.append(('session', identity, references.get(identity)))
-        values.append(('runtime', identity, saved(controls[identity]) if identity in controls else None))
+        values.append(('runtime', identity, compact_persisted_runtime_control(saved(controls[identity])) if identity in controls else None))
     for key in global_keys:
         if key in {'sessions', 'runtimeControl', 'revision'}:
             raise ValueError('Global records cannot replace scoped session authority.')
