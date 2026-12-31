@@ -1008,6 +1008,7 @@ async def test_provider_count_diagnostics_reach_real_context_intelligence_captur
         assert decisions[3] == {
             'estimated_input_tokens': 123 + 4096,
             'input_limit_tokens': LIMIT,
+            'context_window_tokens': LIMIT,
             'context_token_budget': 200_000,
             'max_output_tokens': 1000,
             'measurement': {
