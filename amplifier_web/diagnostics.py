@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import threading
 import time
 from urllib.parse import urlsplit
 import uuid
@@ -140,6 +141,8 @@ class Diagnostics:
         self.instance_id='unified-'+str(uuid.uuid4())
         self.route_since=time.time()
         self.results={};self._last_summary=None
+        self._summary_lock=threading.Lock();self._summary_generation=0
+        self._cached_summary=None;self._cached_summary_generation=None
         self.storage_ready=False
         try:self._initialize_storage()
         except (OSError,sqlite3.Error,ValueError):self.storage_error=True
@@ -182,9 +185,37 @@ class Diagnostics:
                 db.execute('UPDATE records SET data=? WHERE id=?', (json.dumps(reference), row['id']))
         self.path.chmod(0o600)
         self.storage_ready=True
+        self._mark_summary_dirty()
+
+    def _mark_summary_dirty(self):
+        with self._summary_lock:
+            self._summary_generation+=1
+
+    def _summary_generation_snapshot(self):
+        with self._summary_lock:
+            return self._summary_generation
+
+    def _can_reuse_cached_summary(self):
+        cached=self._cached_summary
+        if (cached is None or self.storage_error
+                or self._cached_summary_generation!=self._summary_generation_snapshot()):
+            return False
+        local=cached.get('local',{})
+        if (local.get('dropped')!=self.dropped
+                or local.get('configurationError')!=self.configuration_error
+                or cached.get('config')!=self.config
+                or cached.get('results')!=self.results):
+            return False
+        expected=[bool(os.environ.get(dest['apiKeyEnv'])) if dest['authMode']=='static' else None
+                  for dest in self.config['destinations']]
+        cached_dests=cached.get('destinations',[])
+        if len(cached_dests)!=len(expected):
+            return False
+        return all(row.get('credentialAvailable')==value for row,value in zip(cached_dests,expected))
 
     def _storage_failed(self):
         self.storage_error=True;self.storage_ready=False
+        self._mark_summary_dirty()
 
     def _unavailable_summary(self):
         return {'config':copy.deepcopy(self.config),'local':{'records':None,'oldest':None,'newest':None,
@@ -197,6 +228,7 @@ class Diagnostics:
         db.row_factory=sqlite3.Row
         db.execute('PRAGMA synchronous=NORMAL')
         db.execute('PRAGMA temp_store=MEMORY')
+        db.execute('PRAGMA mmap_size=67108864')
         try:
             with db: yield db
         finally: db.close()
@@ -301,9 +333,20 @@ class Diagnostics:
                     db.execute('INSERT OR IGNORE INTO deliveries(record_id,destination,revision,payload,status,updated) VALUES(?,?,?,?,?,?)',
                                (identity,dest['id'],route_revision(dest),json.dumps(payload),'pending',time.time()))
             cutoff=time.time()-cfg['retentionDays']*86400
-            # The first row outside the retained count bounds all older seqs,
-            # including gaps. Delete in set-based SQL instead of row-by-row loops.
-            obsolete=[r[0] for r in db.execute('SELECT id FROM records WHERE at<? OR seq <= (SELECT seq FROM records WHERE ? >= 0 ORDER BY seq DESC LIMIT 1 OFFSET ?)',(cutoff,cfg['maxRecords'],cfg['maxRecords']))]
+            # Age-expired rows use the record_at index; count-expired rows read
+            # only the oldest excess rows via the primary-key B-tree instead of
+            # scanning maxRecords rows backward on every flush.
+            obsolete=[r[0] for r in db.execute('SELECT id FROM records WHERE at<?',(cutoff,))]
+            max_records=cfg['maxRecords']
+            if max_records>=0:
+                total=db.execute('SELECT count(*) FROM records').fetchone()[0]
+                excess=total-max_records
+                if excess>0:
+                    seen=set(obsolete)
+                    for (oid,) in db.execute('SELECT id FROM records ORDER BY seq ASC LIMIT ?',(excess,)):
+                        if oid not in seen:
+                            obsolete.append(oid)
+                            seen.add(oid)
             if obsolete:
                 for start in range(0, len(obsolete), 500):
                     chunk = obsolete[start:start + 500]
@@ -321,6 +364,7 @@ class Diagnostics:
             for row in db.execute("SELECT DISTINCT destination,revision FROM deliveries WHERE status IN ('pending','failed')").fetchall():
                 if revisions.get(row['destination'])!=row['revision']:
                     db.execute("UPDATE deliveries SET status='cancelled',payload='{}' WHERE destination=? AND revision=? AND status IN ('pending','failed')",tuple(row))
+            return db.total_changes>0
 
     async def flush(self):
         async with self.flush_lock:
@@ -328,13 +372,18 @@ class Diagnostics:
 
     async def _flush(self):
         items,self.pending=self.pending,[]
+        was_error=self.storage_error
         try:
             task=asyncio.create_task(asyncio.to_thread(self._persist,items,copy.deepcopy(self.config)))
-            try:await asyncio.shield(task)
+            try:changed=await asyncio.shield(task)
             except asyncio.CancelledError:
-                await task
+                changed=await task
+                if changed is not False:
+                    self._mark_summary_dirty()
                 raise
             self.storage_error=False
+            if was_error or changed is not False:
+                self._mark_summary_dirty()
         except Exception:
             self._storage_failed();self.dropped+=len(items)
 
@@ -359,6 +408,7 @@ class Diagnostics:
         if error: status='pending' if retry and attempts<8 else 'failed'
         with self._db() as db:
             db.execute("UPDATE deliveries SET status=?,attempts=?,next_at=?,error=?,updated=?,payload=CASE WHEN ? IN ('accepted','duplicate') THEN '{}' ELSE payload END WHERE record_id=? AND destination=? AND status='pending' AND revision=?",(status,attempts,time.time()+min(300,2**attempts),json.dumps(error) if error else None,time.time(),status,row['record_id'],row['destination'],row['revision']))
+        self._mark_summary_dirty()
 
     def _authorized(self,dest,generation):
         current=next((d for d in self.config['destinations'] if d['id']==dest['id']),None)
@@ -420,10 +470,18 @@ class Diagnostics:
         return {**summary, 'local': {key: value for key, value in summary.get('local', {}).items()
                                     if key not in {'records', 'oldest', 'newest'}}}
 
-    async def publish(self, *, background=False):
-        try:summary=await asyncio.to_thread(self._summary)
-        except Exception:
-            self._storage_failed();summary=self._unavailable_summary()
+    async def publish(self, *, background=False, _use_cache=False):
+        if _use_cache and self._can_reuse_cached_summary():
+            summary=self._cached_summary
+        else:
+            generation=self._summary_generation_snapshot()
+            try:summary=await asyncio.to_thread(self._summary)
+            except Exception:
+                self._storage_failed();summary=self._unavailable_summary()
+            else:
+                if not self.storage_error:
+                    self._cached_summary=summary
+                    self._cached_summary_generation=generation
         if summary!=self._last_summary and not self.service.closed:
             async with self.service.lock:
                 if (background and self._last_summary is not None and not self.observed()
@@ -442,7 +500,7 @@ class Diagnostics:
                         previous=self.delivery_tasks.get(dest['id'])
                         if self.storage_ready and dest['enabled'] and (previous is None or previous.done()):
                             self.delivery_tasks[dest['id']]=asyncio.create_task(self.deliver(copy.deepcopy(dest)))
-                    await self.publish(background=True)
+                    await self.publish(background=True, _use_cache=True)
                 except Exception:
                     # Diagnostics must not terminate its loop (or a chat) when
                     # storage disappears temporarily. Try again next cycle.
@@ -477,6 +535,7 @@ class Diagnostics:
         finally:
             self.configuring=False
         self.results={};self.configuration_error=False
+        self._mark_summary_dirty()
         return {'status':'saved','message':'Saved. Only new selected events are routed. Pending deliveries for changed destinations are cancelled; accepted or in-flight data cannot be recalled.'}
 
     async def test(self,identity,generation=None):
@@ -499,6 +558,7 @@ class Diagnostics:
             error=self._failure(exc);result={'phase':'error','message':f"Connection test failed: {error['type']}"+(f" (HTTP {error['statusCode']})" if error.get('statusCode') else ''),'error':error,'at':time.time()}
         if not current():return None
         self.results[dest['id']]=result
+        self._mark_summary_dirty()
         return result
 
     def read(self,*,sessionId=None,stream='*',before=None,limit=30):
@@ -597,6 +657,8 @@ class Diagnostics:
             except (OSError,sqlite3.Error):
                 self._storage_failed()
                 raise ValueError('Diagnostics storage is unavailable. No deliveries were queued for retry.') from None
+            if changed:
+                self._mark_summary_dirty()
             result={'phase':'ready','message':f'{changed} deliveries queued for retry.'}
         elif action=='diagnostics.environment':
             if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*',args['name']):raise ValueError('Enter an environment variable name.')

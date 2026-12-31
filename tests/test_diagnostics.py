@@ -639,3 +639,127 @@ async def test_diagnostics_read_handles_missing_and_corrupt_event_capture_preser
     for key in ('capture-missing', 'capture-corrupt'):
         assert by_id[key] == {'unavailable': True, 'reason': 'capture_unavailable'}
         assert 'pruned-events.jsonl' not in json.dumps(by_id[key])
+
+
+async def test_diagnostics_idle_loop_reuses_summary_and_enables_mmap(service, tmp_path, monkeypatch):
+    collector = service.diagnostics
+    # Probe the effective mmap_size this SQLite build grants for 64 MiB.
+    with sqlite3.connect(tmp_path / 'probe.sqlite3') as probe:
+        expected_mmap = probe.execute('PRAGMA mmap_size=67108864').fetchone()
+    with collector._db() as db:
+        actual_mmap = db.execute('PRAGMA mmap_size').fetchone()
+    if expected_mmap is not None:
+        assert actual_mmap is not None and actual_mmap[0] == expected_mmap[0]
+
+    # First idle flush + cached publish populates the summary cache once.
+    calls = 0
+    original_summary = collector._summary
+    def counting_summary():
+        nonlocal calls
+        calls += 1
+        return original_summary()
+    monkeypatch.setattr(collector, '_summary', counting_summary)
+
+    await collector.flush()
+    assert collector._persist([], collector.config) is False
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 1
+
+    # Repeated idle flushes + background loop publishes must not reopen SQLite for _summary().
+    for _ in range(3):
+        await collector.flush()
+        await collector.publish(background=True, _use_cache=True)
+    assert calls == 1
+
+    # Recording + flushing a new event marks summary dirty and refreshes once,
+    # even while Diagnostics panel is closed; subsequent idle ticks stay cached.
+    collector.record('updates', {'event': 'update:idle-test', 'data': {'phase': 'probe'}})
+    await collector.flush()
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 2
+    assert service.state['diagnostics']['local']['records'] == 0  # panel still closed
+    await collector.flush()
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 2
+
+    # Opening Diagnostics publishes the already-cached updated record count without another DB read.
+    record = service.clients.attach('diag-cache-client')
+    record['view'].update(panel='settings', settingsExpanded=['diagnostics'])
+    with service.clients.bind('diag-cache-client'):
+        queue = service.subscribe()
+    try:
+        await collector.publish(background=True, _use_cache=True)
+        assert calls == 2
+        assert service.state['diagnostics']['local']['records'] == 1
+    finally:
+        service.unsubscribe(queue)
+
+    # Storage failure and subsequent recovery both invalidate the cached summary.
+    collector._storage_failed()
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 3
+    assert service.state['diagnostics']['local']['storageError'] is True
+    collector.storage_ready = True
+    await collector.flush()
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 4
+    assert service.state['diagnostics']['local']['storageError'] is False
+
+    # Dropped-counter changes and static credential env changes also invalidate cache.
+    collector.dropped += 1
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 5
+    await configure(service, destination(enabled=True, apiKeyEnv='TEST_DIAG_CACHE_KEY'))
+    await collector.publish(background=True, _use_cache=True)
+    before_env = calls
+    monkeypatch.setenv('TEST_DIAG_CACHE_KEY', 'present-secret')
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == before_env + 1
+    assert service.state['diagnostics']['destinations'][0]['credentialAvailable'] is True
+
+    # Direct publish() without _use_cache always reads fresh.
+    before_direct = calls
+    await collector.publish()
+    assert calls == before_direct + 1
+
+
+async def test_retention_uses_ascending_excess_trim_without_descending_offset_scan(service):
+    import time
+    collector = service.diagnostics
+    now = time.time()
+    cutoff = now - 30 * 86400
+    rows = [(seq * 3, f'rec-{seq}', now - (50 - seq)) for seq in range(1, 21)]
+    # Mix an age-expired row with the highest seq to confirm union semantics match exactly.
+    rows.append((999, 'newest-seq-but-expired', cutoff - 10))
+    with collector._db() as db:
+        db.executemany(
+            'INSERT INTO records(seq,id,at,data) VALUES(?,?,?,?)',
+            [(seq, identity, at, '{}') for seq, identity, at in rows],
+        )
+    cfg = {**copy.deepcopy(DEFAULT), 'retentionDays': 30, 'maxRecords': 5}
+    assert collector._persist([], cfg) is True
+    with collector._db() as db:
+        remaining = [r[0] for r in db.execute('SELECT id FROM records ORDER BY seq ASC')]
+    # 21 rows total, maxRecords=5 -> excess=16 (rec-1..rec-16) UNION newest-seq-but-expired
+    # leaves rec-17..rec-20 (identical to WHERE at<cutoff OR seq<=s_16).
+    assert remaining == ['rec-17', 'rec-18', 'rec-19', 'rec-20']
+
+    # At or below cap, _persist returns False and never executes ORDER BY seq DESC OFFSET.
+    traced = []
+    original_db = collector._db
+    from contextlib import contextmanager
+    @contextmanager
+    def tracing_db():
+        with original_db() as db:
+            db.set_trace_callback(traced.append)
+            try:
+                yield db
+            finally:
+                db.set_trace_callback(None)
+    collector._db = tracing_db
+    try:
+        assert collector._persist([], cfg) is False
+    finally:
+        collector._db = original_db
+    assert not any('ORDER BY seq DESC' in sql and 'OFFSET' in sql for sql in traced)
+
