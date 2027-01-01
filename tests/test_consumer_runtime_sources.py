@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 from types import SimpleNamespace
 
@@ -163,8 +164,7 @@ def test_capture_sources_rollout_roots_and_prunes_non_runtime_trees(tmp_path, co
         assert file_len == 257 < source_builder.WINDOWS_FILE_MAX_PATH
         assert folder_len == 230 <= source_builder.WINDOWS_FOLDER_MAX_PATH
     else:
-        # Step 1 default: backward-compatible runtime/sources/<24 hex> so existing
-        # v0.145.x hosts validate and upgrade cleanly to the dual-format reader.
+        # A caller that names no target keeps runtime/sources/<24 hex>.
         assert root_rel.startswith("runtime/sources/") and len(root_rel) == len("runtime/sources/") + 24
 
     root_dir = payload / root_rel
@@ -554,3 +554,26 @@ def test_capture_sources_fails_loudly_if_protected_referenced_asset_exceeds_budg
 
     with pytest.raises(ValueError, match="Windows MAX_PATH budget"):
         source_builder.capture_sources(selection, tmp_path / "payload", {"packaged-example": wheel}, bindings)
+
+
+@pytest.mark.parametrize("target,compact", [
+    ("windows-x86_64", True), ("windows-aarch64", True),
+    ("linux-x86_64", False), ("linux-aarch64", False),
+    ("darwin-x86_64", False), ("darwin-aarch64", False),
+    ("macos-arm64", False), ("macos-x86_64", False),
+])
+def test_only_windows_targets_default_to_compact_source_roots(tmp_path, target, compact):
+    source, selection, uri, wheel, bindings = source_input(tmp_path)
+    # Fits the compact layout exactly (file 259). The legacy layout is 24 characters longer.
+    rel = "modules/" + "d" * 53 + "/" + "e" * 53 + "/" + "f" * 11
+    _update_selection_revision(selection, uri, bindings, _commit_files(source, {rel: "# budget probe\n"}))
+    payload = tmp_path / "payload"
+
+    source_builder.capture_sources(selection, payload, {"packaged-example": wheel}, bindings,
+                                   compact_roots=source_builder.default_compact_roots(target))
+
+    root = json.loads((payload / "runtime/sources.json").read_text())["sources"][0]["root"]
+    assert re.fullmatch(r"runtime/[a-f0-9]{8}" if compact else r"runtime/sources/[a-f0-9]{24}", root)
+    members = [p.relative_to(payload).as_posix() for p in (payload / root).rglob("*") if p.is_file()]
+    over = source_builder.find_windows_path_budget_violations(members)
+    assert not over if compact else [row[3] for row in over] == [f"{root}/{rel}"]

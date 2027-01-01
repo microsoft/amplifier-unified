@@ -1,15 +1,24 @@
 """A complete payload joins the existing guarded replacement/recovery owner."""
 import copy
+import hashlib
 import json
+import os
 from pathlib import Path
+import re
+import shutil
+import sysconfig
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+import venv
+
 import pytest
 
 from amplifier_web import app_updates, application_generations as generations, consumer_updates
-from amplifier_web.updates import work_paused
+from amplifier_web.updates import process as PROCESS, work_paused
 from test_app_features import managed
 from test_app_promotion_recovery import promoted
+
+READ_CANDIDATE = generations.can_read_candidate  # Fixtures replace the module attribute.
 
 
 @pytest.mark.parametrize('readable', [True, False])
@@ -400,3 +409,124 @@ async def test_payload_not_verified_at_staging_is_still_checked_before_the_activ
     assert state['phase'] == 'error' and state['pendingApp'] is None
     assert not state.get('drain') and not state.get('pendingReplacement')
     assert service._session()['status'] == 'working'
+
+
+def on_disk_launcher(folder, *, before_0_145_31):
+    """A separate launcher environment with this app's real reader, or the reader rule before 0.145.31."""
+    package = Path(app_updates.__file__).parent
+    venv.EnvBuilder(with_pip=False, symlinks=True).create(folder)
+    site = next(folder.glob('lib/python*/site-packages'))
+    shutil.copytree(package, site / 'amplifier_web', ignore=shutil.ignore_patterns('static', '__pycache__'))
+    (site / 'dependencies.pth').write_text(sysconfig.get_paths()['purelib'] + '\n')
+    info = site / 'amplifier_unified-0.1.0.dist-info'
+    info.mkdir()
+    (info / 'METADATA').write_text('Name: amplifier-unified\nVersion: 0.1.0\n')
+    if before_0_145_31:
+        reader = site / 'amplifier_web/consumer_runtime.py'
+        current = 'runtime/(?:sources/[a-f0-9]{24}|[a-f0-9]{8})'
+        assert reader.read_text().count(current) == 1
+        reader.write_text(reader.read_text().replace(current, 'runtime/sources/[a-f0-9]{24}'))
+    return folder
+
+
+def compact_windows_candidate(promoted, tmp_path):
+    """Replace the prepared candidate with a payload in a Windows build's default source layout."""
+    from test_consumer_runtime_sources import source_builder, source_input
+
+    manager = promoted.manager
+    pending = manager.service.state['updates']['pendingApp']
+    folder = generations.directory(manager.home, pending['revision'], pending['generation'])
+    marker = folder / 'validated.json'
+    record = json.loads(marker.read_text())
+    record.pop('artifact', None)
+    record.pop('installation', None)
+    version, revision, target = record['version'], record['revision'], 'windows-x86_64'
+    (tmp_path / 'source').mkdir()
+    _, selection, _, source_wheel, bindings = source_input(tmp_path / 'source')
+    payload = folder / 'payload'
+    shutil.rmtree(payload, ignore_errors=True)
+    descriptor, _ = source_builder.capture_sources(
+        selection, payload, {'packaged-example': source_wheel}, bindings,
+        compact_roots=source_builder.default_compact_roots(target))
+    wheels = [{'name': name, 'version': number, 'sha256': 'c' * 64}
+              for name, number in (('amplifier-unified', version), ('packaged-example', '1.0.0'))]
+    direct = {'url': 'file:///build/wheel.whl', 'archive_info': {'hashes': {'sha256': 'c' * 64}}}
+    rows = [{'name': row['name'], 'version': row['version'], 'direct': direct} for row in wheels]
+    rows[0]['stamp'] = {'schema': 1, 'repository': consumer_updates.artifacts.REPOSITORY,
+                        'version': version, 'revision': revision}
+    (payload / 'python/Lib/site-packages').mkdir(parents=True)
+    # Stands in for the payload interpreter: it answers the installed-package probe.
+    python = payload / 'python/python.exe'
+    python.write_text(f"#!/bin/sh\necho '{json.dumps(rows)}'\n")
+    python.chmod(0o755)
+    files = []
+    for path in sorted(payload.rglob('*')):
+        if path.is_file():
+            mode = 0o755 if path == python else 0o644
+            path.chmod(mode)
+            files.append({'path': path.relative_to(payload).as_posix(), 'size': path.stat().st_size,
+                          'sha256': hashlib.sha256(path.read_bytes()).hexdigest(), 'mode': mode})
+    manifest = {'schema_version': 1, 'product': 'amplifier-unified', 'version': version, 'source': revision,
+                'target': target, 'python': 'python/python.exe', 'files': files,
+                'runtime': {**descriptor, 'local_roots': ['python/Lib/site-packages']},
+                'build_inputs': {'wheels': wheels}}
+    raw = json.dumps(manifest).encode()
+    (payload / 'bundle.json').write_bytes(raw)
+    delivery = {'url': f'{app_updates.SOURCE}/releases/download/v{version}/amplifier-unified-{version}-{target}.zip',
+                'sha256': '1' * 64, 'manifestSha256': hashlib.sha256(raw).hexdigest(), 'target': target}
+    record['consumerBundle'] = pending['consumerBundle'] = delivery
+    runtime = consumer_updates.selected_runtime(folder, record)
+    assert all(re.fullmatch(r'runtime/[a-f0-9]{8}', row['root']) for row in runtime.sources)
+    record['componentGraph'] = consumer_updates.component_graph(rows, runtime)
+    record['componentDigest'] = app_updates.components.digest(record['componentGraph'])
+    (folder / 'components.txt').write_text(app_updates.components.requirements(record['componentGraph']))
+    marker.write_text(json.dumps(record))
+    return record
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='the payload interpreter of this fixture is a POSIX script')
+@pytest.mark.parametrize('before_0_145_31', [True, False], ids=['old-launcher', 'refreshed-launcher'])
+async def test_windows_compact_payload_needs_a_launcher_that_reads_it(
+        promoted, monkeypatch, tmp_path, before_0_145_31):
+    manager, service = promoted.manager, promoted.service
+    record = compact_windows_candidate(promoted, tmp_path)
+    launcher = on_disk_launcher(tmp_path / 'launcher', before_0_145_31=before_0_145_31)
+    promoted.previous['installation'] = str(launcher)  # The installation's launcher.
+    monkeypatch.setattr(generations, 'can_read_candidate', READ_CANDIDATE)
+    fixture_process = app_updates.process
+
+    async def process(*args, **kwargs):
+        real = Path(args[0]).is_relative_to(launcher)
+        return await (PROCESS if real else fixture_process)(*args, **kwargs)
+
+    monkeypatch.setattr(app_updates, 'process', process)
+
+    async def read(*args):
+        return copy.deepcopy(record['componentGraph'])
+
+    monkeypatch.setattr(consumer_updates, 'read_graph', read)
+    promoted.candidate_failure = None
+    events = []
+    record_drain_admission(monkeypatch, events)
+    status = service._session()['status']
+    service._session()['status'] = 'working'
+
+    if before_0_145_31:
+        with pytest.raises(ValueError, match='launcher cannot select'):
+            await app_updates.activate(manager)
+        state = service.state['updates']
+        assert events == []  # Refused before the wait for active work.
+        assert state['phase'] == 'error' and state['pendingApp'] is None
+        assert 'Re-run the Amplifier installer' in state['error']
+        assert manager.diagnostics.state['lastFailure']['reason'] == 'native-installer-required'
+        assert generations.active(manager.home) is None and not work_paused(service.state)
+        assert service._session()['status'] == 'working'
+        promoted.restart.assert_not_awaited()
+        return
+
+    await app_updates.activate(manager)
+    assert events == ['drain'] and service.state['updates']['phase'] == 'app-staged'
+    service._session()['status'] = status
+    await app_updates.activate(manager)
+    assert generations.active(manager.home)['generation'] == record['generation']
+    promoted.restart.assert_awaited_once_with(manager)

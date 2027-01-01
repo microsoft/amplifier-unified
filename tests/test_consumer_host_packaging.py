@@ -306,3 +306,51 @@ def test_builder_refuses_wrong_or_unbound_reach_before_native_preparation(tmp_pa
     with pytest.raises(ValueError):
         builder.capture_reach(app, original, tmp_path / 'payload', builder.native_target())
     assert not (tmp_path / 'payload').exists()
+
+
+@pytest.mark.parametrize('target,override,compact', [
+    *[(target, None, target.startswith('windows-')) for target in sorted(builder.TARGETS)],
+    ('linux-x86_64', True, True), ('darwin-aarch64', True, True),
+    ('windows-x86_64', False, False), ('windows-aarch64', False, False),
+])
+def test_build_selects_the_source_root_layout_of_its_target(tmp_path, monkeypatch, target, override, compact):
+    monkeypatch.syspath_prepend(str(ROOT / 'scripts'))
+    import consumer_runtime_sources
+
+    class Selected(Exception):
+        pass
+
+    def capture(*args, compact_roots):
+        raise Selected(compact_roots)
+
+    monkeypatch.setattr(consumer_runtime_sources, 'capture_sources', capture)
+    monkeypatch.setattr(builder, 'native_target', lambda: target)
+    monkeypatch.setattr(builder, 'python_support', lambda: SimpleNamespace(
+        asset_for=lambda _: ({'python_version': '3.13.18'}, {'executable': 'unused'})))
+    stamp = {'schema': 1, 'repository': 'microsoft/amplifier-unified', 'revision': 'b' * 40, 'version': '1.0.0'}
+    app = wheel(tmp_path, 'amplifier-unified', source_stamp=stamp, runtime_dependencies=['worker'])
+    wheel(tmp_path, 'worker')
+    roots = tmp_path / 'runtime.txt'
+    roots.write_text('worker==1.0.0\n')
+    bindings = tmp_path / 'sources.json'
+    bindings.write_text('{}')
+
+    with pytest.raises(Selected) as selected:
+        builder.build(app_wheel=app, wheelhouse=tmp_path, runtime_requirements=roots,
+                      source_bindings=bindings, source='b' * 40, target=target,
+                      cache=tmp_path / 'cache', output=tmp_path / 'out',
+                      runtime_sources=tmp_path / 'runtime-sources.json', compact_roots=override)
+    assert selected.value.args == (compact,)
+
+
+@pytest.mark.parametrize('flags,selected', [([], None), (['--compact-roots'], True), (['--legacy-roots'], False)])
+def test_command_line_overrides_the_source_root_layout(monkeypatch, flags, selected):
+    calls = []
+    monkeypatch.setattr(builder, 'build', lambda **options: calls.append(options) or
+                        {'version': '1.0.0', 'target': options['target']})
+    required = [item for name in ('app-wheel', 'wheelhouse', 'runtime-requirements', 'source-bindings', 'cache',
+                                  'output') for item in ('--' + name, 'unused')]
+    monkeypatch.setattr(sys, 'argv', ['package_consumer_host.py', *required, '--source', 'a' * 40,
+                                      '--target', 'windows-x86_64', *flags])
+    builder.main()
+    assert calls[0]['compact_roots'] is selected

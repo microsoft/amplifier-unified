@@ -25,30 +25,13 @@ LEGACY_SOURCE_ROOT_PREFIX = "runtime/sources/"
 LEGACY_SOURCE_IDENTITY_LENGTH = 24
 COMPACT_SOURCE_ROOT_PREFIX = "runtime/"
 COMPACT_SOURCE_IDENTITY_LENGTH = 8
-# Two-step fleet rollout for Windows MAX_PATH compatibility (#3230):
-# Existing installed hosts validate candidate manifests during
-# `bootstrap-artifact-compatibility` and startup using their permanent on-disk
-# `bootstrap/python` launcher (which auto-update does NOT replace). Any
-# pre-0.145.31 `bootstrap/python` validates source roots with
-# `re.fullmatch(r"runtime/sources/[a-f0-9]{24}", root)` and rejects compact
-# `runtime/<8 hex>` roots with `ValueError: Duplicate or invalid runtime source identity`,
-# even when the running application generation is 0.145.31+.
-# - Step 1 (active): keep the dual-format reader in consumer_runtime.py and
-#   host/components.py (accepting both `runtime/sources/<24 hex>` and
-#   `runtime/<8 hex>`) while keeping DEFAULT_COMPACT_ROOTS = False so existing
-#   installations upgrade cleanly without reinstalling their native launcher.
-#   Every release build still enforces the compact 259/247 budget on pruned
-#   sources right now.
-# - Step 2 (blocked on bootstrap/python launcher migration): flip
-#   DEFAULT_COMPACT_ROOTS = True only after existing installations' on-disk
-#   `bootstrap/python` launchers have been upgraded to 0.145.31+.
-DEFAULT_COMPACT_ROOTS = False
-SOURCE_ROOT_PREFIX = (
-    COMPACT_SOURCE_ROOT_PREFIX if DEFAULT_COMPACT_ROOTS else LEGACY_SOURCE_ROOT_PREFIX
-)
-SOURCE_IDENTITY_LENGTH = (
-    COMPACT_SOURCE_IDENTITY_LENGTH if DEFAULT_COMPACT_ROOTS else LEGACY_SOURCE_IDENTITY_LENGTH
-)
+# Compact `runtime/<8 hex>` roots are the default for Windows targets only
+# (#3230): the legacy `runtime/sources/<24 hex>` layout does not fit Windows
+# MAX_PATH, and Linux and macOS have no such limit. A launcher before 0.145.31
+# reads only the legacy layout and no app update replaces it on Linux or macOS,
+# so a compact payload there would need the installer again (docs/UPDATES.md).
+# Every build, in both layouts, enforces the compact 259/247 budget.
+DEFAULT_COMPACT_ROOTS = False  # a caller that names no target
 WINDOWS_FILE_MAX_PATH = 259    # longest file path Windows accepts with LongPathsEnabled=0
 WINDOWS_FOLDER_MAX_PATH = 247  # longest folder path Windows creates with LongPathsEnabled=0
 WINDOWS_UPDATE_PAYLOAD_RELATIVE = f"app\\updates\\a\\{'f' * 32}\\payload"
@@ -97,6 +80,11 @@ def _read_windows_max_root() -> int:
 
 WINDOWS_MAX_ROOT = _read_windows_max_root()
 WINDOWS_PAYLOAD_ROOT_MAX_LEN = WINDOWS_MAX_ROOT + 1 + len(WINDOWS_UPDATE_PAYLOAD_RELATIVE)
+
+
+def default_compact_roots(target: str) -> bool:
+    """The source root layout of a build target such as ``windows-x86_64``."""
+    return target.split("-", 1)[0] == "windows" or DEFAULT_COMPACT_ROOTS
 
 
 def _windows_utf16_len(value: str) -> int:
@@ -972,10 +960,10 @@ def check_windows_path_budget(
 
     - ``compact_roots=True`` (strict): fails loudly if any packaged file exceeds
       259 chars or its parent folder exceeds 247 chars at worst-case ``MaxRootLength``.
-    - ``compact_roots=False`` (Step-1 fleet-upgrade compatibility mode emitting
-      ``runtime/sources/<24 hex>``): still fails loudly if any pruned file would
+    - ``compact_roots=False`` (legacy ``runtime/sources/<24 hex>``, the Linux and
+      macOS layout): still fails loudly if any pruned file would
       exceed 259/247 under the compact ``runtime/<8 hex>`` layout, and returns a
-      formatted list of any paths exceeding 259/247 solely due to the temporary
+      formatted list of any paths exceeding 259/247 solely due to the
       +24-char legacy prefix.
     """
     if compact_roots:

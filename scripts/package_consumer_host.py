@@ -400,7 +400,8 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
           native_prerequisites: Path | None = None,
           composition_application: Path | None = None, runtime_output: Path | None = None,
           windows_bootstrap: bool = False, reach_archive: Path | None = None,
-          sandbox_engine_prefix: Path | None = None, sandbox_engine_receipt: Path | None = None) -> dict:
+          sandbox_engine_prefix: Path | None = None, sandbox_engine_receipt: Path | None = None,
+          compact_roots: bool | None = None) -> dict:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     from amplifier_web.app_optional_features import OPTIONAL_EXTRAS
@@ -485,9 +486,10 @@ def build(*, app_wheel: Path, wheelhouse: Path, runtime_requirements: Path,
         if runtime_sources is not None:
             if str(ROOT / "scripts") not in sys.path:
                 sys.path.insert(0, str(ROOT / "scripts"))
-            from consumer_runtime_sources import capture_sources
+            from consumer_runtime_sources import capture_sources, default_compact_roots
             runtime_descriptor, source_requirements = capture_sources(
-                runtime_sources, payload, wheels, bindings)
+                runtime_sources, payload, wheels, bindings,
+                compact_roots=default_compact_roots(target) if compact_roots is None else compact_roots)
             # A wheel's metadata and its selected source declarations must both
             # be satisfiable without asking a package manager to resolve them.
             bound_sources = check_closure(wheels, [*canonical, *runtime_roots, *source_requirements],
@@ -583,6 +585,11 @@ def main() -> None:
     parser.add_argument("--uv", default="uv")
     parser.add_argument("--runtime-sources", type=Path,
                         help="Exact source snapshot/package selections for packaged first-chat preparation")
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--compact-roots", dest="compact_roots", action="store_true", default=None,
+                        help="Use runtime/<8 hex> source roots (the default for Windows targets)")
+    layout.add_argument("--legacy-roots", dest="compact_roots", action="store_false",
+                        help="Use runtime/sources/<24 hex> source roots (the default for other targets)")
     parser.add_argument("--reach-archive", type=Path,
                         help="Exact selected frozen caller archive, already acquired by the build producer")
     parser.add_argument('--sandbox-engine-prefix', type=Path,
