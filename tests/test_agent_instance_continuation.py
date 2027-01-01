@@ -304,6 +304,22 @@ def test_mixed_room_status_and_continuation_summary_filters_stale_markers():
     assert InstanceProfile._continuation_summary(between_turns) == {
         'supported': False, 'state': 'paused', 'epoch': 'ep-bt', 'generationId': None, 'interruptionRevision': 0,
     }
+    stale_by_rev_only = {
+        'status': 'paused', 'interruptionRevision': 2, 'executionSuspensionSupported': False,
+        'collaborationGeneration': {'id': 'gen-1', 'terminal': False},
+        'executionSuspension': {'state': 'paused', 'epoch': 'ep-1', 'generationId': 'gen-1', 'interruptionRevision': 1},
+    }
+    assert InstanceProfile._continuation_summary(stale_by_rev_only) == {
+        'supported': False, 'state': None, 'epoch': None, 'generationId': 'gen-1', 'interruptionRevision': 2,
+    }
+    between_during_active = {
+        'status': 'working', 'interruptionRevision': 0, 'executionSuspensionSupported': True,
+        'collaborationGeneration': {'id': 'gen-live', 'terminal': False},
+        'executionSuspension': {'state': 'paused', 'epoch': 'ep-bt', 'generationId': None, 'interruptionRevision': 0},
+    }
+    assert InstanceProfile._continuation_summary(between_during_active) == {
+        'supported': True, 'state': None, 'epoch': None, 'generationId': 'gen-live', 'interruptionRevision': 0,
+    }
 
 
 async def test_agent_instance_continuation_pause_resume_receipt_and_guards(cont_host):
@@ -383,6 +399,15 @@ async def test_agent_instance_continuation_pause_resume_receipt_and_guards(cont_
             '_amplifier/instance', sessionId=sid, binding=binding, operation='continuationReceipt', commandId='p-1',
         )
         assert rec['result']['recorded'] is True and rec['result']['receipt']['result']['epoch'] == epoch
+
+        # continuationReceipt enforces _authority() under lock (yielded ownership is rejected).
+        session_live = service._session(sid)
+        session_live['ownership'] = {'status': 'yielded'}
+        yielded_rec = await peer.call(
+            '_amplifier/instance', sessionId=sid, binding=binding, operation='continuationReceipt', commandId='p-1',
+        )
+        assert 'error' in yielded_rec and 'controlled elsewhere' in yielded_rec['error']['message']
+        session_live.pop('ownership', None)
 
         # Update idle-wait hold MUST block ACP resumeExecution even while paused worker is still mounted
         # (_conversation_working == True; not bypassed via executing-caller exemption).

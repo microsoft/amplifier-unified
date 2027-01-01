@@ -276,3 +276,46 @@ cli.main()
     assert json.loads(result.stdout)['workersReconciled'] == 2
     assert [row['status'] for row in next(row for row in load(paused)['sessions']
             if row['id'] == 'native')['workers']] == ['paused', 'paused']
+
+
+def test_repair_paused_supports_mixed_room_with_participant_only_execution_id(paused):
+    from amplifier_web.conversation_participants import make_external_participant, make_native_participant
+    from amplifier_web.history_directory import HistoryDirectory
+
+    exec_id = 'mixed-exec-only'
+    record = execution_suspension.read(paused.home, 'native')
+    mixed_record = {**record, 'sessionId': exec_id, 'envelope': {**record['envelope'], 'session_id': exec_id}}
+    execution_suspension.save(paused.home, exec_id, mixed_record, lambda: None)
+
+    state = load(paused)
+    base = next(row for row in state['sessions'] if row['id'] == 'native')
+    mixed = {
+        **copy.deepcopy(base),
+        'id': 'mixed-chat',
+        'status': 'working',
+        'participants': [
+            make_native_participant(execution_session_id=exec_id, status='working'),
+            make_external_participant('soren', 'Soren', status='idle', shared=True),
+        ],
+        'externalAgent': {
+            'label': 'Amplifier, Soren',
+            'status': 'idle',
+            'participation': 'shared',
+            'participants': [{'id': 'soren', 'label': 'Soren', 'status': 'idle'}],
+            'capabilities': {'text': True, 'stop': True, 'nativeControls': True},
+        },
+    }
+    state['sessions'].append(mixed)
+    with sqlite3.connect(paused.home / 'app.sqlite3') as db:
+        result = session_projection.persist(paused.home, state, {}, db=db, pending_execution={})
+        refs = {row['id']: row for row in result['sessions']}
+        state_records.save(db, state, refs, {'mixed-chat'})
+        HistoryDirectory(None, db=db, snapshot=True).sync([mixed], state)
+        db.commit()
+
+    repaired = execution_repair.repair_paused(paused.home, 'mixed-chat')
+    assert repaired['ok'] is True and repaired['changed'] is True and repaired['workersReconciled'] == 2
+    saved_mixed = next(row for row in load(paused)['sessions'] if row['id'] == 'mixed-chat')
+    assert saved_mixed['status'] == 'paused'
+    assert saved_mixed['participants'][0]['status'] == 'paused'
+    assert [row['status'] for row in saved_mixed['workers']] == ['paused', 'paused']

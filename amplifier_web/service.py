@@ -160,7 +160,7 @@ ACTION_DEFINITIONS = {
     "conversation.pause": ("Pause this exact active run at its native boundary. The request does not claim completion; repeat the same command ID to inspect its outcome without sending it again.", schema({"sessionId": {**string(200), "minLength": 1}, "generationId": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "generationId", "interruptionRevision"])),
     "conversation.resume": ("Resume the exact saved pause in this conversation. Preserve its original turn and input; Cancel or changed ownership refuses admission. A Full-access agent may resume another Full-access chat, except another manager's commissioned worker. Repeat the same command ID to observe an uncertain request without replay.", schema({"sessionId": {**string(200), "minLength": 1}, "epoch": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "epoch", "interruptionRevision"])),
     "conversation.retry": ("Explicitly resend an unconfirmed latest message, preserving its input identity and attachments. Unknown delivery requires confirmUncertain after the user accepts that prior effects might repeat. Never call as a passive check.", schema({"sessionId": string(200), "inputId": string(200), "confirmUncertain": {"type": "boolean"}}, ["sessionId", "inputId"])),
-    "conversation.stop": ("Stop session execution. Optional expectedExecution fences the original Stop intent against newer input or another interruption.", schema({"sessionId": string(200), "participantId": {"enum": ["local"]}, "expectedExecution": schema({
+    "conversation.stop": ("Stop session execution. Optional expectedExecution fences the original Stop intent against newer input or another interruption. Optional participantId='local' in a mixed room cancels only the local Amplifier participant without interrupting concurrent external peers.", schema({"sessionId": string(200), "participantId": {"enum": ["local"]}, "expectedExecution": schema({
         "interruptionRevision": {"type": "integer", "minimum": 0},
         "inputId": {"type": ["string", "null"], "maxLength": 200}}, ["interruptionRevision", "inputId"])}, [])),
     "worker.spawn": ("Start a worker lane for heavier work", schema({"sessionId": string(200), "instruction": string(100000), "bundle": string(2000)}, ["instruction"])),
@@ -6046,11 +6046,8 @@ class AppService:
             self.db.execute('UPDATE commands SET receipt=? WHERE id=?', (json.dumps(receipt), message['inputId']))
 
     def _native_status(self, session):
-        from .conversation_participants import is_mixed_conversation, native_participant
-        if is_mixed_conversation(session):
-            native = native_participant(session)
-            return native['status'] if native is not None else 'idle'
-        return session.get('status', 'idle')
+        from .conversation_participants import native_participant_status
+        return native_participant_status(session)
 
     def _set_native_status(self, session, status):
         from .conversation_participants import is_mixed_conversation, set_native_participant_status

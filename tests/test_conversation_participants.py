@@ -851,3 +851,25 @@ async def test_live_service_transports_and_mixed_and_explicit_external_guards(tm
         assert summaries[sid][0]['primary'] == {'id': 'external:soren', 'label': 'Soren'}
     finally:
         await app.close()
+
+
+def test_native_participant_status_canonical_helper():
+    from amplifier_web.conversation_participants import (
+        make_external_participant,
+        make_native_participant,
+        native_participant_status,
+    )
+
+    assert native_participant_status(None) == 'idle'
+    assert native_participant_status({'id': 'n1'}) == 'idle'
+    assert native_participant_status({'id': 'n1', 'status': 'working'}) == 'working'
+    assert native_participant_status({'id': 'n1', 'status': 'paused'}) == 'paused'
+    mixed = {
+        'id': 'm1',
+        'status': 'working',
+        'participants': [
+            make_native_participant(execution_session_id='exec-1', status='paused'),
+            make_external_participant('soren', 'Soren', status='working', shared=True),
+        ],
+    }
+    assert native_participant_status(mixed) == 'paused'

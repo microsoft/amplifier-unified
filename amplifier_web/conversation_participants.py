@@ -372,6 +372,17 @@ def interrupted_stream_author(session, input_id, *, messages=None) -> dict[str, 
 _NATIVE_BUSY_STATUSES = frozenset({'starting', 'working', 'running'})
 
 
+def native_participant_status(session) -> str:
+    """Return the local ``native-amplifier`` participant status (or session status for native chats)."""
+    if not isinstance(session, dict):
+        return 'idle'
+    if is_mixed_conversation(session):
+        native = native_participant(session)
+        return native['status'] if native is not None else 'idle'
+    status = _get(session, 'status')
+    return status if _non_empty_str(status) else 'idle'
+
+
 def set_native_participant_status(session, status: str) -> None:
     """Update the stored ``native-amplifier`` participant status on explicit rosters."""
     if not isinstance(session, dict) or not _non_empty_str(status):

@@ -128,14 +128,6 @@ def _pause_owned_workers(session, owner, identities=None):
             worker['status'] = 'paused'
 
 
-def _native_status(session):
-    from .conversation_participants import is_mixed_conversation, native_participant
-    if is_mixed_conversation(session):
-        native = native_participant(session)
-        return native['status'] if native is not None else 'idle'
-    return session.get('status', 'idle')
-
-
 def _set_native_status(session, status):
     from .conversation_participants import is_mixed_conversation, set_native_participant_status
     if is_mixed_conversation(session):
@@ -146,13 +138,14 @@ def _set_native_status(session, status):
 
 def suspension_event(session, payload, *, current_owner=None):
     """Project the native suspension boundary without inventing turn completion."""
+    from .conversation_participants import native_participant_status
     stages = {'session.pause_requested': 'pausing', 'session.suspended': 'paused',
               'session.resuming': 'resuming', 'session.execution_resumed': 'working'}
     stage = stages.get(payload.get('event'))
     owner, epoch = payload.get('runtimeOwnerId'), payload.get('epoch')
     if (stage is None or not owner or not epoch
             or payload.get('interruptionRevision', 0) != session.get('interruptionRevision', 0)
-            or _native_status(session) in {'stopped', 'stopping'}):
+            or native_participant_status(session) in {'stopped', 'stopping'}):
         return False
     prior = session.get('executionSuspension') or {}
     if (stage == 'resuming' and prior.get('state') == 'working'
@@ -216,7 +209,7 @@ def restore_suspension(session, home):
     marker = session.get('executionSuspension') or {}
     if marker.get('state') not in {'pausing', 'paused', 'resuming'}:
         return False
-    from .conversation_participants import native_execution_id
+    from .conversation_participants import native_execution_id, native_participant_status
     from .execution_suspension import read, generation_id
     identity = native_execution_id(session) or session['id']
     try:
@@ -227,7 +220,7 @@ def restore_suspension(session, home):
             or record['epoch'] != marker.get('epoch')
             or record['interruptionRevision'] != session.get('interruptionRevision', 0)
             or generation_id(record) != marker.get('generationId')
-            or _native_status(session) in {'stopped', 'stopping'}):
+            or native_participant_status(session) in {'stopped', 'stopping'}):
         return False
     if generation_id(record) is not None:
         tree = current_execution(session)
