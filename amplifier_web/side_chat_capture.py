@@ -106,12 +106,15 @@ def _read_prefix(service, snapshot, boundary):
     rows = rows[:last + 1]
     if damaged and type(rows[-1].get('nativeIndex')) is not int:
         raise ValueError('The saved transcript needs recovery.')  # Damage is not proven to be later.
-    found = {identity: row for row in rows for identity in _identities(row)}
+    # The saved prefix must end in exactly the captured rows, one for one and in
+    # order. Only a paged view may have older saved rows before its first one.
+    start = len(rows) - len(boundary)
+    if start < 0 or start and not snapshot.get('sharedHistoryOffset'):
+        raise ValueError('Saved history differs from the captured messages.')
     held = []
-    for captured in boundary:
-        row = next((found[identity] for identity in _identities(captured) if identity in found), None)
-        if row is None:
-            raise ValueError('The captured messages are no longer in saved history.')
+    for captured, row in zip(boundary, rows[start:]):
+        if not _identities(captured) & _identities(row):
+            raise ValueError('Saved history differs from the captured messages.')
         held.append({'id': captured['id'], 'role': row.get('role'), 'text': row.get('text')})
     if digest(held) != digest(boundary):
         raise ValueError('Saved history differs from the captured messages.')

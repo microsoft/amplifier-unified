@@ -1119,3 +1119,154 @@ async def test_a_stale_main_delete_preview_never_stops_a_replacement_side_chat(a
         await command(app, 'web', 'session.delete', {'id': main, 'confirmationToken': token})
     assert second not in app.runtime.stopped and (await read(app, main))['answering']
     assert {main, second} <= {row['id'] for row in app.state['sessions']}
+
+
+@pytest.mark.parametrize('entry', ['request', 'open-tab', 'activity'])
+async def test_unbound_snapshots_exclude_a_side_chat_however_it_is_named(app, entry):
+    main = await chat(app)
+    app.runtime.hold = {'side'}
+    await ask(app, main, 'SIDE-QUESTION')
+    side = app.side_chats.link(main)
+    app.state.setdefault('runtimeControl', {})[side] = {'private': 'SIDE-CONTROL'}
+    await command(app, 'web', 'canvas.show', {'kind': 'side-chat', 'sessionId': main})
+    # The tab's own bound client still receives the detail and runtime control.
+    with app.clients.bind('web'):
+        bound = app.browser_state()
+    assert side in bound['runtimeControl']
+    assert next(row for row in bound['sessions'] if row['id'] == side)['messages']
+    if entry == 'open-tab':
+        app.state['canvas'] = copy.deepcopy(app.clients.records['web']['canvas'])
+        app.state['selectedSessionId'] = main
+        app._publish_changes(sessions={side}, globals={'view'})
+        assert side_chat.interests(app, app.state) >= {side}
+    assert app.clients.current.get() is None
+    frame = app.browser_state(session_id=side if entry == 'request' else None)
+    assert side not in [row['id'] for row in frame['sessions']]
+    assert side not in frame.get('runtimeControl', {})
+    assert 'SIDE-' not in json.dumps([frame['sessions'], frame.get('runtimeControl')], default=str)
+
+
+async def test_a_bound_client_without_the_tab_gets_no_side_detail_on_request(app):
+    main = await chat(app)
+    await ask(app, main, 'SIDE-QUESTION')
+    side = app.side_chats.link(main)
+    app.state.setdefault('runtimeControl', {})[side] = {'private': 'SIDE-CONTROL'}
+    with app.clients.bind('web'):
+        frame = app.browser_state(session_id=side)
+    assert side not in [row['id'] for row in frame['sessions']]
+    assert side not in frame.get('runtimeControl', {})
+
+
+def saved_rows(app, main, arrange):
+    """Save the main chat natively, then rearrange its saved lines."""
+    saved_transcript(app, main)
+    path = native_dir(app._session(main)['workspace'], main) / 'transcript.jsonl'
+    path.write_text('\n'.join(arrange(path.read_text().splitlines())) + '\n')
+
+
+EXTRA = json.dumps({'role': 'assistant', 'content': 'INSERTED'})
+
+
+@pytest.mark.parametrize('arrange', [
+    pytest.param(lambda r: [r[1], r[0], *r[2:]], id='reordered-first'),
+    pytest.param(lambda r: [r[0], r[2], r[1], r[3]], id='reordered-middle'),
+    pytest.param(lambda r: [r[0], *r], id='duplicated-first'),
+    pytest.param(lambda r: [*r[:2], r[1], *r[2:]], id='duplicated-middle'),
+    pytest.param(lambda r: [*r[:2], EXTRA, *r[2:]], id='inserted'),
+    pytest.param(lambda r: [EXTRA, *r], id='inserted-before'),
+])
+async def test_the_saved_prefix_must_match_in_order_and_occurrence(app, arrange):
+    main = await chat(app)
+    await command(app, 'web', 'conversation.send', {'sessionId': main, 'text': 'And the trade-off?'})
+    assert len(app._session(main)['messages']) == 4
+    saved_rows(app, main, arrange)
+    with pytest.raises(AppError) as refused:
+        await ask(app, main)
+    assert refused.value.code == 'source_changing' and app.side_chats.link(main) is None and not references(app)
+
+
+async def test_a_paged_view_still_copies_the_older_saved_rows(app):
+    main = await chat(app)
+    await command(app, 'web', 'conversation.send', {'sessionId': main, 'text': 'And the trade-off?'})
+    saved_transcript(app, main)
+    row = app._session(main)
+    row['messages'] = row['messages'][2:]
+    row['sharedHistoryOffset'] = 2
+    capture = (await ask(app, main))['capture']
+    assert capture['total'] == 4 and 'Why did we choose SQLite?' in reference(app, main)
+
+
+def side_lock(files, side):
+    return native_dir(files, side).parent / f'.{side}.metadata.lock'
+
+
+async def delete_main(app, main):
+    preview = (await command(app, 'web', 'session.deletePreview', {'id': main}))['result']
+    result = (await command(app, 'web', 'session.delete',
+                            {'id': main, 'confirmationToken': preview['confirmationToken']}))['result']
+    await managed_deletion.wait_pending_purges(app)
+    assert result['deleted'] and not result['cleanupPending'] and not app.state['sessions']
+
+
+@pytest.mark.parametrize('outcome', ['discard', 'failed-start', 'failed-create'])
+async def test_a_managed_main_chat_can_be_deleted_after_its_side_chat_is_gone(app, monkeypatch, outcome):
+    main = await chat(app, location={'kind': 'managed'})
+    files = Path(app._session(main)['workspace'])
+    if outcome == 'discard':
+        await ask(app, main)
+        side = app.side_chats.link(main)
+        await discard(app, main)
+    else:
+        with monkeypatch.context() as patch:
+            if outcome == 'failed-start':
+                patch.setattr(app.runtime, 'start', None)
+                with pytest.raises(AppError):
+                    await ask(app, main)
+            else:
+                def fail(*args, **kwargs):
+                    raise RuntimeError('creation failed')
+                patch.setattr(app.cold_display, 'record', fail)
+                with pytest.raises(Exception, match='creation failed'):
+                    await ask(app, main)
+    await managed_deletion.wait_pending_purges(app)
+    sessions = native_dir(files, main).parent
+    # Only the main chat's own lock may remain.
+    assert {item.name for item in sessions.glob('.*.metadata.lock')} <= {f'.{main}.metadata.lock'}
+    if outcome == 'discard':
+        assert not side_lock(files, side).exists()
+    await delete_main(app, main)
+    assert not files.parent.exists()
+
+
+async def test_an_empty_lock_left_by_a_confirmed_side_deletion_is_tolerated(app, monkeypatch):
+    main = await chat(app, location={'kind': 'managed'})
+    files = Path(app._session(main)['workspace'])
+    monkeypatch.setattr(managed_deletion, 'remove_orphan_metadata_lock', lambda directory: None)
+    await ask(app, main)
+    side = app.side_chats.link(main)
+    await discard(app, main)
+    assert side_lock(files, side).stat().st_size == 0 and not native_dir(files, side).exists()
+    await delete_main(app, main)
+
+
+@pytest.mark.parametrize('stray', ['non-empty-removed', 'unknown-lock', 'unrelated-file'])
+async def test_other_stray_files_still_block_managed_deletion(app, stray):
+    main = await chat(app, location={'kind': 'managed'})
+    files = Path(app._session(main)['workspace'])
+    await ask(app, main)
+    side = app.side_chats.link(main)
+    await discard(app, main)
+    if stray == 'non-empty-removed':
+        path = side_lock(files, side)
+        path.write_text('not a lock')
+    elif stray == 'unknown-lock':
+        path = side_lock(files, str(uuid.uuid4()))
+        path.touch()
+    else:
+        path = native_dir(files, main).parent / 'notes.txt'
+        path.write_text('keep')
+    with pytest.raises(AppError, match='ownership could not be verified'):
+        await command(app, 'web', 'session.deletePreview', {'id': main})
+    with pytest.raises(AppError, match='ownership could not be verified'):
+        await command(app, 'web', 'session.delete', {'id': main})
+    assert path.exists() and files.exists() and app._session(main)['messages']

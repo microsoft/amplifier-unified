@@ -425,6 +425,7 @@ async def _create(service, main, args, command_id):
     """Copy the main chat and record one hidden side chat."""
     from .host.config import write_private
     from .host.storage import SessionStore
+    from .managed_deletion import remove_orphan_metadata_lock
     async with service.lock:
         main = service._session(main['id'], hydrate=True)
         selection = frozen_selection(service, main)
@@ -467,8 +468,9 @@ async def _create(service, main, args, command_id):
     except BaseException:
         if writer is not None:
             await asyncio.wait({writer})  # Never remove files under a running writer.
-        _remove_unpublished(service, identity, record, reference.parent,
-                            SessionStore.for_app(service.data_dir, workspace).directory(identity))
+        native = SessionStore.for_app(service.data_dir, workspace).directory(identity)
+        _remove_unpublished(service, identity, record, reference.parent, native)
+        remove_orphan_metadata_lock(native)
         raise
     return record
 
@@ -522,8 +524,10 @@ async def _delete(service, identity):
 
     Returns only once the side history is confirmed removed.
     """
-    from .managed_deletion import dispatch
+    from .managed_deletion import dispatch, remove_orphan_metadata_lock
+    from .session_files import sessions_dir
     await _stop_worker(service, identity)
+    workspace = service._session(identity, hydrate=False).get('workspace')
     preview = await dispatch(service, 'session.deletePreview', {'id': identity}, 'user', False)
     result = (await dispatch(service, 'session.delete', {'id': identity,
         'confirmationToken': preview['result']['confirmationToken']}, 'user', False))['result']
@@ -534,6 +538,8 @@ async def _delete(service, identity):
     if result.get('cleanupPending') or not saved or saved[0] != 'done':
         raise AppError('The side chat was removed, but its saved history is not fully deleted yet. '
                        'File cleanup is still pending.', 409, code='side_chat_cleanup_pending')
+    if workspace:
+        remove_orphan_metadata_lock(sessions_dir(workspace) / identity)
     service.side_chats.forget(identity)
 
 

@@ -374,6 +374,12 @@ def _scope(app, sid, *, allow_deleting=False):
             if item.get('parentId') in ids and not is_top_level(item) and item.get('workspace') != str(folder):
                 raise ValueError('A worker uses a separate folder. Archive this chat until that worker is detached.')
         marker = {**marker, 'managed': True, 'nativeId': root_native_id}
+        # Histories already removed from this folder's project, such as a
+        # discarded side chat, may have left an empty metadata lock behind.
+        project = marker.get('project') or project_slug(folder)
+        marker['removedIds'] = sorted({identity for value in tombstones(app.db)
+                                       if value.get('preserveWorkspace') and value.get('project') == project
+                                       for identity in value['ids']})
         for item in sides:
             ids.add(item['id'])
             if item['id'] not in {session['id'] for session in sessions}:
@@ -594,7 +600,11 @@ def _paths(app, marker, sessions, ids):
                 if directory.name.startswith('.') and directory.name.endswith('.metadata.lock'):
                     identity = directory.name[1:-len('.metadata.lock')]
                     validate_id(identity)
-                    if not _safe(directory).is_file() or not (native / identity).is_dir():
+                    if not _safe(directory).is_file():
+                        raise ValueError(UNOWNED)
+                    if not (native / identity).is_dir() and (
+                            identity not in marker.get('removedIds', ()) or os.path.lexists(native / identity)
+                            or directory.stat().st_size):
                         raise ValueError(UNOWNED)
                     continue
                 validate_id(directory.name)
@@ -1550,6 +1560,24 @@ class _RecoveryLock:
             fcntl.flock(self.fd, fcntl.LOCK_UN)
         finally:
             os.close(self.fd)
+
+
+def remove_orphan_metadata_lock(directory):
+    """Best effort: drop the empty, unheld lock beside a removed session."""
+    path = directory.parent / f'.{directory.name}.metadata.lock'
+    try:
+        if os.path.lexists(directory) or _safe(path).stat().st_size:
+            return
+        held = _RecoveryLock(path)  # Refuses a live holder.
+        try:
+            if os.name != 'nt':
+                path.unlink()
+        finally:
+            held.release()
+        if os.name == 'nt':
+            path.unlink()  # Refused while anyone else has it open.
+    except (OSError, ValueError):
+        pass
 
 
 def _recovery_hold(plan):

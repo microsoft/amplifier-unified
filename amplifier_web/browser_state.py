@@ -8,7 +8,7 @@ from typing import Any
 from copy import deepcopy
 from collections import OrderedDict
 from .browser_detail import PRIVATE_SESSION_FIELDS, project
-from .side_chat import interests, is_side, public_link, summary_link
+from .side_chat import interests, is_side, open_side_chat, public_link, summary_link
 from .chat_navigation import ChatPage, snapshot as chat_snapshot, _matches, recent_activity
 from .conversation_participants import participants_for
 from .session_navigation import is_top_level
@@ -258,9 +258,14 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
     if (owner := getattr(directory, 'service', None)) is not None:
         full |= interests(owner, result, voice=True)  # Adds an open Side Chat tab.
     if client_id is None:
-        # Legacy unbound readers retain compatibility. A side chat is projected
-        # only for its open tab, never because it is running.
-        full.update(key for key in index.active if not is_side(index.by_id.get(key)))
+        # Legacy unbound readers retain compatibility.
+        full.update(index.active)
+    # Side chat detail and runtime control reach only a bound client whose tab
+    # shows it, however else its ID got here (request, interest or activity).
+    links = getattr(owner, 'side_chats', None)
+    shown = open_side_chat(result, links.peek) if links is not None and client_id is not None else None
+    full = {key for key in full if key == shown
+            or not (is_side(index.by_id.get(key)) or links is not None and links.contains(key))}
     visible.update(full)
     workers = derived.get('subagentNavigation')
     if workers is not None:
