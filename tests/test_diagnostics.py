@@ -873,3 +873,84 @@ async def test_retention_atomic_excess_trim_and_idle_loop_skip(service):
         ]
     assert any('record_at' in line for line in plan_lines)
     assert not any('sqlite_autoindex_records_1' in line for line in plan_lines)
+
+
+async def test_idle_persist_skips_opening_sqlite_when_captures_unchanged_and_reopens_on_change(service, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+    from amplifier_web.session_files import capture_dir
+    await service.dispatch('session.create', {})
+    session = service._session()
+    directory = capture_dir(session['workspace'], session['id'])
+    directory.mkdir(parents=True, exist_ok=True)
+    metadata = directory / 'metadata.json'
+    events_file = directory / 'events.jsonl'
+    valid_meta = json.dumps({'format': 'context-intelligence', 'version': '1.0.0'})
+    metadata.write_text(valid_meta)
+    ts = datetime.now(timezone.utc).isoformat()
+    events_file.write_text(json.dumps({'event': 'tool:post', 'timestamp': ts, 'data': {'event_id': 'e1', 'tool_name': 'tool-e1'}}) + '\n')
+
+    collector = service.diagnostics
+    opens = 0
+    original_db = collector._db
+    @contextmanager
+    def counting_db():
+        nonlocal opens
+        opens += 1
+        with original_db() as db:
+            yield db
+    monkeypatch.setattr(collector, '_db', counting_db)
+
+    # Pass 1 indexes the capture and commits offset; Pass 2 sees committed EOF and populates _indexed.
+    await collector.flush(run_retention=True)
+    assert opens == 1
+    await collector.flush(run_retention=False)
+    assert opens == 2
+
+    # Subsequent idle flushes must NOT open events.sqlite3 (avoiding -shm create/delete churn).
+    for _ in range(4):
+        await collector.flush(run_retention=False)
+    assert opens == 2
+
+    # Appending a new capture line immediately misses the stat cache and reopens SQLite to index it.
+    with events_file.open('a') as stream:
+        stream.write(json.dumps({'event': 'tool:post', 'timestamp': ts, 'data': {'event_id': 'e2', 'tool_name': 'tool-e2'}}) + '\n')
+    await collector.flush(run_retention=False)
+    assert opens == 3
+    assert any(row['data'].get('tool_name') == 'tool-e2' for row in collector.read()['items'])
+    opens_after_read = opens
+
+    # Next idle pass confirms committed offset once, then returns to 0 DB opens.
+    await collector.flush(run_retention=False)
+    assert opens == opens_after_read + 1
+    for _ in range(3):
+        await collector.flush(run_retention=False)
+    assert opens == opens_after_read + 1
+
+    # Corrupting metadata.json is still caught on idle flush without skipping validation.
+    metadata.write_text(valid_meta.replace('1.0.0', '9.0.0'))
+    await collector.flush(run_retention=False)
+    assert collector.storage_error is True
+    metadata.write_text(valid_meta)
+    collector.storage_ready = True
+    await collector.flush(run_retention=True)
+    assert collector.storage_error is False
+    await collector.flush(run_retention=False)
+    steady_opens = opens
+    await collector.flush(run_retention=False)
+    assert opens == steady_opens
+
+    # invalidate_summary() clears cached capture offsets so the next idle flush rechecks SQLite.
+    collector.invalidate_summary()
+    await collector.flush(run_retention=False)
+    assert opens == steady_opens + 1
+
+    # Explicit periodic retention flush (run_retention=True) always opens SQLite.
+    before_periodic = opens
+    await collector.flush(run_retention=True)
+    assert opens == before_periodic + 1
+
+    # Deleting events.sqlite3 externally is detected on the very next idle flush via inode/existence check.
+    collector.path.unlink()
+    await collector.flush(run_retention=False)
+    assert collector.storage_error is True
