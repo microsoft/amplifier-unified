@@ -724,7 +724,7 @@ try{
   await search.fill('Document 19');await expect(dialog.locator('ul[data-section="open"] li')).toHaveCount(1);
   const inlineClose=dialog.getByRole('button',{name:'Close tab '+titles[18],exact:true});
   const closeBounds=await inlineClose.boundingBox();assert.ok(closeBounds.width>=24&&closeBounds.height>=24);
-  // Observe actual popover dismissal and selected-tab focus ordering.
+  // Observe actual selected-tab focus and popover DOM removal.
   await dialog.evaluate((element,id)=>{
    const events=[];
    const focused=event=>{if(event.target.dataset?.artifactId===id)events.push({event:'selected-tab-focus',popoverConnected:element.isConnected})};
@@ -732,10 +732,10 @@ try{
    document.addEventListener('focusin',focused);
   },ids[18]);
   await dialog.locator('li').getByRole('button',{name:titles[18]+' markdown',exact:true}).click();
-  await expect(dialog).not.toBeVisible();await expect(strip.getByRole('tab',{name:titles[18],exact:true})).toBeFocused();
+  await expect(page.locator('.a-canvas-docs-popover')).toHaveCount(0);
+  await expect(strip.getByRole('tab',{name:titles[18],exact:true})).toBeFocused();
   const order=await page.evaluate(()=>{const value=window.canvasFocusOrder;value.restore();delete window.canvasFocusOrder;return value.events});
   assert.ok(order.some(row=>row.event==='selected-tab-focus'),'Selecting from the documents popover must focus the selected tab');
-  await expect(dialog).toHaveCount(0);
   report.focusOrder=order;
   assert.equal((await state()).canvas.id,ids[18]);
   await documents().click();await search.fill('');await page.keyboard.press('Escape');await expect(documents()).toBeFocused();
