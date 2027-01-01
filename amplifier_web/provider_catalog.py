@@ -21,7 +21,10 @@ def _packaged_runtime_info(home):
         return None
     try:
         from .consumer_updates import running_runtime
-        runtime = running_runtime(home)
+        try:
+            runtime = running_runtime(home, verify_files=False)
+        except TypeError:
+            runtime = running_runtime(home)
         if runtime is not None:
             sources_path = Path(runtime.folder) / 'runtime' / 'sources.json'
             if sources_path.is_file():
@@ -581,7 +584,7 @@ def require_mounted_binding(coordinator, instance, expected, *, catalog=False):
 
 class ProviderCatalog:
     def __init__(self, path=None, *, ttl=None, retry_after=None, clock=time.time,
-                 max_entries=128, max_bytes=3_900_000, max_age=None):
+                 max_entries=128, max_bytes=3_900_000, max_age=None, on_background_update=None):
         self.entries = {}
         self.loaded_at = {}
         self.failed_at = {}
@@ -591,6 +594,7 @@ class ProviderCatalog:
         self.load_limit = asyncio.Semaphore(3)
         self.path = Path(path) if path else None
         self.ttl, self.retry_after, self.clock = ttl, retry_after, clock
+        self.on_background_update = on_background_update
         self.saved = {}
         self.max_entries, self.max_bytes, self.max_age = max_entries, max_bytes, max_age
         self.sizes = {}
@@ -774,7 +778,70 @@ class ProviderCatalog:
         except OSError:
             pass  # A read-only cache must never prevent using a provider.
 
-    async def get(self, key, loader, refresh=False, *, revision=None, silent=False):
+    def _start_load(self, key, loader, *, revision=None, silent=False, background=False):
+        has_cached = key in self.loaded_at
+        is_silent = bool(silent and has_cached)
+        if is_silent:
+            self.silent_pending.add(key)
+
+        async def load():
+            try:
+                async with self.load_limit:
+                    result = await loader()
+                self.put(key, result, revision=revision)
+                if background and callable(self.on_background_update):
+                    try:
+                        self.on_background_update(key)
+                    except Exception:
+                        pass
+                return result
+            except CatalogInvalidated:
+                self.discard(key)
+                raise
+            except Exception as exc:
+                if key in self.silent_pending and key in self.loaded_at:
+                    # Silent background refresh failure keeps the valid cached entry clean.
+                    raise
+                message, diagnostic = public_failure(exc)
+                self.entries[key] = (self.peek(key), message)
+                self.failed_at[key] = self.clock()
+                self.sizes[key] = len(json.dumps(self.entries[key]).encode()) + len(fingerprint(key)) + 8
+                self.saved[fingerprint(key)] = {
+                    'at': self.failed_at[key], 'failedAt': self.failed_at[key],
+                    'loadedAt': self.loaded_at.get(key),
+                    'result': self.peek(key), 'error': message,
+                    **({'implementation': revision} if revision is not None else {}),
+                    'diagnostic': diagnostic}
+                self._trim()
+                self._persist()
+                if background and callable(self.on_background_update):
+                    try:
+                        self.on_background_update(key)
+                    except Exception:
+                        pass
+                raise
+            finally:
+                self.pending.pop(key, None)
+                self.pending_revisions.pop(key, None)
+                self.silent_pending.discard(key)
+
+        self.pending_revisions[key] = revision
+        task = asyncio.create_task(load())
+        if background:
+            task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+        self.pending[key] = task
+        return task
+
+    def schedule(self, key, loader, *, revision=None, silent=False):
+        """Start a single-flight background discovery task without awaiting it."""
+        self.peek(key)
+        if key in self.pending:
+            if not silent:
+                self.silent_pending.discard(key)
+            return
+        self._start_load(key, loader, revision=revision, silent=silent, background=True)
+
+    async def get(self, key, loader, refresh=False, *, revision=None, silent=False, stale_while_revalidate=False):
         self.peek(key)
         same_revision = revision is None or self.revision(key) == revision
         if not refresh and same_revision:
@@ -783,6 +850,10 @@ class ProviderCatalog:
                 raise ValueError(error)
             if self.fresh(key):
                 return self.peek(key)
+            if stale_while_revalidate and key in self.loaded_at:
+                if key not in self.pending:
+                    self._start_load(key, loader, revision=revision, silent=True, background=True)
+                return self.peek(key)
         if key in self.pending and self.pending_revisions.get(key) != revision:
             # Observe the previous read before replacing it. Its own capture
             # guard refuses publication if the implementation changed meanwhile.
@@ -790,47 +861,13 @@ class ProviderCatalog:
                 await asyncio.shield(self.pending[key])
             except Exception:
                 pass
-            return await self.get(key, loader, refresh=refresh, revision=revision, silent=silent)
+            return await self.get(key, loader, refresh=refresh, revision=revision, silent=silent,
+                                  stale_while_revalidate=stale_while_revalidate)
         if key in self.pending and not silent:
             # An explicit caller joined a silent background refresh: surface progress.
             self.silent_pending.discard(key)
         if key not in self.pending:
-            has_cached = key in self.loaded_at
-            is_silent = bool(silent and has_cached)
-            if is_silent:
-                self.silent_pending.add(key)
-            async def load():
-                try:
-                    async with self.load_limit:
-                        result = await loader()
-                    self.put(key, result, revision=revision)
-                    return result
-                except CatalogInvalidated:
-                    self.discard(key)
-                    raise
-                except Exception as exc:
-                    if key in self.silent_pending and key in self.loaded_at:
-                        # Silent background refresh failure keeps the valid cached entry clean.
-                        raise
-                    message, diagnostic = public_failure(exc)
-                    self.entries[key] = (self.peek(key), message)
-                    self.failed_at[key] = self.clock()
-                    self.sizes[key] = len(json.dumps(self.entries[key]).encode()) + len(fingerprint(key)) + 8
-                    self.saved[fingerprint(key)] = {
-                        'at': self.failed_at[key], 'failedAt': self.failed_at[key],
-                        'loadedAt': self.loaded_at.get(key),
-                        'result': self.peek(key), 'error': message,
-                        **({'implementation': revision} if revision is not None else {}),
-                        'diagnostic': diagnostic}
-                    self._trim()
-                    self._persist()
-                    raise
-                finally:
-                    self.pending.pop(key, None)
-                    self.pending_revisions.pop(key, None)
-                    self.silent_pending.discard(key)
-            self.pending_revisions[key] = revision
-            self.pending[key] = asyncio.create_task(load())
+            self._start_load(key, loader, revision=revision, silent=silent)
         return copy.deepcopy(await asyncio.shield(self.pending[key]))
 
     def entry(self, key):

@@ -2,6 +2,7 @@
 from __future__ import annotations
 import copy
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import asyncio
 import hashlib
 import json
@@ -58,6 +59,16 @@ def credential_field(module):
     return 'github_token' if module=='provider-github-copilot' else 'api_key'
 
 COPILOT_ENV_ORDER = ('COPILOT_AGENT_TOKEN', 'COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN')
+
+# Providers whose live list_models() cold-starts a heavyweight external runtime
+# (e.g. Copilot SDK ~500 MB Electron subprocess). Non-refresh browsing/preflight
+# schedules discovery in the background instead of blocking synchronously; explicit
+# refresh and background warmers still await completion.
+HEAVY_LIST_MODELS_MODULES = frozenset({'provider-github-copilot'})
+
+# Background warmers set this so cached_probe awaits completion instead of
+# taking stale-while-revalidate or background scheduling while already off the user path.
+AWAIT_CATALOG_REFRESH: ContextVar[bool] = ContextVar('amplifier_web_await_catalog_refresh', default=False)
 
 
 def key_preview(module, value, env_name, *, configured=False):
@@ -566,8 +577,19 @@ class SetupManager:
                 failure = ValueError(message)
                 failure.diagnostic = {**diagnostic, 'connection': args.get('id')}
                 raise failure from None
+        stale_ok = (action == 'providers.models'
+                    and not args.get('refresh')
+                    and not args.get('silent')
+                    and not AWAIT_CATALOG_REFRESH.get())
+        if (stale_ok
+                and captured_row.get('module') in HEAVY_LIST_MODELS_MODULES
+                and self.catalog.peek(key) is None
+                and key not in self.catalog.failed_at):
+            self.catalog.schedule(key, load, revision=implementation)
+            return {'models': [], 'modelsProviderId': args['id'], 'modelsSupported': False}
         try:
-            result=await self.catalog.get(key,load,refresh=args.get('refresh',False), revision=implementation, silent=bool(args.get('silent')))
+            result=await self.catalog.get(key,load,refresh=args.get('refresh',False), revision=implementation,
+                                          silent=bool(args.get('silent')), stale_while_revalidate=stale_ok)
         except CatalogInvalidated:
             # One new observation after same-account credential renewal. Never
             # reuse a response across accounts or loop on continuously changing

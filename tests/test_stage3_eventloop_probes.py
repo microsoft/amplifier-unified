@@ -440,3 +440,347 @@ def test_access_mode_read_mode_closes_connection_on_success_and_error(tmp_path: 
     with pytest.raises(RuntimeError, match="boom"):
         access_mode.read_mode(tmp_path, str(tmp_path), "sess-1")
     assert closed_flags == [True, True]
+
+
+async def test_copilot_cold_providers_models_and_discover_catalog_do_not_block(tmp_path: Path, monkeypatch):
+    """Cold provider-github-copilot model listing schedules single-flight background discovery instead of blocking."""
+    from amplifier_web.preferences import SettingsStore
+    from amplifier_web.provider_catalog import model_key
+    from amplifier_web.service import AppService
+
+    class NoWorkers:
+        async def close(self):
+            pass
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setenv("GITHUB_TOKEN", "test-gh-token")
+    data_dir = tmp_path / "app"
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(data_dir))
+    service = AppService(data_dir, NoWorkers(), workspace=tmp_path)
+    service.management = Management(service)
+    SettingsStore(service.data_dir).update(
+        tmp_path,
+        "global",
+        lambda values: values.update(
+            config={
+                "providers": [
+                    {"id": "copilot", "module": "provider-github-copilot", "config": {}},
+                    {"id": "openai", "module": "provider-openai", "config": {"base_url": "https://fast.invalid"}},
+                ]
+            }
+        ),
+    )
+
+    copilot_started = asyncio.Event()
+    copilot_release = asyncio.Event()
+    calls: list[str] = []
+
+    async def fake_probe(self, action, args, workspace):
+        calls.append(args["id"])
+        if args["id"] == "copilot":
+            copilot_started.set()
+            await copilot_release.wait()
+            return {
+                "models": [{"id": "gpt-5-copilot"}],
+                "modelsSupported": True,
+                "modelsProvenance": "provider-api",
+                "providerMetadata": {"module": "provider-github-copilot", "info": {}},
+            }
+        return {
+            "models": [{"id": "gpt-5-fast"}],
+            "modelsSupported": True,
+            "modelsProvenance": "provider-api",
+            "providerMetadata": {"module": "provider-openai", "info": {}},
+        }
+
+    monkeypatch.setattr(SetupManager, "probe", fake_probe)
+    try:
+        manager = SetupManager(service.data_dir, catalog=service.management.provider_catalog)
+        copilot_key = manager.catalog_key({"id": "copilot"}, str(tmp_path))
+        service.state.setdefault("modelCatalogs", {})[copilot_key] = service.management.provider_catalog.entry(
+            model_key(copilot_key)
+        )
+
+        # Direct providers.models without refresh must return immediately while Copilot probes in background.
+        immediate = await asyncio.wait_for(
+            manager.perform("providers.models", {"id": "copilot", "workspace": str(tmp_path)}),
+            timeout=1.0,
+        )
+        assert immediate["models"] == []
+        assert immediate["modelsProviderId"] == "copilot"
+        await asyncio.wait_for(copilot_started.wait(), timeout=1.0)
+        assert service.management.provider_catalog.entry(model_key(copilot_key))["phase"] == "working"
+        assert service.management.provider_catalog.entry(model_key(copilot_key))["refreshing"] is True
+
+        # discover_catalog without refresh returns fast OpenAI models immediately and coalesces onto Copilot's single flight.
+        discovered = await asyncio.wait_for(manager.discover_catalog(str(tmp_path)), timeout=1.0)
+        openai_key = manager.catalog_key({"id": "openai"}, str(tmp_path))
+        assert [m["id"] for m in discovered["catalogs"][openai_key]["models"]] == ["gpt-5-fast"]
+        assert discovered["catalogs"][copilot_key]["phase"] == "working"
+        assert calls.count("copilot") == 1
+
+        # Releasing the background probe populates cache and publishes to service.state['modelCatalogs'].
+        copilot_release.set()
+        for _ in range(200):
+            if service.state["modelCatalogs"].get(copilot_key, {}).get("phase") == "ready":
+                break
+            await asyncio.sleep(0.01)
+        assert service.state["modelCatalogs"][copilot_key]["phase"] == "ready"
+        assert [m["id"] for m in service.state["modelCatalogs"][copilot_key]["models"]] == ["gpt-5-copilot"]
+
+        # Explicit refresh=True still awaits live discovery synchronously.
+        copilot_release.clear()
+        refresh_task = asyncio.create_task(
+            manager.perform("providers.models", {"id": "copilot", "workspace": str(tmp_path), "refresh": True})
+        )
+        await asyncio.sleep(0.02)
+        assert not refresh_task.done()
+        copilot_release.set()
+        refreshed = await asyncio.wait_for(refresh_task, timeout=1.0)
+        assert [m["id"] for m in refreshed["models"]] == ["gpt-5-copilot"]
+        assert calls.count("copilot") == 2
+    finally:
+        await service.close()
+
+
+async def test_stale_while_revalidate_and_warm_ordering(tmp_path: Path, monkeypatch):
+    """Stale-TTL reads return immediately and refresh in background; warm_providers orders light providers before heavy."""
+    from amplifier_web.preferences import SettingsStore
+    from amplifier_web.provider_catalog import ProviderCatalog, model_key
+    from amplifier_web.service import AppService
+
+    class NoWorkers:
+        async def close(self):
+            pass
+
+    monkeypatch.setenv("OPENAI_API_KEY", "test-openai-key")
+    monkeypatch.setenv("GITHUB_TOKEN", "test-gh-token")
+    data_dir = tmp_path / "app"
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(data_dir))
+    now = [1000.0]
+    updates_seen: list[tuple] = []
+    service = AppService(data_dir, NoWorkers(), workspace=tmp_path)
+    cache = ProviderCatalog(
+        data_dir / "cache" / "catalog.json",
+        ttl=60,
+        clock=lambda: now[0],
+        on_background_update=updates_seen.append,
+    )
+    service.management = Management(service)
+    service.management.provider_catalog = cache
+    SettingsStore(service.data_dir).update(
+        tmp_path,
+        "global",
+        lambda values: values.update(
+            config={
+                "providers": [
+                    {"id": "copilot", "module": "provider-github-copilot", "config": {}},
+                    {"id": "openai", "module": "provider-openai", "config": {"base_url": "https://fast.invalid"}},
+                ]
+            }
+        ),
+    )
+
+    version = [1]
+    gate = asyncio.Event()
+    gate.set()
+    probe_order: list[str] = []
+
+    async def fake_probe(self, action, args, workspace):
+        probe_order.append(args["id"])
+        await gate.wait()
+        return {
+            "models": [{"id": f"{args['id']}-v{version[0]}"}],
+            "modelsSupported": True,
+            "modelsProvenance": "provider-api",
+            "providerMetadata": {"module": "provider-openai", "info": {}},
+        }
+
+    monkeypatch.setattr(SetupManager, "probe", fake_probe)
+    try:
+        # 1) warm_providers sorts lightweight providers ahead of heavy providers (even with concurrency=1).
+        service.management.catalog_limit = asyncio.Semaphore(1)
+        manager = SetupManager(service.data_dir, catalog=cache)
+        await service.management.warm_providers(manager, str(tmp_path))
+        assert probe_order == ["openai", "copilot"]
+
+        # 2) Expire TTL (same revision): providers.models returns cached v1 immediately and refreshes v2 in background.
+        now[0] += 120.0
+        version[0] = 2
+        gate.clear()
+        stale_result = await asyncio.wait_for(
+            manager.perform("providers.models", {"id": "openai", "workspace": str(tmp_path)}),
+            timeout=1.0,
+        )
+        assert [m["id"] for m in stale_result["models"]] == ["openai-v1"]
+        gate.set()
+        openai_key = model_key(manager.catalog_key({"id": "openai"}, str(tmp_path)))
+        for _ in range(200):
+            if openai_key in updates_seen:
+                break
+            await asyncio.sleep(0.01)
+        assert openai_key in updates_seen
+        assert [m["id"] for m in cache.peek(openai_key)["models"]] == ["openai-v2"]
+
+        # 3) Revision mismatch does NOT serve stale-while-revalidate; it awaits the new implementation.
+        gate.clear()
+        version[0] = 3
+        monkeypatch.setattr(SetupManager, "catalog_revision", lambda self, args, ws: "new-impl-rev")
+        rev_task = asyncio.create_task(
+            manager.perform("providers.models", {"id": "openai", "workspace": str(tmp_path)})
+        )
+        await asyncio.sleep(0.02)
+        assert not rev_task.done()
+        gate.set()
+        rev_result = await asyncio.wait_for(rev_task, timeout=1.0)
+        assert [m["id"] for m in rev_result["models"]] == ["openai-v3"]
+    finally:
+        await service.close()
+
+
+async def test_next_message_prepare_does_not_block_on_cold_copilot(tmp_path: Path, monkeypatch):
+    """next_message_configuration.prepare() returns immediately when a cold Copilot connection is selected."""
+    from amplifier_web import next_message_configuration
+    from amplifier_web.preferences import SettingsStore
+    from amplifier_web.service import AppService
+
+    class NoWorkers:
+        async def close(self):
+            pass
+
+    monkeypatch.setenv("GITHUB_TOKEN", "test-gh-token")
+    data_dir = tmp_path / "app"
+    monkeypatch.setenv("AMPLIFIER_WEB_HOME", str(data_dir))
+    service = AppService(data_dir, NoWorkers(), workspace=tmp_path)
+    service.management = Management(service)
+    SettingsStore(service.data_dir).update(
+        tmp_path,
+        "global",
+        lambda values: values.update(
+            config={"providers": [{"id": "copilot", "module": "provider-github-copilot", "config": {}}]}
+        ),
+    )
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocked_probe(self, action, args, workspace):
+        started.set()
+        await release.wait()
+        return {"models": [{"id": "gpt-5"}], "modelsSupported": True, "modelsProvenance": "provider-api"}
+
+    monkeypatch.setattr(SetupManager, "probe", blocked_probe)
+    try:
+        await service.dispatch("session.create", {"title": "cold-copilot-send"})
+        session = service._session()
+        session["pendingModelSelection"] = {"instance": "copilot", "model": "gpt-5"}
+        prepared, guard = await asyncio.wait_for(
+            next_message_configuration.prepare(service, dict(session)),
+            timeout=1.0,
+        )
+        guard()
+        assert prepared["pendingModelSelection"] == {"instance": "copilot", "model": "gpt-5"}
+        await asyncio.wait_for(started.wait(), timeout=1.0)
+        release.set()
+    finally:
+        release.set()
+        await service.close()
+
+
+async def test_verified_runtime_shared_prewarmed_and_packaged_catalog_keys_skip_full_hash(tmp_path: Path, monkeypatch):
+    """Process-wide verified runtime reuse eliminates duplicate validate_bundle(), prewarm runs off first reply, and _packaged_runtime_info uses manifest-only verification."""
+    from amplifier_web import consumer_runtime, consumer_updates, provider_catalog
+    from amplifier_web.worker_diagnostics import StartupTimings
+
+    runtime.clear_probe_runtime_cache()
+    consumer_updates._observed_runtime.cache_clear()
+    consumer_updates._observed_runtime_manifest.cache_clear()
+    assert "manager.catalog.keys" in StartupTimings.PHASES
+
+    home = tmp_path / "home"
+    home.mkdir()
+    payload = tmp_path / "payload"
+    (payload / "python").mkdir(parents=True)
+    (payload / "runtime").mkdir(parents=True)
+    manifest_path = payload / "bundle.json"
+    manifest_path.write_text('{"v": 1}', encoding="utf-8")
+    sources_path = payload / "runtime" / "sources.json"
+    sources_path.write_text('{"schema_version": 1, "sources": []}', encoding="utf-8")
+    checksum = "a" * 64
+    selected = PackagedRuntime(
+        folder=payload.resolve(),
+        sha256=checksum,
+        sources=(),
+        local_roots=(),
+        manifest={"python": "python/python.exe" if os.name == "nt" else "python/bin/python3.13", "runtime": {"profiles": ["work"]}},
+    )
+
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE", str(payload))
+    monkeypatch.setenv("AMPLIFIER_CONSUMER_BUNDLE_SHA256", checksum)
+    monkeypatch.setenv("AMPLIFIER_RUNTIME_IMMUTABLE", "1")
+    monkeypatch.setattr(consumer_updates.sys, "prefix", str((payload / "python").resolve()))
+    monkeypatch.setattr(runtime.sys, "prefix", str((payload / "python").resolve()))
+    monkeypatch.setattr(consumer_updates, "runtime_qualification", lambda _h, _f: ({"version": "1.0.0"}, ("qual", 1)))
+    monkeypatch.setattr(consumer_updates, "runtime_delivery", lambda _r, _v: {"kind": "composed"})
+
+    full_loads: list[Path] = []
+    manifest_loads: list[Path] = []
+
+    def track_full(folder, *, expected_sha256):
+        full_loads.append(Path(folder))
+        if (Path(folder) / "bundle.json").read_text(encoding="utf-8") != '{"v": 1}':
+            raise ValueError("Bundle differs from the selected release")
+        return selected
+
+    def track_fast(folder, *, expected_sha256):
+        manifest_loads.append(Path(folder))
+        if (Path(folder) / "runtime" / "sources.json").read_text(encoding="utf-8") != '{"schema_version": 1, "sources": []}':
+            raise ValueError("Runtime sources tampered")
+        return selected
+
+    monkeypatch.setattr(consumer_runtime, "load_runtime", track_full)
+    monkeypatch.setattr(consumer_updates, "load_runtime", track_full)
+    monkeypatch.setattr(consumer_runtime, "_load_runtime_for_worker", track_fast)
+
+    try:
+        # 1) _packaged_runtime_info (used by host/session.py mounted_catalog_keys) must NOT trigger full validate_bundle().
+        info = provider_catalog._packaged_runtime_info(home)
+        assert info is not None
+        got_sources, digest = info
+        assert got_sources == sources_path.resolve() and digest == checksum
+        assert full_loads == []
+        assert len(manifest_loads) == 1
+
+        # Repeated calls hit _observed_runtime_manifest cache without re-reading.
+        assert provider_catalog._packaged_runtime_info(home) == info
+        assert len(manifest_loads) == 1
+
+        # Tampering runtime/sources.json invalidates _observed_runtime_manifest immediately (non-vacuous).
+        saved_sources = sources_path.read_bytes()
+        sources_path.write_bytes(saved_sources + b"\n")
+        with pytest.raises(ValueError, match="tampered"):
+            consumer_updates.running_runtime(home, verify_files=False)
+        assert len(manifest_loads) == 2
+        sources_path.write_bytes(saved_sources)
+
+        # 2) prewarm_consumer_runtime() verifies once in background, then running_runtime, RuntimeManager, and probe_command all reuse it!
+        mgr = runtime.RuntimeManager()
+        mgr.home = home
+        await mgr.prewarm_consumer_runtime()
+        assert len(full_loads) == 1
+        assert consumer_updates.running_runtime(home).sha256 == checksum
+        assert mgr._load_consumer_runtime(selected.folder, checksum).sha256 == checksum
+        assert runtime.probe_command(tmp_path / "provider_probe.py")[-1].endswith("provider_probe.py")
+        assert len(full_loads) == 1
+
+        # Mutating bundle.json invalidates the shared cache immediately.
+        saved_manifest = manifest_path.read_bytes()
+        manifest_path.write_bytes(saved_manifest + b"\n")
+        with pytest.raises(ValueError, match="Bundle differs"):
+            mgr._load_consumer_runtime(selected.folder, checksum)
+        assert len(full_loads) == 2
+        manifest_path.write_bytes(saved_manifest)
+    finally:
+        runtime.clear_probe_runtime_cache()
+        consumer_updates._observed_runtime.cache_clear()
+        consumer_updates._observed_runtime_manifest.cache_clear()

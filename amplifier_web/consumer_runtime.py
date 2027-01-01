@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import threading
 import tomllib
 from urllib.parse import unquote, urlsplit
 
@@ -512,6 +513,78 @@ def load_runtime(folder: Path, *, expected_sha256: str, check_cancelled=None) ->
     folder = _ordinary_path(folder)
     manifest = validate_bundle(folder, expected_sha256=expected_sha256, check_cancelled=check_cancelled)
     return _from_verified_manifest(folder, manifest, expected_sha256, check_cancelled=check_cancelled)
+
+
+_VERIFIED_RUNTIME_LOCK = threading.Lock()
+_VERIFIED_RUNTIMES: dict[tuple, tuple[object, PackagedRuntime]] = {}
+_MAX_VERIFIED_RUNTIMES = 8
+
+
+def _canonical_runtime_folder(folder: Path | str) -> str:
+    path = Path(folder)
+    try:
+        return str(path.resolve())
+    except OSError:
+        return str(path)
+
+
+def _manifest_file_signature(folder: Path | str):
+    info = (Path(folder) / "bundle.json").stat()
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def record_verified_runtime(
+    folder: Path | str,
+    checksum: str,
+    manifest_signature,
+    runtime: PackagedRuntime,
+    *,
+    loader=None,
+    qualification=None,
+) -> None:
+    """Record a full-verified PackagedRuntime for process-wide reuse across managers and probes."""
+    loader = load_runtime if loader is None else loader
+    key = (_canonical_runtime_folder(folder), checksum, manifest_signature, qualification)
+    with _VERIFIED_RUNTIME_LOCK:
+        _VERIFIED_RUNTIMES.pop(key, None)
+        _VERIFIED_RUNTIMES[key] = (loader, runtime)
+        while len(_VERIFIED_RUNTIMES) > _MAX_VERIFIED_RUNTIMES:
+            _VERIFIED_RUNTIMES.pop(next(iter(_VERIFIED_RUNTIMES)))
+
+
+def cached_load_runtime(
+    folder: Path | str,
+    checksum: str,
+    *,
+    qualification=None,
+    loader=None,
+) -> PackagedRuntime:
+    """Reuse one full bundle verification across host RuntimeManagers and probe commands.
+
+    Keyed by canonical folder, expected SHA-256, bundle.json stat signature,
+    optional qualification witness, and loader object identity. Concurrent callers
+    coalesce onto a single verification under _VERIFIED_RUNTIME_LOCK.
+    """
+    path = Path(folder)
+    loader = load_runtime if loader is None else loader
+    with _VERIFIED_RUNTIME_LOCK:
+        signature = _manifest_file_signature(path)
+        key = (_canonical_runtime_folder(path), checksum, signature, qualification)
+        entry = _VERIFIED_RUNTIMES.get(key)
+        if entry is not None and entry[0] is loader:
+            return entry[1]
+        result = loader(path, expected_sha256=checksum)
+        _VERIFIED_RUNTIMES.pop(key, None)
+        _VERIFIED_RUNTIMES[key] = (loader, result)
+        while len(_VERIFIED_RUNTIMES) > _MAX_VERIFIED_RUNTIMES:
+            _VERIFIED_RUNTIMES.pop(next(iter(_VERIFIED_RUNTIMES)))
+        return result
+
+
+def clear_verified_runtime_cache() -> None:
+    """Reset the process-wide verified PackagedRuntime reuse cache (primarily for tests)."""
+    with _VERIFIED_RUNTIME_LOCK:
+        _VERIFIED_RUNTIMES.clear()
 
 
 def _load_runtime_for_worker(folder: Path, *, expected_sha256: str) -> PackagedRuntime:

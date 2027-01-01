@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import os
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -214,6 +215,10 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
         if warm_defaults:
             from .default_environment_bootstrap import bootstrap_default_capabilities
             service.management.background(bootstrap_default_capabilities(service))
+    if (real_runtime and os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
+            and os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
+            and callable(getattr(service.runtime, 'prewarm_consumer_runtime', None))):
+        service.management.background(service.runtime.prewarm_consumer_runtime())
     from .updates import UpdateManager
     service.update_manager = UpdateManager(service)
     if candidate_wheel:

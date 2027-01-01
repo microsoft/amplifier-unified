@@ -1724,12 +1724,13 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
     session = None
     approvals = Approvals(runtime, None if side_chat is not None else ask,
                           coordinator=lambda: session.coordinator if session else None)
-    from ..provider_catalog import mounted_catalog_keys
-    catalog_sources={row.get('instance_id') or row.get('id') or row['module'].removeprefix('provider-'):
-        module_source(config,snapshot,row['module'],row.get('source'),components)
-        for row in prepared.mount_plan.get('providers',[])}
-    catalog_keys=mounted_catalog_keys(config.home,config.workspace,prepared.mount_plan.get('providers',[]),catalog_sources)
-    connection_keys=mounted_catalog_keys(config.home,config.workspace,prepared.mount_plan.get('providers',[]),catalog_sources,binding=True)
+    with startup_timing.phase('manager.catalog.keys'):
+        from ..provider_catalog import mounted_catalog_keys
+        catalog_sources={row.get('instance_id') or row.get('id') or row['module'].removeprefix('provider-'):
+            module_source(config,snapshot,row['module'],row.get('source'),components)
+            for row in prepared.mount_plan.get('providers',[])}
+        catalog_keys=mounted_catalog_keys(config.home,config.workspace,prepared.mount_plan.get('providers',[]),catalog_sources)
+        connection_keys=mounted_catalog_keys(config.home,config.workspace,prepared.mount_plan.get('providers',[]),catalog_sources,binding=True)
     try:
         from .initialization import initialization_hooks
         from .model_selection import prepare_default_routing

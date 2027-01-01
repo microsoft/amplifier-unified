@@ -684,22 +684,38 @@ class RuntimeManager:
         self.retention.wake()
 
     def _load_consumer_runtime(self, folder, checksum, *, qualification=None):
-        """Reuse this manager's verification for one exact immutable package."""
+        """Reuse process-wide verification for one exact immutable package."""
         from . import consumer_runtime
-        from .consumer_updates import _file_signature
-        folder = Path(folder)
-        lock = getattr(self, '_consumer_runtime_lock', None)
-        if lock is None:
-            lock = threading.Lock()
-            self._consumer_runtime_lock = lock
-        loader = consumer_runtime.load_runtime
-        with lock:
-            key = (str(folder), checksum, _file_signature(folder / 'bundle.json'), qualification)
-            cached = getattr(self, '_consumer_runtime_cache', None)
-            if cached is None or cached[0] != key or cached[2] is not loader:
-                cached = (key, loader(folder, expected_sha256=checksum), loader)
-                self._consumer_runtime_cache = cached
-            return cached[1]
+        return consumer_runtime.cached_load_runtime(
+            folder, checksum, qualification=qualification, loader=consumer_runtime.load_runtime
+        )
+
+    async def prewarm_consumer_runtime(self) -> None:
+        """Pre-verify the selected immutable consumer bundle off the first-reply critical path."""
+        if self.command or self._closed:
+            return
+        bundle = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE')
+        checksum = os.environ.get('AMPLIFIER_CONSUMER_BUNDLE_SHA256')
+        if not bundle or not checksum:
+            return
+        def _warm():
+            if self._closed:
+                return
+            if os.environ.get('AMPLIFIER_RUNTIME_IMMUTABLE') == '1':
+                try:
+                    same_prefix = Path(sys.prefix).resolve() == Path(bundle).resolve() / 'python'
+                except OSError:
+                    same_prefix = False
+                if same_prefix:
+                    from .consumer_updates import running_runtime
+                    running_runtime(self.home)
+                    return
+            self._load_consumer_runtime(bundle, checksum)
+        try:
+            await asyncio.to_thread(_warm)
+        except Exception:
+            # Actual chat admission will surface any real verification failure cleanly.
+            pass
 
     def _consumer_runtime(self, generation, *, home=None, session=None):
         """Choose executable bytes, independently of custom content readiness.
@@ -3262,10 +3278,12 @@ _PROBE_RUNTIME_MANAGER: RuntimeManager | None = None
 
 
 def clear_probe_runtime_cache() -> None:
-    """Reset the shared probe RuntimeManager cache (primarily for tests)."""
+    """Reset the shared probe RuntimeManager and verified runtime caches (primarily for tests)."""
     global _PROBE_RUNTIME_MANAGER
+    from . import consumer_runtime
     with _PROBE_RUNTIME_LOCK:
         _PROBE_RUNTIME_MANAGER = None
+    consumer_runtime.clear_verified_runtime_cache()
 
 
 def probe_command(script: Path | str, *, home=None, release=_CURRENT_GENERATION) -> list[str]:
