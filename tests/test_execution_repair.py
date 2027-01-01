@@ -361,3 +361,27 @@ def test_repair_paused_supports_mixed_room_with_participant_only_execution_id(pa
         app='amplifier-unified-setup'
     )
     adoption_lease.release()
+
+    # An explicit native participant without executionSessionId while stale runtimeSessionId exists
+    # must resolve nativeExecutionId to row['id'] (matching runtime) rather than stale runtimeSessionId.
+    unbound = {
+        **copy.deepcopy(base),
+        'id': 'unbound-native',
+        'runtimeSessionId': 'stale-runtime-id',
+        'status': 'idle',
+        'workers': [],
+        'participants': [
+            {'id': 'local', 'kind': 'native-amplifier', 'label': 'Amplifier', 'status': 'idle', 'capabilities': {}},
+        ],
+    }
+    state_u = load(paused)
+    state_u['sessions'].append(unbound)
+    with sqlite3.connect(paused.home / 'app.sqlite3') as db:
+        result_u = session_projection.persist(paused.home, state_u, {}, db=db, pending_execution={})
+        refs_u = {row['id']: row for row in result_u['sessions']}
+        state_records.save(db, state_u, refs_u, {'unbound-native'})
+        HistoryDirectory(None, db=db, snapshot=True).sync([unbound], state_u)
+        db.commit()
+    snapshot_u = consumer_adoption._snapshot(paused.home, locations=paused.locations)
+    snap_unbound = next(row for row in snapshot_u['sessions'] if row['id'] == 'unbound-native')
+    assert snap_unbound['nativeExecutionId'] == 'unbound-native'

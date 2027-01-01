@@ -19,6 +19,7 @@ SETUP = {'type': 'object', 'properties': {
     'externalAgentId': {'type': 'string', 'minLength': 1, 'maxLength': 100},
     'externalAgentIds': {'type': 'array', 'items': {'type': 'string', 'minLength': 1, 'maxLength': 100},
                          'uniqueItems': True},
+    'includeLocalAgent': {'type': 'boolean'},
     'bundle': {'type': 'string', 'maxLength': 2000},
     'selection': SELECTION}, 'additionalProperties': False}
 # One saved new-chat default, exactly as save_new_chat_default() writes it.

@@ -159,13 +159,13 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
                                  f" Conversation {row['id']}: {reason}.")
             task = row.get("task") or {}
             queue = row.get("queuedMessages") or {}
-            native_id = native_execution_id(row)
+            resolved_id = native_execution_id(row) or row["id"]
             legacy_id = row.get("runtimeSessionId") or row.get("nativeIdentity") or row["id"]
             rows.append({**{key: row.get(key) for key in (
                 "id", "workspace", "workingDirectory", "runtimeSessionId", "nativeIdentity",
                 "interruptionRevision", "executionRevision", "configurationRevision",
                 "configurationPendingRevision", "nextMessageRevision", "nextMessage", "lastInputId")},
-                **({"nativeExecutionId": native_id} if native_id and native_id != legacy_id else {}),
+                **({"nativeExecutionId": resolved_id} if resolved_id != legacy_id else {}),
                 **({"configurationHoldSha256": _hash(json.dumps({key: value for key, value in row.items()
                     if key.startswith("configuration") or key == "pendingConfiguration"},
                     sort_keys=True, separators=(",", ":")).encode())} if held else {}),

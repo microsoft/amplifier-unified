@@ -373,7 +373,7 @@ _NATIVE_BUSY_STATUSES = frozenset({'starting', 'working', 'running'})
 
 
 def native_participant_status(session) -> str:
-    """Return the local ``native-amplifier`` participant status (or session status for native chats)."""
+    """Return the local ``native-amplifier`` participant status (or session status for non-mixed chats)."""
     if not isinstance(session, dict):
         return 'idle'
     if is_mixed_conversation(session):
