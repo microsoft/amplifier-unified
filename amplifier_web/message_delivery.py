@@ -83,8 +83,9 @@ def contains_input(messages, input_id):
 def saved_delivery(session, input_id):
     from amplifier_foundation.session.history import SessionHistoryStore
     from amplifier_foundation.session.jsonl import TranscriptIndex
+    from .conversation_participants import native_execution_id
     from .session_files import sessions_dir, validate_id
-    identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    identity = native_execution_id(session) or session['id']
     validate_id(identity)
     path = sessions_dir(session['workspace']) / identity / 'transcript.jsonl'
     try:

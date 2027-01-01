@@ -949,6 +949,23 @@ async def test_mixed_room_draft_validation_and_access_set_native_propagation(iso
         assert delivery_receipt['result']['delivery'] == 'accepted'
         assert delivery_receipt['result']['source']['nativeIdentity'] == exec_id
         assert probed == [(exec_id, 'in-local-delivery')]
+
+        # Without a live worker, real saved_delivery() must also look up transcript.jsonl under
+        # the participant-only executionSessionId (not the public conversation ID).
+        from amplifier_web.message_delivery import saved_delivery
+        from amplifier_web.session_files import sessions_dir
+        exec_dir = sessions_dir(str(ws)) / exec_id
+        exec_dir.mkdir(parents=True, exist_ok=True)
+        (exec_dir / 'transcript.jsonl').write_text(
+            json.dumps({
+                'role': 'user',
+                'content': 'Saved native proof',
+                'metadata': {'amplifier_input': {'id': 'in-saved-proof'}},
+            }) + '\n',
+            encoding='utf-8',
+        )
+        assert saved_delivery(session, 'in-saved-proof') == 'accepted'
+        assert saved_delivery(session, 'in-missing-proof') == 'unknown'
     finally:
         await app.close()
 
