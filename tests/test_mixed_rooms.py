@@ -386,13 +386,21 @@ async def test_mixed_room_stop_failure_and_superseding_send(isolated_env, tmp_pa
         runtime.fail_stop = False
         stop_gate = asyncio.Event()
         stop_reached = asyncio.Event()
+        native_stop_gate = asyncio.Event()
+        native_stop_reached = asyncio.Event()
         orig_ext_stop = app.external_conversations.stop
+        orig_runtime_stop = runtime.stop
         orig_runtime_send = runtime.send
 
         async def gated_ext_stop(target_sid, *, interruption_revision=None):
             stop_reached.set()
             await stop_gate.wait()
             return await orig_ext_stop(target_sid, interruption_revision=interruption_revision)
+
+        async def gated_runtime_stop(target_sid, *, reason='stopped'):
+            native_stop_reached.set()
+            await native_stop_gate.wait()
+            return await orig_runtime_stop(target_sid, reason=reason)
 
         async def silent_hold_send(target_session, text, input_id, emit):
             runtime.sent.append((target_session['id'], text, input_id))
@@ -403,6 +411,7 @@ async def test_mixed_room_stop_failure_and_superseding_send(isolated_env, tmp_pa
             # Intentionally emit nothing on release so ONLY Stop's 'stopped' event settles native!
 
         app.external_conversations.stop = gated_ext_stop
+        runtime.stop = gated_runtime_stop
         runtime.send = silent_hold_send
         runtime.hold_event = asyncio.Event()
         runtime.entered_hold = asyncio.Event()
@@ -414,7 +423,7 @@ async def test_mixed_room_stop_failure_and_superseding_send(isolated_env, tmp_pa
         rev_before = session.get('interruptionRevision', 0)
         await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-race-1')
         assert session['interruptionRevision'] == rev_before + 1
-        await asyncio.wait_for(stop_reached.wait(), timeout=5)
+        await asyncio.wait_for(asyncio.gather(stop_reached.wait(), native_stop_reached.wait()), timeout=5)
 
         # Register BOTH an older pending approval (rev_before) and a newer one (rev_before + 1)
         # BEFORE external_conversations.stop reaches approvals.expire().
@@ -430,12 +439,13 @@ async def test_mixed_room_stop_failure_and_superseding_send(isolated_env, tmp_pa
         app.external_conversations.approvals.pending['external:new-1'] = (
             sid, 'soren', newer_turn, None, newer_future, newer_card,
         )
-        # Admit a newer @soren turn while Stop is still gated.
+        # Admit a newer @soren turn while BOTH native and external Stop are deterministically gated.
         await app.dispatch(
             'conversation.send', {'sessionId': sid, 'text': 'Fresh after stop', 'recipientAgentId': 'soren'},
             command_id='msg-ext-after-stop',
         )
-        # Release the gated Stop and silent native send.
+        # Release BOTH Stop gates and the silent native send.
+        native_stop_gate.set()
         stop_gate.set()
         runtime.hold_event.set()
         await asyncio.wait_for(active_local, timeout=10)
@@ -455,6 +465,7 @@ async def test_mixed_room_stop_failure_and_superseding_send(isolated_env, tmp_pa
         # (c) Superseded Stop (broadcast arrives before gated _stop runs) MUST still cancel older external turns
         #     without cancelling the newer broadcast turn.
         app.external_conversations.stop = orig_ext_stop
+        runtime.stop = orig_runtime_stop
         runtime.send = orig_runtime_send
         runtime.hold_event = None
         stop_fn_gate = asyncio.Event()
