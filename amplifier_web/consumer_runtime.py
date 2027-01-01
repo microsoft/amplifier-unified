@@ -32,9 +32,8 @@ from .consumer_bundles import (
 
 _WINDOWS_MAX_PATH = 260
 _WINDOWS_DIR_MAX_PATH = 248
-# Accept both compact 8-hex (`runtime/<8 hex>`) and legacy 24-hex
-# (`runtime/sources/<24 hex>`) packaged source roots so existing installed
-# runtimes continue verifying alongside compact Windows-budgeted releases.
+# Accept both layouts: Windows payloads use compact `runtime/<8 hex>` roots;
+# Linux, macOS and retained payloads use `runtime/sources/<24 hex>`.
 _PACKAGED_SOURCE_ROOT_RE = re.compile(r"runtime/(?:sources/[a-f0-9]{24}|[a-f0-9]{8})")
 
 

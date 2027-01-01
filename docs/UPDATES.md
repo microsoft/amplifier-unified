@@ -490,20 +490,52 @@ reaches it first. It also needs that version's probe as the new frozen fixture,
 and the new version in `UPDATE_FLOOR` of `scripts/release.py`, which the refusal
 names.
 
-### Packaged runtime source layout floor: `bootstrap/python` 0.145.31
+### Packaged runtime source layout: compact roots on Windows only
 
-Packaged consumer hosts validate candidate runtime-source manifests during
-`bootstrap-artifact-compatibility` and startup using their permanent on-disk
-`bootstrap/python` launcher (installed by the native installer and not replaced
-by ordinary application self-updates). Release 0.145.31 added the dual-format
-reader accepting both legacy `runtime/sources/<24-hex>` and compact
-`runtime/<8-hex>` roots (`#3230`). However, any host whose on-disk
-`bootstrap/python` predates `0.145.31` still enforces
-`runtime/sources/[a-f0-9]{24}` and rejects compact-root runtime archives with
-`ValueError: Duplicate or invalid runtime source identity` even if its running
-application generation is `0.145.31+`. Keep `DEFAULT_COMPACT_ROOTS = False` in
-`scripts/consumer_runtime_sources.py` until existing launchers migrate to a
-`0.145.31+` `bootstrap/python`.
+A complete payload stores each runtime source below one of two roots (`#3230`):
+
+| Build target | Default root | Reason |
+| --- | --- | --- |
+| `windows-*` | `runtime/<8-hex>` (compact) | The legacy root does not fit Windows MAX_PATH. |
+| `linux-*`, `darwin-*` | `runtime/sources/<24-hex>` (legacy) | There is no path limit to meet, and every launcher reads it. |
+
+`default_compact_roots(target)` in `scripts/consumer_runtime_sources.py` makes
+this choice. `scripts/package_consumer_host.py --compact-roots` or
+`--legacy-roots` replaces it for one build. A build stops when a source file or
+folder is over the compact Windows budget (259 and 247 characters at the longest
+installation folder). In the legacy layout, the extra 24 characters are not held
+to that budget.
+
+The layout is part of the runtime, not of the app. A release that reuses a
+published runtime keeps that runtime's layout. Windows gets compact roots only
+when its runtime is built again (`scripts/refresh_runtimes.py`).
+
+#### Windows launchers before 0.145.31
+
+Launchers of 0.145.31 and later read both roots. An earlier launcher reads only
+the legacy root, even when the app version that it starts is newer. On Windows,
+the launcher is `host` (or the script installation), and a launcher refresh
+replaces `host` with the active app version. A PC whose launcher is still
+earlier than 0.145.31 cannot use a compact payload:
+
+- Amplifier refuses the payload before it waits for active work. It keeps the
+  running app and the active work, and reports `native-installer-required`:
+  run the Amplifier installer again. Chats and settings are kept.
+- An app version without this early check also refuses the payload, but only
+  after it waits for work, and its message does not name the installer.
+- After the installer or a launcher refresh, the same compact update works.
+
+A channel offers only its latest version, so such a PC gets no legacy release in
+between. Name the installer step in the release note of the first compact
+Windows runtime. To go back, make `default_compact_roots` return `False`, build
+the Windows runtimes again and publish a newer version. Published releases do
+not change, and every launcher that reads compact roots also reads legacy ones.
+
+#### Linux and macOS
+
+Keep Linux and macOS on the legacy root. No app update replaces their
+`bootstrap/python`, so a compact payload would make every installation with a
+launcher before 0.145.31 run the installer again.
 
 The on-disk launcher must read a complete payload before Amplifier waits for
 active work to finish. A packaged host always asks the launcher at staging. An
