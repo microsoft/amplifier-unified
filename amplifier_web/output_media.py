@@ -531,6 +531,49 @@ class Media:
         self.app._session(sid, hydrate=False)
         return client
 
+    def linked_message_ids(self, sid):
+        """Return (has_linked_media, message_ids) from the partial media index.
+
+        Uses output_linked_media on output_records(session_id) WHERE kind='media'
+        AND linked=1 so chats without linked media stop at one empty index probe.
+        Presence only; canonical reads keep full message and byte authority.
+        """
+        rows = self.app.db.execute(
+            """SELECT json_extract(value,'$.origin.messageId') FROM output_records
+               WHERE session_id=? AND json_extract(value,'$.kind')='media'
+               AND json_extract(value,'$.linked')=1""",
+            (sid,),
+        ).fetchall()
+        if not rows:
+            return False, frozenset()
+        return True, frozenset(mid for (mid,) in rows if isinstance(mid, str) and mid)
+
+    @staticmethod
+    def annotate_messages(messages, linked_ids):
+        """Mark projected assistant messages that own linked media without mutating inputs."""
+        if not linked_ids or not messages:
+            return messages
+
+        def _eligible(row):
+            return (
+                isinstance(row, dict)
+                and row.get('id') in linked_ids
+                and row.get('role') == 'assistant'
+                and not row.get('observation')
+                and not row.get('observation_id')
+            )
+
+        if not any(_eligible(row) for row in messages):
+            return messages
+        return [{**row, 'hasLinkedMedia': True} if _eligible(row) else row for row in messages]
+
+    def annotate_session_messages(self, sid, messages):
+        """Query once and mark projected assistant messages that own linked media."""
+        if not messages:
+            return messages
+        _, linked_ids = self.linked_message_ids(sid)
+        return self.annotate_messages(messages, linked_ids)
+
     def descriptors(self, sid, message_id, proof=None):
         self.client_scope(sid)
         session = self.app._session(sid, hydrate=False)
