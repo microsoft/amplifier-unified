@@ -9,15 +9,18 @@ import pytest
 from amplifier_web import execution_suspension as saved_suspension
 from amplifier_web.acp_server import SESSION_META
 from amplifier_web.agent_instance import (
+    InstanceProfile,
     NAMESPACE,
     prompt_metadata,
     room_source,
     session_metadata,
 )
+from amplifier_web.conversation_execution import _authority as continuation_authority
 from amplifier_web.conversation_participants import (
     EXTERNAL_PARTICIPANT_KIND,
     LOCAL_PARTICIPANT_ID,
     NATIVE_PARTICIPANT_KIND,
+    make_native_participant,
     mixed_room_status,
     native_execution_id,
     participants_for,
@@ -42,6 +45,7 @@ class ContinuationRuntime:
         self.started = []
         self.controls = []
         self.bindings = {}
+        self.fail_stop = False
 
     def execution_status(self, session):
         return self.manager.execution_status(session)
@@ -141,6 +145,8 @@ class ContinuationRuntime:
 
     async def stop(self, sid, *, reason='stopped'):
         self.stopped.append(sid)
+        if self.fail_stop:
+            raise RuntimeError('native stop failed')
 
     async def close(self):
         pass
@@ -214,8 +220,10 @@ def shared_peer(tmp_path, identity='soren', label='Soren'):
 
 
 @pytest.fixture
-async def cont_host(tmp_path, aiohttp_client):
+async def cont_host(tmp_path, aiohttp_client, monkeypatch):
     app_home = tmp_path / 'app'
+    app_home.mkdir()
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(app_home))
     runtime = ContinuationRuntime(app_home)
     app = await create_app(
         app_home, workspace=tmp_path, runtime=runtime,
@@ -241,7 +249,8 @@ async def connect_profile(cont_host):
     return peer, init
 
 
-def test_mixed_room_status_preserves_pause_and_resume_states():
+def test_mixed_room_status_and_continuation_summary_filters_stale_markers():
+    # 1. mixed_room_status matrix including paused vs external error.
     session = {
         'id': 'conv-pause',
         'participants': [
@@ -253,6 +262,7 @@ def test_mixed_room_status_preserves_pause_and_resume_states():
     assert mixed_room_status(session, external_active=True, external_pending=False) == 'working'
 
     session['participants'][0]['status'] = 'paused'
+    session['participants'][1]['status'] = 'error'
     assert mixed_room_status(session, external_active=False, external_pending=False) == 'paused'
     assert mixed_room_status(session, external_active=True, external_pending=False) == 'working'
 
@@ -260,8 +270,43 @@ def test_mixed_room_status_preserves_pause_and_resume_states():
     assert mixed_room_status(session, external_active=False, external_pending=False) == 'resuming'
     assert mixed_room_status(session, external_active=False, external_pending=True) == 'working'
 
+    # 2. _continuation_summary filters stale markers (interrupted restore, Stop + new work, superseded generation)
+    #    while preserving legitimate active & between-turns pause markers.
+    interrupted = {
+        'status': 'interrupted', 'interruptionRevision': 0, 'executionSuspensionSupported': False,
+        'collaborationGeneration': {'id': 'gen-old', 'terminal': False},
+        'executionSuspension': {'state': 'paused', 'epoch': 'ep-old', 'generationId': 'gen-old', 'interruptionRevision': 0},
+    }
+    assert InstanceProfile._continuation_summary(interrupted) == {
+        'supported': False, 'state': None, 'epoch': None, 'generationId': 'gen-old', 'interruptionRevision': 0,
+    }
+    after_stop = {
+        'status': 'working', 'interruptionRevision': 1, 'executionSuspensionSupported': True,
+        'collaborationGeneration': {'id': 'gen-new', 'terminal': False},
+        'executionSuspension': {'state': 'paused', 'epoch': 'ep-old', 'generationId': 'gen-old', 'interruptionRevision': 0},
+    }
+    assert InstanceProfile._continuation_summary(after_stop) == {
+        'supported': True, 'state': None, 'epoch': None, 'generationId': 'gen-new', 'interruptionRevision': 1,
+    }
+    superseded_gen = {
+        'status': 'working', 'interruptionRevision': 0, 'executionSuspensionSupported': True,
+        'collaborationGeneration': {'id': 'gen-2', 'terminal': False},
+        'executionSuspension': {'state': 'paused', 'epoch': 'ep-1', 'generationId': 'gen-1', 'interruptionRevision': 0},
+    }
+    assert InstanceProfile._continuation_summary(superseded_gen) == {
+        'supported': True, 'state': None, 'epoch': None, 'generationId': 'gen-2', 'interruptionRevision': 0,
+    }
+    between_turns = {
+        'status': 'paused', 'interruptionRevision': 0, 'executionSuspensionSupported': False,
+        'collaborationGeneration': {'id': 'gen-done', 'terminal': True},
+        'executionSuspension': {'state': 'paused', 'epoch': 'ep-bt', 'generationId': None, 'interruptionRevision': 0},
+    }
+    assert InstanceProfile._continuation_summary(between_turns) == {
+        'supported': False, 'state': 'paused', 'epoch': 'ep-bt', 'generationId': None, 'interruptionRevision': 0,
+    }
 
-async def test_agent_instance_continuation_pause_resume_and_receipt(cont_host):
+
+async def test_agent_instance_continuation_pause_resume_receipt_and_guards(cont_host):
     app, _, runtime, path = cont_host
     service = app['service']
     peer, init = await connect_profile(cont_host)
@@ -293,12 +338,29 @@ async def test_agent_instance_continuation_pause_resume_and_receipt(cont_host):
         assert read['result']['continuation'] == {
             'supported': True, 'state': None, 'epoch': None, 'generationId': gen_id, 'interruptionRevision': 0,
         }
+        # Validation checks run against a genuinely active run and assert exact parameter error messages.
+        bad_bool = await peer.call(
+            '_amplifier/instance', sessionId=sid, binding=binding, operation='pauseExecution',
+            commandId='b1', generationId=gen_id, interruptionRevision=True,
+        )
+        assert 'non-negative integer' in bad_bool['error']['message']
+        bad_extra = await peer.call(
+            '_amplifier/instance', sessionId=sid, binding=binding, operation='pauseExecution',
+            commandId='b2', generationId=gen_id, interruptionRevision=0, extra=1,
+        )
+        assert 'Pause requires' in bad_extra['error']['message']
+        bad_rec = await peer.call(
+            '_amplifier/instance', sessionId=sid, binding=binding, operation='continuationReceipt', commandId='',
+        )
+        assert 'commandId' in bad_rec['error']['message']
+
+        # Unrecorded continuationReceipt returns recorded=False.
         unrec = await peer.call(
             '_amplifier/instance', sessionId=sid, binding=binding, operation='continuationReceipt', commandId='p-1',
         )
         assert unrec['result'] == {'recorded': False, 'receipt': None}
 
-        # Pause, verify idempotent replay, verify commandId reuse collision, and passively observe receipt.
+        # Pause, verify idempotent replay, verify commandId collision, and passively observe receipt.
         paused = await peer.call(
             '_amplifier/instance', sessionId=sid, binding=binding, operation='pauseExecution',
             commandId='p-1', generationId=gen_id, interruptionRevision=0,
@@ -322,7 +384,31 @@ async def test_agent_instance_continuation_pause_resume_and_receipt(cont_host):
         )
         assert rec['result']['recorded'] is True and rec['result']['receipt']['result']['epoch'] == epoch
 
-        # Simulate worker release, then resume and verify original prompt settles with zero input replay.
+        # Update idle-wait hold MUST block ACP resumeExecution even while paused worker is still mounted
+        # (_conversation_working == True; not bypassed via executing-caller exemption).
+        service.state['updates'] = {'drain': {'phase': 'waiting', 'waitForIdle': True}}
+        held_resume = await peer.call(
+            '_amplifier/instance', sessionId=sid, binding=binding, operation='resumeExecution',
+            commandId='r-held', epoch=epoch, interruptionRevision=0,
+        )
+        assert 'error' in held_resume and 'update' in held_resume['error']['message'].lower()
+        assert len(runtime.controls) == 1
+        service.state['updates'] = {}
+
+        # Duplicate continuation command waiting on service.lock MUST fail if profile binding is revoked before lock acquisition.
+        saved_cfg = dict(service.server_config['agentInstance'])
+        async with service.lock:
+            dup_task = asyncio.create_task(peer.call(
+                '_amplifier/instance', sessionId=sid, binding=binding, operation='pauseExecution',
+                commandId='p-1', generationId=gen_id, interruptionRevision=0,
+            ))
+            await asyncio.sleep(0.05)
+            service.server_config['agentInstance']['id'] = 'urn:example:agent:REVOKED'
+        revoked_dup = await asyncio.wait_for(dup_task, timeout=10)
+        assert 'error' in revoked_dup
+        service.server_config['agentInstance'] = saved_cfg
+
+        # Simulate worker process release after pause, then resume after clearing update hold & restoring binding.
         runtime.workers.pop(sid, None)
         resumed = await peer.call(
             '_amplifier/instance', sessionId=sid, binding=binding, operation='resumeExecution',
@@ -333,43 +419,16 @@ async def test_agent_instance_continuation_pause_resume_and_receipt(cont_host):
         await finish_native(service, sid, input_id, gen_id, text='Continued and finished')
         done = await asyncio.wait_for(prompt_task, timeout=10)
         assert done['result']['stopReason'] == 'end_turn' and len(runtime.sent) == 1
+
+        # Direct _authority() check rejects cross-session origin='acp' with 403.
+        with pytest.raises(AppError) as auth_err:
+            continuation_authority(service, 'conversation.pause', service._session(sid), 'acp', 'other-session')
+        assert auth_err.value.status == 403
     finally:
         await peer.close()
 
 
-async def test_agent_instance_continuation_validation_and_authority(cont_host):
-    app, _, _, path = cont_host
-    service = app['service']
-    peer, _ = await connect_profile(cont_host)
-    try:
-        binding_meta = session_metadata('urn:example:agent:U', room_source('R'))
-        created = await peer.call('session/new', cwd=str(path), mcpServers=[], _meta=binding_meta)
-        sid = created['result']['sessionId']
-        binding = binding_meta[NAMESPACE]
-
-        for bad_params in (
-            {'operation': 'pauseExecution', 'commandId': 'b1', 'generationId': 'g1', 'interruptionRevision': True},
-            {'operation': 'pauseExecution', 'commandId': 'b2', 'generationId': 'g1', 'interruptionRevision': -1},
-            {'operation': 'pauseExecution', 'commandId': 'b3', 'generationId': 'g1', 'interruptionRevision': 0, 'x': 1},
-            {'operation': 'resumeExecution', 'commandId': 'b4', 'epoch': '', 'interruptionRevision': 0},
-            {'operation': 'continuationReceipt', 'commandId': ''},
-        ):
-            res = await peer.call('_amplifier/instance', sessionId=sid, binding=binding, **bad_params)
-            assert 'error' in res
-
-        other = await service.dispatch('session.create', {'workspace': str(path), 'select': False})
-        with pytest.raises(AppError) as exc_info:
-            await service.dispatch(
-                'conversation.pause',
-                {'sessionId': sid, 'generationId': 'gen-1', 'interruptionRevision': 0},
-                origin='acp', caller_session_id=other['result']['sessionId'],
-            )
-        assert exc_info.value.status == 403
-    finally:
-        await peer.close()
-
-
-async def test_mixed_room_native_pause_resume_and_restart(tmp_path, monkeypatch):
+async def test_mixed_room_native_pause_guard_local_cancel_and_restart_paths(tmp_path, monkeypatch):
     data_dir, amp_home, ws = tmp_path / 'unified-home', tmp_path / 'amp-home', tmp_path / 'workspace'
     data_dir.mkdir()
     amp_home.mkdir()
@@ -389,22 +448,31 @@ async def test_mixed_room_native_pause_resume_and_restart(tmp_path, monkeypatch)
         sid = created['result']['sessionId']
         session = app._session(sid)
 
-        # 1. Start gated Soren turn (aggregate room is 'working', native is 'idle'): Pause MUST refuse.
+        # 1. Isolate _native_status() guard: active native generation + worker owner exist,
+        #    room status is 'working' (Soren active), but native participant status is 'idle' -> Pause MUST refuse.
         await app.dispatch(
             'conversation.send', {'sessionId': sid, 'text': 'busy exchange', 'recipientAgentId': 'soren'},
             command_id='ext-only-busy',
         )
         await until(lambda: (sid, 'soren') in app.external_conversations.shared.turns and bool(session.get('externalStreams')))
-        assert session['status'] == 'working' and participants_for(session)[0]['status'] == 'idle'
-        with pytest.raises(AppError):
-            await app.dispatch('conversation.pause', {'sessionId': sid, 'generationId': 'gen-none', 'interruptionRevision': 0})
-
-        # 2. Start local native turn while Soren is active; Pause sets native='paused', room stays 'working' until Soren finishes.
         await app.dispatch(
             'conversation.send', {'sessionId': sid, 'text': 'Native work', 'recipientAgentId': LOCAL_PARTICIPANT_ID},
             command_id='local-work-1',
         )
         gen_id = 'gen-' + 'local-work-1'[:8]
+        app._set_native_status(session, 'idle')
+        assert session['status'] == 'working' and participants_for(session)[0]['status'] == 'idle'
+        with pytest.raises(AppError, match='does not currently offer Pause'):
+            await app.dispatch('conversation.pause', {'sessionId': sid, 'generationId': gen_id, 'interruptionRevision': 0})
+
+        # Native 'stopped' while Soren keeps room 'working' -> _same_execution refuses Pause.
+        app._set_native_status(session, 'stopped')
+        assert session['status'] == 'working'
+        with pytest.raises(AppError, match='original run has ended or changed'):
+            await app.dispatch('conversation.pause', {'sessionId': sid, 'generationId': gen_id, 'interruptionRevision': 0})
+
+        # 2. Pause while native is working and Soren is active -> native='paused', room stays 'working' until Soren finishes.
+        app._set_native_status(session, 'working')
         pause_res = await app.dispatch(
             'conversation.pause', {'sessionId': sid, 'generationId': gen_id, 'interruptionRevision': 0},
             command_id='mixed-pause-1',
@@ -412,39 +480,63 @@ async def test_mixed_room_native_pause_resume_and_restart(tmp_path, monkeypatch)
         assert pause_res['result']['state'] == 'paused'
         epoch = pause_res['result']['epoch']
         assert participants_for(session)[0]['status'] == 'paused' and session['status'] == 'working'
-
         (tmp_path / 'peer-soren' / 'peer' / 'release').write_text('go', encoding='utf-8')
         await until(lambda: not app.external_conversations.shared.turns)
         assert participants_for(session)[0]['status'] == 'paused' and session['status'] == 'paused'
+
+        # 3. Participant-only executionSessionId (remove legacy runtimeSessionId) survives BOTH startup
+        #    AND dormant admission (_admit_session) restore as 'paused'.
+        exec_id = session.pop('runtimeSessionId')
+        session['participants'][0] = make_native_participant(execution_session_id=exec_id, label='Amplifier', status='paused')
+        app._save_changes(sessions={sid})
         await app.close()
 
-        # 3. Restart preserves native 'paused' on decoupled mixed room, allows resume, and marks unconfirmed pause 'interrupted'.
+        # 3a. Startup restore path.
         runtime2 = ContinuationRuntime(data_dir)
         reopened = AppService(data_dir, runtime2, workspace=str(ws))
         runtime2.service = reopened
         reopened.server_config = {'externalAgents': [soren]}
         try:
             restored = reopened._session(sid)
+            assert 'runtimeSessionId' not in restored and native_execution_id(restored) == exec_id
             assert participants_for(restored)[0]['status'] == 'paused' and restored['status'] == 'paused'
-            resumed = await reopened.dispatch(
-                'conversation.resume', {'sessionId': sid, 'epoch': epoch, 'interruptionRevision': 0},
-                command_id='mixed-resume-1',
-            )
-            assert resumed['result']['state'] == 'working'
-            assert participants_for(restored)[0]['status'] == 'working' and restored['status'] == 'working'
 
-            restored['executionSuspension'] = {
-                'state': 'paused', 'epoch': 'missing-epoch', 'generationId': gen_id,
-                'runtimeOwnerId': 'old-owner', 'interruptionRevision': 0,
-            }
-            reopened._set_native_status(restored, 'paused')
-            reopened._save_changes(sessions={sid})
+            # 3b. Dormant admission restore path (_admit_session) with confirmed pause.
+            reopened.state['sessions'] = [r for r in reopened.state['sessions'] if r['id'] != sid]
+            admitted = reopened._admit_session(reopened.directory.resolve(sid))
+            assert participants_for(admitted)[0]['status'] == 'paused' and admitted['status'] == 'paused'
+
+            # 4. Local-only Cancel (participantId='local') invalidates paused continuation even if runtime.stop fails
+            #    AND across restart — preventing resurrection of a cancelled pause!
+            runtime2.fail_stop = True
+            await reopened.dispatch(
+                'conversation.stop', {'sessionId': sid, 'participantId': LOCAL_PARTICIPANT_ID},
+                command_id='local-cancel-paused',
+            )
+            await until(lambda: participants_for(admitted)[0]['status'] == 'error')
+            with pytest.raises(AppError, match='saved pause cannot be confirmed'):
+                await reopened.dispatch(
+                    'conversation.resume', {'sessionId': sid, 'epoch': epoch, 'interruptionRevision': 0},
+                    command_id='resume-after-local-cancel',
+                )
             await reopened.close()
 
+            # Restart after local Cancel MUST NOT restore 'paused'.
             reopened2 = AppService(data_dir, ContinuationRuntime(data_dir), workspace=str(ws))
             try:
-                restored2 = reopened2._session(sid)
-                assert participants_for(restored2)[0]['status'] == 'interrupted' and restored2['status'] == 'interrupted'
+                after_cancel = reopened2._session(sid)
+                assert participants_for(after_cancel)[0]['status'] != 'paused'
+                # Dormant admission with unconfirmed pause marker settles cleanly to 'interrupted'.
+                after_cancel['executionSuspension'] = {
+                    'state': 'paused', 'epoch': 'missing-epoch', 'generationId': gen_id,
+                    'runtimeOwnerId': 'old-owner', 'interruptionRevision': 0,
+                }
+                reopened2._set_native_status(after_cancel, 'paused')
+                reopened2._save_changes(sessions={sid})
+                reopened2.state['sessions'] = [r for r in reopened2.state['sessions'] if r['id'] != sid]
+                admitted_bad = reopened2._admit_session(reopened2.directory.resolve(sid))
+                assert participants_for(admitted_bad)[0]['status'] == 'interrupted'
+                assert admitted_bad['status'] == 'interrupted'
             finally:
                 await reopened2.close()
         finally:

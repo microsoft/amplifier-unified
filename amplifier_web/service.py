@@ -4732,8 +4732,11 @@ class AppService:
                 if args.get("participantId") == LOCAL_PARTICIPANT_ID and is_mixed_conversation(session):
                     # Local-participant cancel in a mixed room stops ONLY native Amplifier
                     # without advancing room-wide interruptionRevision or cancelling concurrent
-                    # external peers.
+                    # external peers. Clear any saved pause marker at admission so a failed
+                    # Stop or restart cannot resume the cancelled native run.
                     session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
+                    session.pop("executionSuspension", None)
+                    session["executionSuspensionSupported"] = False
                     self._set_native_status(session, "stopping")
                     from .input_status import interrupt as interrupt_input_status
                     interrupt_input_status(session)

@@ -298,18 +298,41 @@ class InstanceProfile:
 
     @staticmethod
     def _continuation_summary(session):
-        marker = session.get('executionSuspension') or {}
+        from .execution import _native_status
+        rev = session.get('interruptionRevision', 0)
+        if type(rev) is not int or rev < 0:
+            rev = 0
         active = session.get('collaborationGeneration') or {}
+        active_gen_id = active.get('id') if isinstance(active, dict) and not active.get('terminal') else None
+        native_status = _native_status(session)
+        marker = session.get('executionSuspension')
+        valid_marker = None
+        if (isinstance(marker, dict)
+                and native_status not in {'stopped', 'stopping', 'interrupted', 'error'}
+                and marker.get('state') in {'pausing', 'paused', 'resuming'}
+                and isinstance(marker.get('epoch'), str) and marker['epoch'].strip()
+                and type(marker.get('interruptionRevision')) is int
+                and marker['interruptionRevision'] == rev):
+            marker_gen = marker.get('generationId')
+            if marker_gen is None:
+                if active_gen_id is None:
+                    valid_marker = marker
+            elif active_gen_id == marker_gen:
+                valid_marker = marker
+        if valid_marker is not None:
+            return {
+                'supported': session.get('executionSuspensionSupported') is True,
+                'state': valid_marker['state'],
+                'epoch': valid_marker['epoch'],
+                'generationId': valid_marker.get('generationId'),
+                'interruptionRevision': rev,
+            }
         return {
             'supported': session.get('executionSuspensionSupported') is True,
-            'state': marker.get('state') if isinstance(marker, dict) else None,
-            'epoch': marker.get('epoch') if isinstance(marker, dict) else None,
-            'generationId': (
-                marker.get('generationId')
-                if isinstance(marker, dict) and 'generationId' in marker
-                else (active.get('id') if active and not active.get('terminal') else None)
-            ),
-            'interruptionRevision': session.get('interruptionRevision', 0),
+            'state': None,
+            'epoch': None,
+            'generationId': active_gen_id,
+            'interruptionRevision': rev,
         }
 
     async def _continuation_control(self, identity, binding, operation, params):
@@ -319,9 +342,10 @@ class InstanceProfile:
             if not _text(params['commandId']):
                 raise ValueError('An exact original commandId is required.')
             command = _identity('continuation', self.bindings[identity], params['commandId'])
-            from .conversation_execution import _observe, _save_receipt
+            from .conversation_execution import _authority, _observe, _save_receipt
             async with self.owner.service.lock:
-                self.bound(identity, binding)
+                session, _ = self.bound(identity, binding)
+                _authority(self.owner.service, 'conversation.pause', session, 'acp', identity)
                 row = self.owner.service.db.execute('SELECT receipt FROM commands WHERE id=?', (command,)).fetchone()
                 if not row:
                     return {'recorded': False, 'receipt': None}

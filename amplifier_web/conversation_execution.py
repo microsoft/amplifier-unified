@@ -157,6 +157,8 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
     async with service.lock:
         session = service._session(sid, hydrate=False)
         _authority(service, action, session, origin, caller)
+        if admission_check:
+            admission_check()
         previous = service.db.execute("SELECT fingerprint,receipt FROM commands WHERE id=?", (command_id,)).fetchone()
         if previous:
             if previous[0] != fingerprint:
@@ -166,8 +168,6 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
             return {**receipt, "duplicate": True, **({"state": service.browser_state()} if include_state else {})}
         from .update_drain import wait_admission
         wait_admission(service, action, args, origin, caller)
-        if admission_check:
-            admission_check()
         work_guard(service, action, args, origin, caller, final=True)
         if _source(session) != target or service.portability.write_context(sid) != placement:
             raise AppError("The conversation moved before this request was accepted.", 409)
@@ -286,7 +286,7 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
         acknowledged = await runtime.control(sid, "execution." + result["requested"], {"epoch": epoch}, guard=current)
         receipt["result"] = {**result, "acknowledged": isinstance(acknowledged, dict)}
     except Exception as exc:
-        receipt["result"] = {**result, "state": "superseded" if isinstance(exc, AppError) else "unknown"}
+        receipt["result"] = {**result, "state": "superseded" if isinstance(exc, (AppError, ValueError)) else "unknown"}
     async with service.lock:
         # A passive check may already have proved completion while this reply
         # was delayed. A later Pause/Resume/Stop cannot erase that historical fact.
