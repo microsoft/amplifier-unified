@@ -17,6 +17,7 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import threading
 import time
 from urllib.parse import urlsplit
@@ -145,6 +146,7 @@ class Diagnostics:
         self._summary_lock=threading.Lock();self._summary_generation=0
         self._cached_summary=None;self._cached_summary_generation=None;self._cached_summary_at=0.0
         self._last_retention_at=0.0;self._retention_key=None
+        self._last_revisions=None;self._db_identity=None
         self.storage_ready=False
         try:self._initialize_storage()
         except (OSError,sqlite3.Error,ValueError):self.storage_error=True
@@ -187,9 +189,30 @@ class Diagnostics:
                 db.execute('UPDATE records SET data=? WHERE id=?', (json.dumps(reference), row['id']))
         self.path.chmod(0o600)
         self.storage_ready=True
+        self.capture_metadata_cache.clear_indexed()
+        with self._summary_lock:
+            self._db_identity=None
+            self._last_revisions=None
         self._mark_summary_dirty()
 
+    def _file_identity(self):
+        try:
+            info=self.path.stat()
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            base=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+        except OSError:
+            return None
+        wal_path=self.path.with_name(self.path.name+'-wal')
+        try:
+            wal=wal_path.stat()
+            wal_stamp=(wal.st_dev,wal.st_ino,wal.st_size,wal.st_mtime_ns,wal.st_ctime_ns) if stat.S_ISREG(wal.st_mode) else None
+        except OSError:
+            wal_stamp=None
+        return (base,wal_stamp)
+
     def invalidate_summary(self):
+        self.capture_metadata_cache.clear_indexed()
         self._mark_summary_dirty()
 
     def _mark_summary_dirty(self):
@@ -221,6 +244,10 @@ class Diagnostics:
 
     def _storage_failed(self):
         self.storage_error=True;self.storage_ready=False
+        self.capture_metadata_cache.clear_indexed()
+        with self._summary_lock:
+            self._db_identity=None
+            self._last_revisions=None
         self._mark_summary_dirty()
 
     def _unavailable_summary(self):
@@ -294,6 +321,33 @@ class Diagnostics:
     def _persist(self,items,cfg,*,run_retention=True):
         if not self.storage_ready:self._initialize_storage()
         revisions={d['id']:route_revision(d) for d in cfg['destinations'] if cfg['enabled'] and d['enabled']}
+        retention_key=(cfg['retentionDays'],cfg['maxRecords'])
+        # Navigation contains all CLI projects, including unresolved and
+        # read-only workers. Discovery is not consent to scan their captures.
+        sessions=[s for s in list(self.service.state.get('sessions', []))
+                  if not s.get('historyManaged') and s.get('workspace')]
+        scopes=[]
+        from .session_files import validate_id
+        for session in sessions:
+            identities=[session.get('runtimeSessionId') or session['id'],
+                        *(worker.get('id') for worker in session.get('workers', []))]
+            for capture_session in identities:
+                try:validate_id(capture_session)
+                except ValueError:continue
+                scopes.append((session['workspace'], capture_session))
+        with self._summary_lock:
+            retention_changed=self._retention_key!=retention_key
+            revisions_changed=self._last_revisions!=revisions
+            db_identity=self._db_identity
+        if (not items and not run_retention and not retention_changed
+                and not revisions_changed and self.storage_ready
+                and db_identity is not None and self._file_identity()==db_identity):
+            from .capture_index import captures_unchanged
+            if captures_unchanged(scopes, metadata_cache=self.capture_metadata_cache):
+                return False
+        before_identity=self._file_identity()
+        if db_identity is None or before_identity!=db_identity:
+            self.capture_metadata_cache.clear_indexed()
         with self._db() as db:
             for identity,now,stream,session,workspace,event,data,routes in items:
                 from .session_files import append_event
@@ -307,19 +361,6 @@ class Diagnostics:
                         continue
                     db.execute('INSERT OR IGNORE INTO deliveries(record_id,destination,revision,payload,status,updated) VALUES(?,?,?,?,?,?)',(identity,dest,revision,json.dumps(payload),'pending',now))
             from .capture_index import index_shared
-            # Navigation contains all CLI projects, including unresolved and
-            # read-only workers. Discovery is not consent to scan their captures.
-            sessions=[s for s in list(self.service.state.get('sessions', []))
-                      if not s.get('historyManaged') and s.get('workspace')]
-            scopes=[]
-            from .session_files import validate_id
-            for session in sessions:
-                identities=[session.get('runtimeSessionId') or session['id'],
-                            *(worker.get('id') for worker in session.get('workers', []))]
-                for capture_session in identities:
-                    try:validate_id(capture_session)
-                    except ValueError:continue
-                    scopes.append((session['workspace'], capture_session))
             for identity,at,stream,session,workspace,event,data in index_shared(db,scopes,cfg,metadata_cache=self.capture_metadata_cache):
                 if not cfg['enabled'] or at<self.route_since:continue
                 # Forward a selected projection of new hook records. Reading
@@ -337,9 +378,6 @@ class Diagnostics:
                     payload=build_event_payload(event,dest['workspace'],selected,workspace if dest['includePaths'] else None)
                     db.execute('INSERT OR IGNORE INTO deliveries(record_id,destination,revision,payload,status,updated) VALUES(?,?,?,?,?,?)',
                                (identity,dest['id'],route_revision(dest),json.dumps(payload),'pending',time.time()))
-            retention_key=(cfg['retentionDays'],cfg['maxRecords'])
-            with self._summary_lock:
-                retention_changed=self._retention_key!=retention_key
             if run_retention or db.total_changes>0 or retention_changed:
                 cutoff=time.time()-cfg['retentionDays']*86400
                 # Single-statement atomic age + ascending-excess trim uses record_at
@@ -373,6 +411,15 @@ class Diagnostics:
                 if revisions.get(row['destination'])!=row['revision']:
                     db.execute("UPDATE deliveries SET status='cancelled',payload='{}' WHERE destination=? AND revision=? AND status IN ('pending','failed')",tuple(row))
             changed=db.total_changes>0
+        after_identity=self._file_identity()
+        replaced=(before_identity is None or after_identity is None
+                  or before_identity[0][:2]!=after_identity[0][:2])
+        if replaced or (not changed and before_identity!=after_identity):
+            self.capture_metadata_cache.clear_indexed()
+        stable=not changed and not replaced and before_identity==after_identity
+        with self._summary_lock:
+            self._db_identity=after_identity if stable else None
+            self._last_revisions=revisions
         if changed:
             self._mark_summary_dirty()
         return changed

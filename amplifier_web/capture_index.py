@@ -4,17 +4,21 @@ from datetime import datetime
 import hashlib
 import json
 import stat
+import threading
 
 from .session_files import capture_sessions_dir, validate_capture, validate_id
 
 
 class CaptureMetadataCache:
-    """Bounded successful format checks; never retain capture metadata or events."""
+    """Bounded successful format checks and committed EOF stat stamps; never retain capture content."""
 
     MAX_ENTRIES = 2048
 
     def __init__(self):
         self._validated = OrderedDict()
+        self._indexed = OrderedDict()
+        self._indexed_generation = 0
+        self._lock = threading.Lock()
 
     @staticmethod
     def _stamp(info):
@@ -47,6 +51,65 @@ class CaptureMetadataCache:
             while len(self._validated) > self.MAX_ENTRIES:
                 self._validated.popitem(last=False)
 
+    def indexed_generation(self):
+        with self._lock:
+            return self._indexed_generation
+
+    def is_indexed(self, path, info):
+        if not stat.S_ISREG(info.st_mode):
+            return False
+        key = str(path)
+        stamp = self._stamp(info)
+        with self._lock:
+            if self._indexed.get(key) == stamp:
+                self._indexed.move_to_end(key)
+                return True
+        return False
+
+    def remember_indexed(self, path, info, *, expected_generation=None):
+        if not stat.S_ISREG(info.st_mode):
+            return
+        key = str(path)
+        stamp = self._stamp(info)
+        with self._lock:
+            if expected_generation is not None and self._indexed_generation != expected_generation:
+                return
+            self._indexed[key] = stamp
+            self._indexed.move_to_end(key)
+            while len(self._indexed) > self.MAX_ENTRIES:
+                self._indexed.popitem(last=False)
+
+    def forget_indexed(self, path):
+        with self._lock:
+            self._indexed.pop(str(path), None)
+
+    def clear_indexed(self):
+        with self._lock:
+            self._indexed.clear()
+            self._indexed_generation += 1
+
+
+def captures_unchanged(scopes, *, metadata_cache):
+    """Return True only when every existing capture's metadata is valid and its file matches a committed offset."""
+    roots = {}
+    for workspace, session in set(scopes):
+        if workspace not in roots:
+            roots[workspace] = capture_sessions_dir(workspace)
+        directory = roots[workspace] / validate_id(session) / 'context-intelligence'
+        path = directory / 'events.jsonl'
+        if not path.is_file():
+            metadata_cache.forget_indexed(path)
+            continue
+        metadata_cache.validate(directory)
+        try:
+            info = path.stat()
+        except OSError:
+            metadata_cache.forget_indexed(path)
+            return False
+        if not metadata_cache.is_indexed(path, info):
+            return False
+    return True
+
 
 def event_stream(event):
     prefix = event.split(':', 1)[0]
@@ -60,22 +123,29 @@ def index_shared(db, scopes, config, *, metadata_cache=None):
     # Workers share workspace roots. Re-resolve these on each invocation so
     # relocation settings and workspace symlink changes are observed next time.
     roots = {}
+    indexed_gen = metadata_cache.indexed_generation() if metadata_cache is not None else None
     for workspace, session in set(scopes):
         if workspace not in roots:
             roots[workspace] = capture_sessions_dir(workspace)
         directory = roots[workspace] / validate_id(session) / 'context-intelligence'
         path = directory / 'events.jsonl'
         if not path.is_file():
+            if metadata_cache is not None:
+                metadata_cache.forget_indexed(path)
             continue
         if metadata_cache is None:
             validate_capture(directory)
         else:
             metadata_cache.validate(directory)
-        stat = path.stat()
+        info = path.stat()
         previous = db.execute('SELECT offset,inode FROM captures WHERE path=?', (str(path),)).fetchone()
-        if previous and previous[1] == stat.st_ino and previous[0] == stat.st_size:
+        if previous and previous[1] == info.st_ino and previous[0] == info.st_size:
+            if metadata_cache is not None:
+                metadata_cache.remember_indexed(path, info, expected_generation=indexed_gen)
             continue
-        offset = previous[0] if previous and previous[1] == stat.st_ino and previous[0] <= stat.st_size else 0
+        if metadata_cache is not None:
+            metadata_cache.forget_indexed(path)
+        offset = previous[0] if previous and previous[1] == info.st_ino and previous[0] <= info.st_size else 0
         if previous and not offset and previous[0]:
             # A repaired/replaced capture invalidates byte offsets. Leave the
             # original file alone; remove only its derived indexes/outboxes.
@@ -120,6 +190,6 @@ def index_shared(db, scopes, config, *, metadata_cache=None):
                         added.append((identity, at, category, session, workspace, event, data))
                 except (ValueError, KeyError, TypeError, AttributeError):
                     continue  # The original capture remains available for repair.
-        if previous is None or previous[0] != offset or previous[1] != stat.st_ino:
-            db.execute('INSERT OR REPLACE INTO captures VALUES(?,?,?)', (str(path), offset, stat.st_ino))
+        if previous is None or previous[0] != offset or previous[1] != info.st_ino:
+            db.execute('INSERT OR REPLACE INTO captures VALUES(?,?,?)', (str(path), offset, info.st_ino))
     return added

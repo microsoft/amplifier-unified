@@ -855,8 +855,11 @@ async def test_retention_atomic_excess_trim_and_idle_loop_skip(service):
                 db.set_trace_callback(None)
     collector._db = tracing_db
     try:
+        # Force SQLite open while testing the in-DB idle retention skip itself.
+        with collector._summary_lock:
+            collector._db_identity = None
         assert collector._persist([], cfg, run_retention=False) is False
-        assert not any('FROM records' in sql for sql in traced)
+        assert traced and not any('FROM records' in sql for sql in traced)
         traced.clear()
         # Explicit retention run uses atomic ascending excess trim, never descending OFFSET.
         assert collector._persist([], cfg, run_retention=True) is False
@@ -873,3 +876,179 @@ async def test_retention_atomic_excess_trim_and_idle_loop_skip(service):
         ]
     assert any('record_at' in line for line in plan_lines)
     assert not any('sqlite_autoindex_records_1' in line for line in plan_lines)
+
+
+async def test_idle_persist_skips_opening_sqlite_when_captures_unchanged_and_reopens_on_change(service, monkeypatch):
+    from contextlib import closing, contextmanager
+    from datetime import datetime, timezone
+    from amplifier_web.session_files import capture_dir
+    await service.dispatch('session.create', {})
+    session = service._session()
+    directory = capture_dir(session['workspace'], session['id'])
+    directory.mkdir(parents=True, exist_ok=True)
+    metadata = directory / 'metadata.json'
+    events_file = directory / 'events.jsonl'
+    valid_meta = json.dumps({'format': 'context-intelligence', 'version': '1.0.0'})
+    metadata.write_text(valid_meta)
+    ts = datetime.now(timezone.utc).isoformat()
+    events_file.write_text(json.dumps({'event': 'tool:post', 'timestamp': ts, 'data': {'event_id': 'e1', 'tool_name': 'tool-e1'}}) + '\n')
+
+    collector = service.diagnostics
+    opens = 0
+    original_db = collector._db
+    @contextmanager
+    def counting_db():
+        nonlocal opens
+        opens += 1
+        with original_db() as db:
+            yield db
+    monkeypatch.setattr(collector, '_db', counting_db)
+
+    # Pass 1 indexes the capture and commits offset; Pass 2 sees committed EOF and populates _indexed.
+    await collector.flush(run_retention=True)
+    assert opens == 1
+    await collector.flush(run_retention=False)
+    assert opens == 2
+
+    # Subsequent idle flushes must NOT open events.sqlite3 (avoiding -shm create/delete churn).
+    for _ in range(4):
+        await collector.flush(run_retention=False)
+    assert opens == 2
+
+    # Appending a new capture line immediately misses the stat cache and reopens SQLite to index it.
+    with events_file.open('a') as stream:
+        stream.write(json.dumps({'event': 'tool:post', 'timestamp': ts, 'data': {'event_id': 'e2', 'tool_name': 'tool-e2'}}) + '\n')
+    await collector.flush(run_retention=False)
+    assert opens == 3
+    assert any(row['data'].get('tool_name') == 'tool-e2' for row in collector.read()['items'])
+    opens_after_read = opens
+
+    # Next idle pass confirms committed offset once, then returns to 0 DB opens.
+    await collector.flush(run_retention=False)
+    assert opens == opens_after_read + 1
+    for _ in range(3):
+        await collector.flush(run_retention=False)
+    assert opens == opens_after_read + 1
+
+    # Corrupting metadata.json is still caught on idle flush without skipping validation.
+    metadata.write_text(valid_meta.replace('1.0.0', '9.0.0'))
+    await collector.flush(run_retention=False)
+    assert collector.storage_error is True
+    metadata.write_text(valid_meta)
+    collector.storage_ready = True
+    await collector.flush(run_retention=True)
+    assert collector.storage_error is False
+    await collector.flush(run_retention=False)
+    steady_opens = opens
+    await collector.flush(run_retention=False)
+    assert opens == steady_opens
+
+    # invalidate_summary() clears cached capture offsets so the next idle flush rechecks SQLite.
+    collector.invalidate_summary()
+    await collector.flush(run_retention=False)
+    assert opens == steady_opens + 1
+
+    # Explicit periodic retention flush (run_retention=True) always opens SQLite.
+    before_periodic = opens
+    await collector.flush(run_retention=True)
+    assert opens == before_periodic + 1
+
+    # Retention config or destination revision changes each independently bypass the idle open-skip.
+    before_ret = opens
+    retention_cfg = {**collector.config, 'maxRecords': 500}
+    collector._persist([], retention_cfg, run_retention=False)
+    assert opens == before_ret + 1
+    collector._persist([], retention_cfg, run_retention=False)  # same key: idle skip active
+    assert opens == before_ret + 1
+    before_rev = opens
+    collector._persist([], {**retention_cfg, 'destinations': [destination(enabled=True)]}, run_retention=False)
+    assert opens == before_rev + 1
+    # Restore original config and warm steady state again.
+    await collector.flush(run_retention=True)
+    await collector.flush(run_retention=False)
+    steady = opens
+    await collector.flush(run_retention=False)
+    assert opens == steady
+
+    # Replacing events.sqlite3 with a fresh empty DB while a session is temporarily
+    # omitted must clear stale cached capture offsets — both on an idle pass and
+    # right after a writing pass closes its connection.
+    def make_empty_db(target_path):
+        with closing(sqlite3.connect(target_path)) as fresh:
+            fresh.executescript('''
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,at REAL,stream TEXT,session TEXT,workspace TEXT,event TEXT,data TEXT);
+                CREATE INDEX record_session ON records(session,seq);
+                CREATE INDEX record_at ON records(at);
+                CREATE TABLE deliveries(record_id TEXT,destination TEXT,revision TEXT,payload TEXT,status TEXT,attempts INTEGER DEFAULT 0,next_at REAL DEFAULT 0,error TEXT,updated REAL,PRIMARY KEY(record_id,destination));
+                CREATE INDEX delivery_ready ON deliveries(destination,status,next_at);
+                CREATE TABLE counters(name TEXT PRIMARY KEY,value INTEGER);
+                CREATE TABLE captures(path TEXT PRIMARY KEY,offset INTEGER,inode INTEGER);
+            ''')
+
+    replacement = collector.path.with_name('replacement.sqlite3')
+    make_empty_db(replacement)
+    replacement.replace(collector.path)
+    saved_sessions = list(service.state['sessions'])
+    service.state['sessions'] = []
+    await collector.flush(run_retention=False)
+    service.state['sessions'] = saved_sessions
+    await collector.flush(run_retention=False)
+    with original_db() as db:
+        assert db.execute('SELECT count(*) FROM captures').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM records').fetchone()[0] >= 1
+
+    # Also test DB replacement immediately after a writing pass closes its connection.
+    await collector.flush(run_retention=False)
+    await collector.flush(run_retention=False)
+    replacement2 = collector.path.with_name('replacement2.sqlite3')
+    make_empty_db(replacement2)
+    @contextmanager
+    def replace_on_close_db():
+        nonlocal opens
+        opens += 1
+        with original_db() as db:
+            yield db
+        replacement2.replace(collector.path)
+    service.state['sessions'] = []
+    collector.record('updates', {'event': 'update:write-then-replace', 'data': {'phase': 'probe'}})
+    monkeypatch.setattr(collector, '_db', replace_on_close_db)
+    await collector.flush(run_retention=False)
+    monkeypatch.setattr(collector, '_db', counting_db)
+    service.state['sessions'] = saved_sessions
+    await collector.flush(run_retention=False)
+    with original_db() as db:
+        assert db.execute('SELECT count(*) FROM captures').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM records').fetchone()[0] >= 1
+
+    # Also test DB replacement BETWEEN a writing pass and the next read-only pass
+    # while the session remains omitted, then restored.
+    await collector.flush(run_retention=False)
+    await collector.flush(run_retention=False)
+    service.state['sessions'] = []
+    collector.record('updates', {'event': 'update:write-before-replace', 'data': {'phase': 'probe'}})
+    await collector.flush(run_retention=False)
+    replacement3 = collector.path.with_name('replacement3.sqlite3')
+    make_empty_db(replacement3)
+    replacement3.replace(collector.path)
+    await collector.flush(run_retention=False)  # establishes new DB identity while session omitted
+    service.state['sessions'] = saved_sessions
+    await collector.flush(run_retention=False)
+    with original_db() as db:
+        assert db.execute('SELECT count(*) FROM captures').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM records').fetchone()[0] >= 1
+
+    # Re-warm steady state, then corrupt events.sqlite3 in-place (preserving inode).
+    await collector.flush(run_retention=False)
+    await collector.flush(run_retention=False)
+    with collector.path.open('r+b') as stream:
+        stream.write(b'not-a-valid-sqlite-database' * 16)
+    await collector.flush(run_retention=False)
+    assert collector.storage_error is True
+
+    # Deleting events.sqlite3 externally is also caught immediately on idle flush.
+    collector.storage_ready = True
+    collector.storage_error = False
+    collector.path.unlink()
+    await collector.flush(run_retention=False)
+    assert collector.storage_error is True

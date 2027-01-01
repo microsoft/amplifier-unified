@@ -195,3 +195,50 @@ def test_bounded_eviction_keeps_recent_use_and_revalidates_old_entry(tmp_path, m
         cache.validate(directories[index])
         assert len(cache._validated) <= 2
     assert calls == [directories[index] for index in (0, 1, 2, 1)]
+
+
+def test_indexed_offset_cache_respects_generation_bounds_and_stat_changes(tmp_path, monkeypatch):
+    monkeypatch.setattr(CaptureMetadataCache, 'MAX_ENTRIES', 2)
+    cache = CaptureMetadataCache()
+    files = []
+    for idx in range(3):
+        p = tmp_path / f'events-{idx}.jsonl'
+        p.write_text('{"event":"tool:post"}\n')
+        files.append(p)
+
+    gen0 = cache.indexed_generation()
+    cache.remember_indexed(files[0], files[0].stat(), expected_generation=gen0)
+    assert cache.is_indexed(files[0], files[0].stat()) is True
+
+    # clear_indexed() increments generation so stale expected_generation writes are dropped.
+    cache.clear_indexed()
+    assert cache.is_indexed(files[0], files[0].stat()) is False
+    cache.remember_indexed(files[0], files[0].stat(), expected_generation=gen0)
+    assert cache.is_indexed(files[0], files[0].stat()) is False
+
+    # Portable stat changes (size append, mtime update, atomic replacement) all invalidate.
+    gen1 = cache.indexed_generation()
+    cache.remember_indexed(files[0], files[0].stat(), expected_generation=gen1)
+    assert cache.is_indexed(files[0], files[0].stat()) is True
+    before = files[0].stat()
+    os.utime(files[0], ns=(before.st_atime_ns, before.st_mtime_ns + 1_000_000_000))
+    assert cache.is_indexed(files[0], files[0].stat()) is False
+
+    cache.remember_indexed(files[0], files[0].stat(), expected_generation=gen1)
+    with files[0].open('a') as stream:
+        stream.write('{"event":"tool:post"}\n')
+    assert cache.is_indexed(files[0], files[0].stat()) is False
+
+    cache.remember_indexed(files[0], files[0].stat(), expected_generation=gen1)
+    replacement = tmp_path / 'replacement.jsonl'
+    replacement.write_text(files[0].read_text())
+    replacement.replace(files[0])
+    assert cache.is_indexed(files[0], files[0].stat()) is False
+
+    # Bounded LRU eviction keeps size <= MAX_ENTRIES.
+    for p in files:
+        cache.remember_indexed(p, p.stat())
+    assert len(cache._indexed) == 2
+    assert cache.is_indexed(files[0], files[0].stat()) is False
+    assert cache.is_indexed(files[1], files[1].stat()) is True
+    assert cache.is_indexed(files[2], files[2].stat()) is True
