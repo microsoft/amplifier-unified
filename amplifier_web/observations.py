@@ -3,6 +3,7 @@ import asyncio
 import copy
 from contextvars import ContextVar
 import json
+import sqlite3
 import time
 import uuid
 
@@ -46,12 +47,33 @@ class Observations:
         self.input_bindings = ContextVar('observation_input_bindings', default=None)
         self.pending = None
         self.attached = False
+        self._idle_stamp = None
+
+    def _db_stamp(self):
+        db = self.store.db
+        if db.in_transaction:
+            return None
+        return (
+            db.execute('PRAGMA data_version').fetchone()[0],
+            db.total_changes,
+        )
+
+    def _can_skip_idle_wake(self):
+        if self._idle_stamp is None:
+            return False
+        try:
+            stamp = self._db_stamp()
+        except sqlite3.Error:
+            self._idle_stamp = None
+            return False
+        return stamp is not None and stamp == self._idle_stamp
 
     def wake(self):
         if not self.attached and getattr(self.app, 'operations', None):
             self.app.operations.register_source('observation', self.operation_records, self.operation_record)
             self.attached = True
-        if self.pending is None or self.pending.done(): self.pending = asyncio.create_task(self.tick())
+        if (self.pending is None or self.pending.done()) and not self._can_skip_idle_wake():
+            self.pending = asyncio.create_task(self.tick())
 
     async def close(self):
         if self.pending:
@@ -222,6 +244,7 @@ class Observations:
 
     async def tick(self):
         # This timer owns only observation state. It never publishes app snapshots.
+        self._idle_stamp = None
         if not self.store.acquire(self.clock()): return
         from .updates import new_work_paused
         if new_work_paused(self.app.state): return
@@ -252,6 +275,14 @@ class Observations:
             if reason: self.store.review(watch['id'], reason, self.clock())
             self.store.commit(run, outcome, self.clock())
         await self.handoffs()
+        before_stamp = self._db_stamp()
+        if (before_stamp is not None
+                and not self.store.exists('watch', status='active')
+                and not self.store.exists('outbox', phases=('pending', 'waiting_worker', 'submitting'))
+                and not self.store.exists('run', phases=('reading',))):
+            after_stamp = self._db_stamp()
+            if after_stamp == before_stamp:
+                self._idle_stamp = after_stamp
 
     async def read(self, watch, occurrence, guard):
         descriptor = self.store.get('observer', watch['observerId'])

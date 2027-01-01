@@ -330,6 +330,11 @@ class ClientViews:
                     preference.update(dirty=False, renderReports={})
                     for key in ('activation', 'document', 'interaction', 'events'):
                         preference.pop(key, None)
+            setup = record.get('view', {}).get('newSessionDraft') or {}
+            location = [setup.get('workspace', ''), setup.get('location')]
+            if not record.get('attachmentDraftId') or record.get('attachmentDraftLocation') != location:
+                record['attachmentDraftId'] = uuid.uuid4().hex
+                record['attachmentDraftLocation'] = location
             self.records[identity] = record
             self.dirty.add(identity)
             if resume:
@@ -773,17 +778,16 @@ class ClientViews:
     def save(self, identity=None, *, defer_ack=False):
         pending = set(self.dirty) if identity is None else self.dirty.intersection({identity})
         written = {}
-        if pending and self.service._state.get('clientViewsMigrated'):
-            # Commit the one-time draft migration with its private client rows,
-            # including navigation/preference paths that don't save app globals.
-            from .state_records import UPSERT
-            self.service.db.execute(UPSERT, ('global', 'clientViewsMigrated',
-                json.dumps({'present': True, 'value': True})))
+        migrated_written = False
         for identity in pending:
             self.remember_canvas(self.records[identity])
             self.selection_revision(identity)
             raw_before = json.dumps(self.records[identity])
             raw_digest = _json_digest(raw_before)
+            if self.saved_raw_digest.get(identity) == raw_digest and identity in self.saved:
+                self._pending_raw_digest[identity] = raw_digest
+                written[identity] = self.saved[identity]
+                continue
             if self.saved_raw_digest.get(identity) != raw_digest:
                 # Refresh persisted updatedAt ONLY when the client record genuinely
                 # changed so 30-day inactivity tracks last use without churning SQLite
@@ -810,6 +814,13 @@ class ClientViews:
                 canvas.pop("surface", None)
             encoded = json.dumps(value)
             if self.saved.get(identity) != encoded:
+                if not migrated_written and self.service._state.get('clientViewsMigrated'):
+                    # Commit the one-time draft migration with its private client rows,
+                    # including navigation/preference paths that don't save app globals.
+                    from .state_records import UPSERT
+                    self.service.db.execute(UPSERT, ('global', 'clientViewsMigrated',
+                        json.dumps({'present': True, 'value': True})))
+                    migrated_written = True
                 self.service.db.execute("INSERT OR REPLACE INTO client_views VALUES (?,?)", (identity, encoded))
             written[identity] = encoded
         if not defer_ack:
