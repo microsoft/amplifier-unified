@@ -3,6 +3,7 @@ import asyncio
 import copy
 from contextvars import ContextVar
 import json
+import sqlite3
 import time
 import uuid
 
@@ -60,7 +61,11 @@ class Observations:
     def _can_skip_idle_wake(self):
         if self._idle_stamp is None:
             return False
-        stamp = self._db_stamp()
+        try:
+            stamp = self._db_stamp()
+        except sqlite3.Error:
+            self._idle_stamp = None
+            return False
         return stamp is not None and stamp == self._idle_stamp
 
     def wake(self):

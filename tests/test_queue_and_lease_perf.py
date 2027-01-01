@@ -544,3 +544,41 @@ async def test_concurrent_peer_writes_during_idle_detection_never_poison_idle_ca
     await service.external_returns.tick()
     assert stamp_calls[0] == 2
     assert service.external_returns._can_skip_idle_tick() is False
+
+
+async def test_observation_idle_probe_error_never_blocks_scheduled_work(service, monkeypatch):
+    # Warm observation idle cache, then inject a persistent SQLite OperationalError into _db_stamp.
+    await service.observations.tick()
+    assert service.observations._idle_stamp is not None
+
+    def fail_probe():
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr(service.observations, '_db_stamp', fail_probe)
+    obs_ticks = []
+    async def spy_obs_tick():
+        obs_ticks.append(True)
+    monkeypatch.setattr(service.observations, 'tick', spy_obs_tick)
+
+    # Insert a due schedule and run one iteration of Schedules.loop() end-to-end.
+    service.schedules.clock = lambda: 100.0
+    service.schedules.store.put({
+        'id': 'sched-isolated', 'sessionId': 'sess-1', 'status': 'active',
+        'nextDue': 90.0, 'revision': 1,
+    })
+    ran_due = []
+    async def capture_due(due):
+        ran_due.extend(row['id'] for row in due)
+        service.closed = True
+    monkeypatch.setattr(service.schedules, '_run_due', capture_due)
+    async def no_sleep(_seconds):
+        service.closed = True
+    monkeypatch.setattr('amplifier_web.schedules.asyncio.sleep', no_sleep)
+
+    await service.schedules.loop()
+    assert service.observations._idle_stamp is None
+    assert obs_ticks == [True]
+    assert ran_due == ['sched-isolated']
+    assert 'scheduleError' not in service.state
+    if service.observations.pending is not None:
+        await service.observations.pending
