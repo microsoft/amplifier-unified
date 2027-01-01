@@ -304,3 +304,112 @@ async def test_paged_and_navigated_web_messages_expose_has_linked_media(authenti
     nav_window = await nav_resp.json()
     assert _message_row(nav_window['messages'], older_media_id)['hasLinkedMedia'] is True
     assert 'hasLinkedMedia' not in _message_row(nav_window['messages'], older_text_id)
+
+    # Non-web clients (tui/native/api) and unbound requests must neither emit
+    # hasLinkedMedia nor run output_records media queries on either endpoint.
+    media_queries = []
+
+    def trace(sql):
+        if 'output_records' in sql and "'media'" in sql:
+            media_queries.append(sql)
+
+    for kind in ('tui', 'native', 'api', None):
+        if kind is None:
+            client.session.headers.pop('X-Amplifier-Client', None)
+        else:
+            client_id = f'{kind}-paged'
+            service.clients.attach(client_id, kind=kind)
+            client.session.headers['X-Amplifier-Client'] = client_id
+
+        media_queries.clear()
+        service.db.set_trace_callback(trace)
+        try:
+            non_web_detail = await client.get('/api/conversation/detail', params={
+                'sessionId': sid, 'part': 'messages', 'before': 'msg-10',
+            })
+            assert non_web_detail.status == 200
+            non_web_page = await non_web_detail.json()
+            assert _message_row(non_web_page['items'], older_media_id)['id'] == older_media_id
+            assert all('hasLinkedMedia' not in msg for msg in non_web_page['items'])
+
+            non_web_nav = await client.get('/api/conversation/navigation', params={
+                'sessionId': sid, 'messageId': 'msg-2', 'window': 'true',
+            })
+            assert non_web_nav.status == 200
+            non_web_window = await non_web_nav.json()
+            assert _message_row(non_web_window['messages'], older_media_id)['id'] == older_media_id
+            assert all('hasLinkedMedia' not in msg for msg in non_web_window['messages'])
+        finally:
+            service.db.set_trace_callback(None)
+        assert media_queries == [], f'Unexpected media queries for {kind or "unbound"} client: {media_queries}'
+
+
+async def test_native_alternate_web_detail_page_omits_has_linked_media(authenticated_client, tmp_path):
+    import asyncio
+    from amplifier_web.server import create_app
+    from amplifier_web.session_files import project_slug
+    from amplifier_web.session_store import SessionStore
+    from test_service import Runtime
+
+    app = await create_app(
+        tmp_path / 'app', workspace=tmp_path, runtime=Runtime(),
+        voice=False, preload_providers=False, background_updates=False,
+    )
+    service = app['service']
+    if service.history.task is not None:
+        service.history.task.cancel()
+        await asyncio.gather(service.history.task, return_exceptions=True)
+        service.history.task = None
+    await service.dispatch('session.create', {'title': 'Native alternate media'})
+    sid = service._session()['id']
+    session = service._session(sid)
+    session['messages'].extend([
+        {'id': 'saved-u1', 'role': 'user', 'text': 'Prompt', 'createdAt': 1000.0},
+        {'id': 'saved-a1', 'role': 'assistant', 'text': 'Reply', 'createdAt': 1001.0},
+    ])
+    SessionStore.for_app(service.data_dir, tmp_path).save(sid, [
+        {'role': 'user', 'content': 'Native prompt'},
+        {'role': 'assistant', 'content': 'Native reply'},
+    ], {'name': 'Native alternate media'})
+    session.update(
+        nativeProject=project_slug(session['workspace']),
+        nativeIdentity=sid,
+        runtimeSessionId=sid,
+    )
+    service._publish_changes(sessions={sid})
+
+    args = {**media_args(service), 'messageId': 'saved-a1'}
+    await service.dispatch('outputs.attachMedia', args)
+
+    service.clients.attach('web-native-alt')
+    client = await authenticated_client(app)
+    client.session.headers['X-Amplifier-Client'] = 'web-native-alt'
+
+    # Normal bound web detail page flags the canonical saved assistant message.
+    saved_resp = await client.get('/api/conversation/detail', params={
+        'sessionId': sid, 'part': 'messages',
+    })
+    assert saved_resp.status == 200
+    saved_page = await saved_resp.json()
+    assert _message_row(saved_page['items'], 'saved-a1')['hasLinkedMedia'] is True
+
+    # Explicit native=true alternate page omits hasLinkedMedia and skips the media index query.
+    media_queries = []
+
+    def trace(sql):
+        if 'output_records' in sql and "'media'" in sql:
+            media_queries.append(sql)
+
+    service.db.set_trace_callback(trace)
+    try:
+        native_resp = await client.get('/api/conversation/detail', params={
+            'sessionId': sid, 'part': 'messages', 'native': 'true',
+        })
+        assert native_resp.status == 200
+        native_page = await native_resp.json()
+    finally:
+        service.db.set_trace_callback(None)
+    assert len(native_page['items']) == 2
+    assert all(row.get('displayOnly') is True for row in native_page['items'])
+    assert all('hasLinkedMedia' not in row for row in native_page['items'])
+    assert media_queries == [], f'Unexpected media queries on native=true detail read: {media_queries}'

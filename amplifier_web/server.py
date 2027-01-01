@@ -290,10 +290,15 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             if part == 'tool':
                 return web.json_response(await windows.read_tool(session['id'], dict(request.query)))
             if part == 'messages':
+                native = request.query.get('native') == 'true'
                 result = await service.history.windows.read(session['id'],
-                    before=request.query.get('before'), native=request.query.get('native') == 'true')
-                items = service.outputs.media.annotate_session_messages(session['id'], result.get('items'))
-                return web.json_response(result if items is result.get('items') else {**result, 'items': items})
+                    before=request.query.get('before'), native=native)
+                # Guarded by web_context(service) above; skip raw native=true alternate reads.
+                if not native:
+                    items = service.outputs.media.annotate_session_messages(session['id'], result.get('items'))
+                    if items is not result.get('items'):
+                        result = {**result, 'items': items}
+                return web.json_response(result)
             if part == 'groups':
                 return web.json_response(await windows.read(session['id'], before=request.query.get('before')))
             if part == 'nodes' and (request.query.get('group') or '').startswith('event-window:'):
