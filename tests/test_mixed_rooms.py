@@ -868,3 +868,156 @@ def test_mixed_room_helpers_unit_status_and_prompt_bounds():
     # Interrupted native participant status maps to 'interrupted' on mixed_room_status.
     session['participants'][0]['status'] = 'interrupted'
     assert mixed_room_status(session, external_active=False, external_pending=False) == 'interrupted'
+
+
+async def test_mixed_room_draft_validation_and_access_set_native_propagation(isolated_env, tmp_path):
+    """view.update accepts includeLocalAgent on newSessionDraft and access.set propagates native config pending."""
+    data_dir, _amp_home, ws = isolated_env
+    soren = shared_peer(tmp_path, 'soren', 'Soren')
+    runtime = HoldableRuntime()
+    app = make_app(data_dir, runtime, ws, [soren])
+    try:
+        draft_patch = {
+            'workspace': str(ws),
+            'externalAgentId': 'soren',
+            'includeLocalAgent': True,
+            'location': {'kind': 'workspace'},
+        }
+        updated = await app.dispatch('view.update', {'patch': {'newSessionDraft': draft_patch}})
+        assert updated['accepted'] is True
+        assert app.state['view']['newSessionDraft']['includeLocalAgent'] is True
+
+        created = await app.dispatch('session.create', {
+            'workspace': str(ws),
+            'externalAgentId': 'soren',
+            'includeLocalAgent': True,
+            'location': {'kind': 'workspace'},
+        }, command_id='create-mixed-draft-access')
+        sid = created['result']['sessionId']
+        session = app._session(sid)
+
+        refreshes = []
+
+        async def record_refresh(target_sid):
+            refreshes.append(target_sid)
+
+        app.refresh_configuration = record_refresh
+        before = await app.dispatch('access.get', {'sessionId': sid})
+        assert before['accepted'] is True and before['result']['mode'] == 'ask'
+        rev = before['result']['revision']
+
+        set_receipt = await app.dispatch('access.set', {
+            'sessionId': sid,
+            'scope': 'session',
+            'mode': 'full',
+            'expectedRevision': rev,
+        }, command_id='access-set-mixed-full')
+        assert set_receipt['accepted'] is True
+        assert set_receipt['result']['mode'] == 'full'
+        assert session.get('fileAccessPending') is True
+        assert session.get('configurationPending') is True
+        assert session.get('configurationPendingRevision', 0) >= 1
+        assert sid in refreshes
+
+        # Participant-only native executionSessionId (no runtimeSessionId) must match across
+        # access_mode.execution_id() and conversation.delivery (@local native receipt + probe).
+        from amplifier_web.access_mode import execution_id as access_execution_id
+        exec_id = session['participants'][0]['executionSessionId']
+        session.pop('runtimeSessionId', None)
+        assert access_execution_id(session) == exec_id
+        probed = []
+
+        async def fake_delivery(probe_session, probe_input_id):
+            probed.append((probe_session.get('participants')[0]['executionSessionId'], probe_input_id))
+            return 'accepted'
+
+        runtime.delivery = fake_delivery
+        session['messages'].append({
+            'id': 'u-local-only',
+            'role': 'user',
+            'inputId': 'in-local-delivery',
+            'roomSequence': 1,
+            'recipientAgentId': 'local',
+            'text': 'Ping Amplifier',
+            'delivery': {'status': 'unknown'},
+        })
+        delivery_receipt = await app.dispatch(
+            'conversation.delivery',
+            {'sessionId': sid, 'inputId': 'in-local-delivery'},
+        )
+        assert delivery_receipt['accepted'] is True
+        assert delivery_receipt['result']['delivery'] == 'accepted'
+        assert delivery_receipt['result']['source']['nativeIdentity'] == exec_id
+        assert probed == [(exec_id, 'in-local-delivery')]
+
+        # Without a live worker, real saved_delivery() must also look up transcript.jsonl under
+        # the participant-only executionSessionId (not the public conversation ID).
+        from amplifier_web.message_delivery import saved_delivery
+        from amplifier_web.session_files import sessions_dir
+        exec_dir = sessions_dir(str(ws)) / exec_id
+        exec_dir.mkdir(parents=True, exist_ok=True)
+        (exec_dir / 'transcript.jsonl').write_text(
+            json.dumps({
+                'role': 'user',
+                'content': 'Saved native proof',
+                'metadata': {'amplifier_input': {'id': 'in-saved-proof'}},
+            }) + '\n',
+            encoding='utf-8',
+        )
+        assert saved_delivery(session, 'in-saved-proof') == 'accepted'
+        assert saved_delivery(session, 'in-missing-proof') == 'unknown'
+    finally:
+        await app.close()
+
+
+def test_mixed_room_continuation_and_suspension_helpers():
+    """Verify mixed-room native_participant_status paths in agent_instance and execution."""
+    from amplifier_web.agent_instance import InstanceProfile
+    from amplifier_web.conversation_participants import make_external_participant, make_native_participant
+    from amplifier_web.execution import suspension_event
+
+    mixed = {
+        'id': 'mixed-cont',
+        'runtimeSessionId': 'exec-cont',
+        'status': 'error',
+        'interruptionRevision': 2,
+        'collaborationGeneration': {'id': 'g1', 'terminal': False},
+        'execution': {'currentTurnId': 't1', 'turns': [{'id': 't1', 'generationId': 'g1', 'phase': 'paused'}]},
+        'executionSuspension': {'state': 'paused', 'epoch': 'e1', 'generationId': 'g1', 'interruptionRevision': 2},
+        'participants': [
+            make_native_participant(execution_session_id='exec-cont', status='paused'),
+            make_external_participant('soren', 'Soren', status='error', shared=True),
+        ],
+        'externalAgent': {
+            'label': 'Amplifier, Soren',
+            'participation': 'shared',
+            'capabilities': {'text': True, 'stop': True, 'nativeControls': True},
+            'participants': [{'id': 'soren', 'label': 'Soren', 'status': 'error'}],
+        },
+    }
+    # Even when aggregate room status is 'error', native participant is 'paused' so continuation stays valid.
+    summary = InstanceProfile._continuation_summary(mixed)
+    assert summary['state'] == 'paused'
+    assert summary['epoch'] == 'e1'
+    # Conversely, when native participant is 'error' while aggregate room status is 'working', continuation clears.
+    mixed['status'] = 'working'
+    mixed['participants'][0]['status'] = 'error'
+    assert InstanceProfile._continuation_summary(mixed)['state'] is None
+
+    # suspension_event checks native_participant_status (not aggregate room status):
+    # - native 'stopped' rejects even when room status is 'working'
+    # - native 'working' accepts even when room status is 'stopped'
+    payload = {
+        'event': 'session.pause_requested',
+        'runtimeOwnerId': 'o1',
+        'epoch': 'e2',
+        'interruptionRevision': 2,
+        'generation_id': None,
+    }
+    mixed['status'] = 'working'
+    mixed['participants'][0]['status'] = 'stopped'
+    assert suspension_event(mixed, payload, current_owner='o1') is False
+    mixed['status'] = 'stopped'
+    mixed['participants'][0]['status'] = 'working'
+    assert suspension_event(mixed, payload, current_owner='o1') is True
+    assert mixed['participants'][0]['status'] == 'pausing'

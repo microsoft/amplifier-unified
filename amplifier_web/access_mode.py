@@ -23,7 +23,8 @@ def digest(value):
 
 def execution_id(session):
     # Match RuntimeManager.start; history aliases can differ from the live root.
-    return session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    from .conversation_participants import native_execution_id
+    return native_execution_id(session) or session['id']
 
 
 def keys(workspace, session_id):
@@ -521,13 +522,14 @@ class AccessMode:
             try:
                 self.service.db.execute('INSERT OR REPLACE INTO commands VALUES(?,?,?)',
                     (key, 'host-access-policy', json.dumps({'commandAction': 'access.record', 'result': record})))
+                from .participant_capabilities import capabilities_for
                 changed = set()
                 for row in self.service.state['sessions']:
                     after_base, after_ext = _pair(row)
                     before_base, before_ext = affected[row['id']]
                     if after_base['revision'] != before_base['revision'] or after_ext['revision'] != before_ext['revision']:
                         changed.add(row['id'])
-                        if after_base['mode'] != before_base['mode'] and not row.get('externalAgent'):
+                        if after_base['mode'] != before_base['mode'] and capabilities_for(row).native_runtime:
                             row.update(fileAccessPending=True, configurationPending=True,
                                 configurationPendingRevision=row.get('configurationPendingRevision', 0) + 1)
                         if after_base['mode'] == 'full' or after_ext['mode'] == 'full':
