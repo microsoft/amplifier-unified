@@ -649,7 +649,10 @@ class ClientViews:
             session["draftAttachments"] = copy.deepcopy(record.get("attachments", {}).get(session["id"], []))
             session["deepVerificationAuthorized"] = self.service.is_deep_verification_authorized(session["id"])
             if record['kind'] == 'web' and session['id'] == record.get('selectedSessionId'):
-                session['linkedMediaAvailable'] = self.service.outputs.store.has_linked_media(session['id'])
+                has_media, media_ids = self.service.outputs.media.linked_message_ids(session['id'])
+                session['linkedMediaAvailable'] = has_media
+                if media_ids and session.get('messages'):
+                    session['messages'] = self.service.outputs.media.annotate_messages(session['messages'], media_ids)
                 linked = self.service.outputs.store.has_linked_chat_references(session['id'])
                 session['linkedChatReferencesAvailable'] = linked
                 if linked:

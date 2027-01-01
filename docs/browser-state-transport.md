@@ -43,6 +43,13 @@ releases any previous request or figures. Missing coverage remains pending.
 True allows the existing visible-message lookup; it does not validate the origin,
 grant access to bytes, or assert that every message has media.
 
+Assistant messages in that selected web frame—and in bound web message pages
+from `/api/conversation/detail?part=messages` and
+`/api/conversation/navigation?window=true`—additionally carry
+`hasLinkedMedia: true` when the same partial index contains a linked media
+record for that message ID, and omit the field on text-only messages. Chats with
+no linked media stop at the single empty index probe without per-message scans.
+
 This fact is recomputed from committed registry ownership when the selected
 frame is projected, rather than inferred from `mediaRevision`. Forked and
 imported records can exist at revision zero. The same indexed predicate follows

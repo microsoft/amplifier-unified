@@ -290,8 +290,10 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             if part == 'tool':
                 return web.json_response(await windows.read_tool(session['id'], dict(request.query)))
             if part == 'messages':
-                return web.json_response(await service.history.windows.read(session['id'],
-                    before=request.query.get('before'), native=request.query.get('native') == 'true'))
+                result = await service.history.windows.read(session['id'],
+                    before=request.query.get('before'), native=request.query.get('native') == 'true')
+                items = service.outputs.media.annotate_session_messages(session['id'], result.get('items'))
+                return web.json_response(result if items is result.get('items') else {**result, 'items': items})
             if part == 'groups':
                 return web.json_response(await windows.read(session['id'], before=request.query.get('before')))
             if part == 'nodes' and (request.query.get('group') or '').startswith('event-window:'):
@@ -389,6 +391,9 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
                 copy_derived(row, item)
                 messages.append(item)
             enrich_recovery(session, messages)
+            from .work_windows import web_context
+            if web_context(service):
+                messages = service.outputs.media.annotate_session_messages(session['id'], messages)
             result['messages'] = messages
         return web.json_response(result, headers={'Cache-Control':'no-store'})
 
