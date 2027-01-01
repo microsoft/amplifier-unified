@@ -148,7 +148,7 @@ def setup_routes(app, streams):
         workspace = request.query.get("workspace")
         directory = getattr(service, "directory", None)
         if directory is not None:
-            where, params = [], []
+            where, params = ["IFNULL(purpose,'')!='side-chat'"], []  # Never a listed chat.
             if workspace is not None:
                 where.append('workspace=?')
                 params.append(workspace)
@@ -160,7 +160,8 @@ def setup_routes(app, streams):
         else:
             from .session_navigation import is_top_level
             rows = [row for row in service.state["sessions"]
-                    if (workspace is None or row.get("workspace") == workspace)
+                    if row.get('sessionPurpose') != 'side-chat'
+                    and (workspace is None or row.get("workspace") == workspace)
                     and (kind is None or is_top_level(row))]
             page, more = rows[offset:offset+limit], offset+limit<len(rows)
         return web.json_response({"protocolVersion": 1, "items": [summary(row) for row in page],

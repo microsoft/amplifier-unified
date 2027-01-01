@@ -318,7 +318,8 @@ def fork_artifacts(state, source_id, target, db=None):
     kept={m['id'] for m in target.get('messages',[]) if m.get('id')}
     mapping = {}
     for row in list(state.get('canvasArtifacts',[])):
-        if row.get('sessionId')==source_id and row.get('messageId') in kept:
+        # A fork never receives its source's Side Chat or that tab.
+        if row.get('sessionId')==source_id and row.get('messageId') in kept and row.get('kind')!='side-chat':
             from .canvas_versions import fork_definition
             definition = fork_definition(row, kept, db)
             if definition is None:

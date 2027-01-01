@@ -81,6 +81,9 @@ def _owner(directory, metadata, state, session_id=None):
             hydrate(service.data_dir, context, directory.db)
             row = context['sessions'][0]
             row.update(metadata)
+    from .side_chat import is_side, stub
+    if is_side(row):
+        return stub(row)
     from .chat_agents import summaries
     row['agentSummary'] = summaries(state, [row], directory=directory)[row['id']][0]
     if session_id is not None:
@@ -177,6 +180,8 @@ def _runtime(directory, state, args, resolve, reference_key, session_id):
         ids = [path.split('/')[2].replace('~1', '/').replace('~0', '~')]
     values = {}
     for identity in ids:
+        if directory.service.side_chats.contains(identity):
+            continue
         if identity in controls:
             values[identity] = detached(controls[identity])
         else:

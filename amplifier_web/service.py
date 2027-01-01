@@ -25,6 +25,8 @@ from .managed_chats import LOCATION
 from .attachments import MAX_ENCODED_BYTES
 from .external_queue import queue_send as queue_external_send
 from .performance_diagnostics import PerformanceDiagnostics, measure, measured, TimedLock
+from .side_chat import (SideChats, definitions as side_chat_definitions, guard as guard_side_chat,
+                        interests, is_side, redact as redact_side_chats)
 from .action_schema import schema, string
 
 
@@ -97,7 +99,7 @@ ACTION_DEFINITIONS = {
     "workspace.resources.list": ("Read retained external resource inventory; recording is not teardown.", schema({"workspaceId":string(100)})),
     "workspace.resources.add": ("Record an external resource and its owner. Does not create or delete infrastructure.", schema({"workspaceId":string(100),"kind":string(1000),"resourceId":string(1000),"owner":string(1000),"note":string(1000)},["workspaceId","kind","resourceId","owner"])),
     "workspace.resources.update": ("Record observed resource status with evidence at an exact revision. Never performs teardown or treats observation as ownership.", schema({"workspaceId":string(100),"id":string(100),"expectedRevision":{"type":"integer","minimum":1},"status":{"enum":["active","reaped","observed_absent"]},"evidence":string(4000)})),
-    "canvas.show": ("Save a durable artifact and choose one full presentation: canvas (default), inline, or saved (compact card only). Inline needs an attached client and an originating turn, and preserves unrelated Canvas work. Direct content creates an artifact; a canonical file reuses its tab and versions changes. Formats: sandboxed HTML, interactive MCP App (kind:'mcp-app', standard MCP Apps 2026-01-26 HTML/JS that completes ui/initialize -> ui/notifications/initialized over window.parent.postMessage, with optional initial data object, live theme/resize hostContext, and ui/update-model-context feedback), Markdown, Mermaid, DOT, structured data, text, code, image, PDF workspace files (20 MB, read-only original download), auto-detected file, Babylon.js HTML, A2UI, browser URL, live Settings or context-inspector. PDF/browser/A2UI/mcp-app/Settings/context-inspector open in Canvas, not inline. Live views accept no body or path. HTML/Babylon/mcp-app files support 20 MB; embedded data/blob media only, no remote media. Browser embedding can fail; inspect render reports. A2UI supports Text, Row, Column, Card, Button and Divider. Saving is not render verification.", schema({"kind":{"enum":["auto","text","markdown","code","html","mermaid","dot","json","jsonl","image","pdf","a2ui","browser","babylon","mcp-app","settings","context-inspector"]},"title":string(200),"content":string(7000000),"path":string(4000),"url":string(4000),"sessionId":string(200),"clientId":string(100),"surface":{"type":"object"},"data":{"type":"object"},"presentation":{"enum":["canvas","inline","saved"],"default":"canvas"}},["kind"])),
+    "canvas.show": ("Save a durable artifact and choose one full presentation: canvas (default), inline, or saved (compact card only). Inline needs an attached client and an originating turn, and preserves unrelated Canvas work. Direct content creates an artifact; a canonical file reuses its tab and versions changes. Formats: sandboxed HTML, interactive MCP App (kind:'mcp-app', standard MCP Apps 2026-01-26 HTML/JS that completes ui/initialize -> ui/notifications/initialized over window.parent.postMessage, with optional initial data object, live theme/resize hostContext, and ui/update-model-context feedback), Markdown, Mermaid, DOT, structured data, text, code, image, PDF workspace files (20 MB, read-only original download), auto-detected file, Babylon.js HTML, A2UI, browser URL, live Settings, context-inspector or side-chat (sessionId is the main chat; its one side chat, allowed to the person or that chat's root agent). PDF/browser/A2UI/mcp-app/Settings/context-inspector/side-chat open in Canvas, not inline. Live views accept no body or path. HTML/Babylon/mcp-app files support 20 MB; embedded data/blob media only, no remote media. Browser embedding can fail; inspect render reports. A2UI supports Text, Row, Column, Card, Button and Divider. Saving is not render verification.", schema({"kind":{"enum":["auto","text","markdown","code","html","mermaid","dot","json","jsonl","image","pdf","a2ui","browser","babylon","mcp-app","settings","context-inspector","side-chat"]},"title":string(200),"content":string(7000000),"path":string(4000),"url":string(4000),"sessionId":string(200),"clientId":string(100),"surface":{"type":"object"},"data":{"type":"object"},"presentation":{"enum":["canvas","inline","saved"],"default":"canvas"}},["kind"])),
     "canvas.view": ("Adjust shared canvas viewer controls", schema({"id":string(100),"patch":schema({"source":{"type":"boolean"},"help":{"type":"boolean"},"reload":{"type":"number","minimum":0},"zoom":{"type":"number","minimum":0.2,"maximum":64},"panX":{"type":"number","minimum":-10000,"maximum":10000},"panY":{"type":"number","minimum":-10000,"maximum":10000},"engine":{"enum":["dot","neato","fdp","sfdp","circo","twopi"]},"node":string(500),"query":string(500)}, [])})),
     "canvas.report": ("Report browser rendering success or failure for a canvas part; this is display evidence only", schema({"id":string(100),"part":string(100),"status":{"enum":["pending","ready","unverified","error"]},"message":string(2000),"sourceLine":{"type":"integer","minimum":1},"parts":{"type":"array","maxItems":99,"uniqueItems":True,"items":{"type":"string","pattern":"^fence-[0-9]+$","maxLength":100}},"partsComplete":{"type":"boolean"}},["id","part","status"])),
     "canvas.snapshot": ("Report visible HTML preview text and standard controls as untrusted display data", schema({"id":string(100),"document":schema({"text":string(16000),"controls":{"type":"array","maxItems":100,"items":schema({"id":string(100),"tag":string(30),"type":string(30),"label":string(200),"value":string(4000),"disabled":{"type":"boolean"}},["id","tag","type","label","value","disabled"])}})})),
@@ -344,6 +346,7 @@ from .feedback import definitions as feedback_definitions
 ACTION_DEFINITIONS.update(feedback_definitions(schema, string))
 from .new_chat_handoffs import definitions as handoff_definitions
 ACTION_DEFINITIONS.update(handoff_definitions(schema, string))
+ACTION_DEFINITIONS.update(side_chat_definitions())
 
 
 from .shell_modules import ShellModules, definitions as shell_definitions
@@ -565,6 +568,7 @@ for _access, _actions in {
         *assignment_definitions(schema, string),
         *workspace_work_definitions(schema, string),
         *handoff_definitions(schema, string),
+        *side_chat_definitions(),
     },
 }.items():
     for _action in _actions:
@@ -713,6 +717,7 @@ class AppService:
         self.performance_diagnostics = PerformanceDiagnostics()
         from .history_directory import HistoryDirectory, ready as directory_ready
         self.directory = HistoryDirectory(self)
+        self.side_chats = SideChats(self)
         # Finish schema initialization before a legacy storage upgrade backs up
         # this connection. SQLite backup waits indefinitely on its own writer;
         # no application state has been loaded or changed at this boundary.
@@ -1442,7 +1447,7 @@ class AppService:
         if session_ids is None:
             # Disposable facts, not another unbounded hot library. First update
             # of an untracked native row falls back to ordinary invalidation.
-            selected = {record.get('selectedSessionId') for record in self.clients.records.values()}
+            selected = set().union(*(interests(self, record) for record in self.clients.records.values()))
             self._saved_detail_facts = {row['id']: detail_facts(row)
                 for row in self._state['sessions']
                 if not row.get('historyManaged') or row['id'] in selected}
@@ -1486,15 +1491,14 @@ class AppService:
         index = self.projections.sessions(self._state)
         for client, frame in list(self._client_snapshots.items()):
             record = self.clients.records.get(client, {})
-            interests = {record.get('selectedSessionId'), self._state.get('voice', {}).get('sessionId'),
-                         (record.get('view', {}).get('subagentHistory') or {}).get('sessionId')}
+            wanted = interests(self, record, voice=True, subagent=True)
             local_changed = client in local_changes and (
                 any(frame.get(key) != record.get(key) for key in
                     ('view', 'selectedSessionId', 'selectedWorkspaceId', 'canvas', 'deviceCommands'))
                 or any(row.get('draft', '') != record.get('drafts', {}).get(row['id'], '')
                        or row.get('draftAttachments', []) != record.get('attachments', {}).get(row['id'], [])
                        for row in frame['sessions']))
-            if local_changed or frame['revision'] != previous or interests.intersection(affected):
+            if local_changed or frame['revision'] != previous or wanted.intersection(affected):
                 self._client_snapshots.pop(client, None)
                 self._client_snapshot_preferences.pop(client, None)
                 continue
@@ -1641,9 +1645,7 @@ class AppService:
                     continue
                 if detail_only and session_ids is not None and key[1] is None and key[0] is not None:
                     record = self.clients.records.get(key[0], {})
-                    interested = {record.get('selectedSessionId'), self._state.get('voice', {}).get('sessionId'),
-                                  (record.get('view', {}).get('subagentHistory') or {}).get('sessionId')}
-                    if not interested.intersection(affected_detail):
+                    if not interests(self, record, voice=True, subagent=True).intersection(affected_detail):
                         continue
                 if key not in published:
                     try:
@@ -1788,10 +1790,7 @@ class AppService:
                 continue
             client = self.queue_clients.get(queue)
             record = self.clients.records.get(client, {}) if client is not None else self._state
-            interests = {record.get('selectedSessionId'),
-                         self._state.get('voice', {}).get('sessionId'),
-                         (record.get('view', {}).get('subagentHistory') or {}).get('sessionId')}
-            if interests.intersection(affected):
+            if interests(self, record, voice=True, subagent=True).intersection(affected):
                 return True
         return False
 
@@ -1926,9 +1925,7 @@ class AppService:
         self._browser_snapshot = None
         for client in list(self._client_snapshots):
             record = self.clients.records.get(client, {})
-            interests = {record.get('selectedSessionId'), self._state.get('voice', {}).get('sessionId'),
-                         (record.get('view', {}).get('subagentHistory') or {}).get('sessionId')}
-            if interests.intersection(affected_detail):
+            if interests(self, record, voice=True, subagent=True).intersection(affected_detail):
                 self._client_snapshots.pop(client, None)
                 self._client_snapshot_preferences.pop(client, None)
         if not self.queues:
@@ -1945,9 +1942,7 @@ class AppService:
                     continue
                 if key[1] is None and key[0] is not None:
                     record = self.clients.records.get(key[0], {})
-                    interested = {record.get('selectedSessionId'), self._state.get('voice', {}).get('sessionId'),
-                                  (record.get('view', {}).get('subagentHistory') or {}).get('sessionId')}
-                    if not interested.intersection(affected_detail):
+                    if not interests(self, record, voice=True, subagent=True).intersection(affected_detail):
                         continue
                 if key not in published:
                     try:
@@ -2073,7 +2068,9 @@ class AppService:
                 # Hydration owns whether a body is actually present. Directory
                 # metadata cannot turn an unloaded native view into a loaded one.
                 session.update({key: value for key, value in metadata.items()
-                                if key not in {'historyLoaded', 'historyLoading'}})
+                                if key not in {'historyLoaded', 'historyLoading'}
+                                # The directory keeps only a bounded side link.
+                                and not (key == 'sideChat' and 'sideChat' in session)})
                 if control is not None:
                     self._state.setdefault('runtimeControl', {})[identity] = context['runtimeControl'][identity]
                 self._session_projection_refs[identity] = saved
@@ -2294,6 +2291,8 @@ class AppService:
 
     def _reusable_internal(self, candidate):
         """An idle internal session for the same purpose, folder and bundle."""
+        if candidate['sessionPurpose'] == 'side-chat':
+            return None
         offset = 0
         while True:
             rows = self.directory.select(
@@ -2317,7 +2316,7 @@ class AppService:
         # supply its proof; keep its constructor/commit after recovery.
         if role == 'assistant':
             self.prompt_suggestions.observe_message(session, message)
-        if getattr(self, 'workspace_work', None):
+        if getattr(self, 'workspace_work', None) and not is_side(session):
             from .workspace_work_coverage import observe
             observe(self.workspace_work, session, message)
         from .chat_navigation import touch, touch_independent_activity
@@ -2614,6 +2613,7 @@ class AppService:
                 resolved_target = target
         elif scope:
             raise AppError('Supply a session ID with nativeProject.')
+        guard_side_chat(self, action, args, caller_session_id, target=resolved_target)
         if action == 'view.update' and origin == 'agent' and 'draft' in args.get('patch', {}):
             # A connected browser can retain drafts for many chats. Its visible
             # chat is checked separately, so it is not authority to overwrite
@@ -2772,6 +2772,12 @@ class AppService:
         if action == 'approval.respond' and args['id'].startswith('browser-handoff:'):
             raise AppError('Use computers.handoff.continue, complete, or cancel for browser handoffs.', 409)
         guard_history_action(self, action, args, origin, caller_session_id)
+        if action.startswith('sideChat.'):
+            if admission_check is not None:
+                admission_check()
+            from .side_chat import dispatch as side_chat_dispatch
+            return await side_chat_dispatch(self, action, args, origin, command_id, caller_session_id,
+                                            include_state=include_state)
         if action.startswith('session.suggestion.'):
             return {'accepted': True, 'result': await self.prompt_suggestions.dispatch(
                 action, args, origin, admission_check)}
@@ -3981,8 +3987,11 @@ class AppService:
                 elif action=='canvas.show':
                     sid=args.get('sessionId',self.state.get('selectedSessionId'))
                     destination = args.get('presentation', 'canvas')
-                    live_view = args.get('kind') in {'settings', 'context-inspector'}
-                    label = 'Settings' if args.get('kind') == 'settings' else 'Context inspector'
+                    live_view = args.get('kind') in {'settings', 'context-inspector', 'side-chat'}
+                    label = {'settings': 'Settings', 'side-chat': 'Side chat'}.get(args.get('kind'), 'Context inspector')
+                    if args.get('kind') == 'side-chat' and sid:
+                        from .side_chat import authorize as authorize_side_chat
+                        sid = authorize_side_chat(self, sid, origin, caller_session_id)['id']
                     if live_view and destination != 'canvas':
                         raise AppError(f'{label} opens in Canvas.', 409)
                     from .agent_canvas import scope
@@ -7784,6 +7793,9 @@ class AppService:
             self.collaboration.active_binding(self._session(session_id, hydrate=False))
             return await agent_route(self.linked_instances, operation, args)
 
+        if operation not in {'capacity.admit', 'capacity.abandoned'} and self.side_chats.contains(session_id):
+            from .side_chat import refuse as refuse_side_chat
+            raise refuse_side_chat('A side chat has no app access.')
         if operation == 'context.prepare':
             from .preparation_context import OPERATIONS, SECTION_TIMEOUT
             async def read(name):
@@ -7871,7 +7883,7 @@ class AppService:
                 if not live or snapshot['canvasContext']['clientId'] != origin_id:
                     snapshot['computerVisual'] = {'available': False, 'captureMode': 'explicit-frame',
                                                  'reason': 'Screen consent requires the connected originating browser.'}
-            return snapshot
+            return redact_side_chats(snapshot)
 
         if operation == 'observation.admit':
             return self.observations.authorize_admission(session_id, args)
@@ -8088,7 +8100,7 @@ class AppService:
                     result['result'] = {**result['result'], 'sessionId': action_args['sessionId'], 'readOnly': True}
                 return result
             compact_smart_tool = args['action'].startswith('smartTools.')
-            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.', 'context.recovery.', 'secrets.', 'remoteInstall.')) or args['action'] == 'runtime.provenance' or (args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith('context.recovery.'))
+            compact_domain_receipt = args['action'] in SETTINGS_ACTIONS or args['action'] in CLIENT_PREFERENCE_ACTIONS or args['action'].startswith(('session.handoff.', 'capability.', 'coordination.', 'worktree.', 'assignment.', 'integration.', 'workspace.', 'permissions.', 'providers.', 'configuration.', 'bundles.', 'modules.', 'sources.', 'locations.', 'outputs.', 'instanceBranding.', 'verification.', 'context.recovery.', 'secrets.', 'remoteInstall.', 'sideChat.')) or args['action'] == 'runtime.provenance' or (args['action'] == 'runtime.control' and str(action_args.get('operation', '')).startswith('context.recovery.'))
             task_action = action_args.get('operation') if args['action'] == 'runtime.control' else args['action']
             compact_task_receipt = (isinstance(task_action, str) and task_action in task_definitions(schema, string)
                                     or args['action'].startswith('assignment.task.'))

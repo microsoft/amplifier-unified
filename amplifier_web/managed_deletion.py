@@ -320,10 +320,29 @@ def _lookup_session(app, sid, *, allow_deleting=False):
     return app._session(sid)
 
 
+def _side_chats(app, row):
+    """Verified side chats of one main chat, including ones not loaded yet."""
+    from .side_chat import PURPOSE, verified
+    directory = getattr(app, 'directory', None)
+    if directory is not None:
+        for item in directory.select('purpose=?', (PURPOSE,), limit=-1):
+            if (item.get('sideChat') or {}).get('sourceSessionId') == row['id']:
+                app._admit_session(item)
+    return [item for item in app.state['sessions']
+            if verified(item) and item['sideChat']['sourceSessionId'] == row['id']]
+
+
 def _scope(app, sid, *, allow_deleting=False):
     row = _lookup_session(app, sid, allow_deleting=allow_deleting)
     from .session_navigation import is_top_level
-    if is_managed(row):
+    from .side_chat import is_side, verified
+    side = is_side(row)
+    if side and not verified(row):
+        raise ValueError(UNOWNED)
+    sides = [] if side else _side_chats(app, row)
+    # A side chat is history-only: it never enters the managed-folder branch,
+    # even when it shares a managed main chat's folder.
+    if is_managed(row) and not side:
         folder = Path(row.get('workspace', '')).absolute()
         try:
             canonical = str(uuid.UUID(folder.parent.name)) == folder.parent.name
@@ -355,10 +374,16 @@ def _scope(app, sid, *, allow_deleting=False):
             if item.get('parentId') in ids and not is_top_level(item) and item.get('workspace') != str(folder):
                 raise ValueError('A worker uses a separate folder. Archive this chat until that worker is detached.')
         marker = {**marker, 'managed': True, 'nativeId': root_native_id}
+        for item in sides:
+            ids.add(item['id'])
+            if item['id'] not in {session['id'] for session in sessions}:
+                sessions.append(item)
+        if sides:
+            marker['sideChats'] = sorted(item['id'] for item in sides)
         return row, marker, sessions, ids
 
     # Workspace chat: delete only this conversation's history/records; preserve workspace files.
-    if not is_top_level(row):
+    if not side and not is_top_level(row):
         raise ValueError('Delete the conversation that owns this worker instead.')
     workspace = row.get('workspace', '')
     if not isinstance(workspace, str) or not workspace:
@@ -391,6 +416,11 @@ def _scope(app, sid, *, allow_deleting=False):
     marker = {'id': native_id, 'workspace': workspace, 'managed': False}
     if row.get('nativeProject'):
         marker['project'] = row['nativeProject']
+    for item in sides:
+        sessions_by_id[item['id']] = item
+        ids.add(item['id'])
+    if sides:
+        marker['sideChats'] = sorted(item['id'] for item in sides)
     return row, marker, list(sessions_by_id.values()), ids
 
 
@@ -478,7 +508,7 @@ def _scrub_voice(voice, ids):
     return voice if updated is None else updated
 
 
-def _idle(app, sessions, ids, *, ignore_deleting=False):
+def _idle(app, sessions, ids, *, ignore_deleting=False, answering_side=False):
     from .execution_suspension import read, retained
     publishing = getattr(app, 'publishing', None)
     if publishing and any(publishing.owns_records(sid) for sid in ids):
@@ -486,6 +516,9 @@ def _idle(app, sessions, ids, *, ignore_deleting=False):
     if app.recall.task and not app.recall.task.done():
         raise ValueError('Wait for history indexing to finish before deleting this chat.')
     for row in sessions:
+        # A preview may include an answering side chat: confirmation stops it first.
+        if answering_side and row.get('sessionPurpose') == 'side-chat':
+            continue
         if row.get('naming', {}).get('status') == 'working':
             raise ValueError(BUSY)
         if row.get('status') in ACTIVE or row.get('configurationBusy') or (not ignore_deleting and row.get('_deleting')) or row.get('ownership', {}).get('status') in {'blocked', 'yielding', 'yielded', 'yield-failed', 'taking-over'}:
@@ -578,6 +611,8 @@ def _paths(app, marker, sessions, ids):
                     raise ValueError(UNOWNED)
                 native_ids.add(directory.name)
             for identity, info in native_meta.items():
+                if identity in marker.get('sideChats', ()):
+                    continue  # Verified side chat of this root; it has no parent by design.
                 seen = {identity}
                 while identity != root_native_id:
                     identity = native_meta.get(identity, {}).get('parent_id')
@@ -612,6 +647,7 @@ def _paths(app, marker, sessions, ids):
                 if not children:
                     break
                 native_ids |= children
+            native_ids |= set(marker.get('sideChats', ()))
             for identity in sorted(native_ids):
                 validate_id(identity)
                 target = native / identity
@@ -956,6 +992,7 @@ def plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp
         row, marker, sessions, ids = _scope(app, sid)
         paths, project, native_ids, shared_ids = _paths(app, marker, sessions, ids)
         preserve_workspace = not marker.get('managed', True)
+    side_ids = set(marker.get('sideChats', ())) if history is None else set()
     artifacts = [item for item in app.state.get('canvasArtifacts', []) if _owned(item, ids)]
     artifact_ids = [item['id'] for item in artifacts]
     owned_rows = _app_rows(app, ids)
@@ -974,7 +1011,8 @@ def plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp
         paths.append(app.data_dir / 'attachments' / identity)
     entries = [entry for path in paths if (entry := (_inventory(path) if history is not None else _target_stat(path, include_counts=include_file_stats, include_stamp=include_file_stamp)))]
     owned_file_stamps = (
-        [[item['path'], item.get('fileStamp')] for item in entries if 'fileStamp' in item and not item['path'].startswith(str(app.data_dir / 'artifacts')) and not item['path'].startswith(str(app.data_dir / 'attachments'))]
+        [[item['path'], item.get('fileStamp')] for item in entries if 'fileStamp' in item and not item['path'].startswith(str(app.data_dir / 'artifacts')) and not item['path'].startswith(str(app.data_dir / 'attachments'))
+         and not any(side in item['path'] for side in side_ids)]
         if include_file_stamp else None
     )
     from amplifier_foundation.session.shared_state import SharedSessionStore
@@ -1001,14 +1039,17 @@ def plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp
         'sharedIds': sorted(shared_ids),
         'metadataLocks': metadata_locks,
         'paths': entries,
-        'contentStamp': hashlib.sha256(_json([sessions, artifacts, owned_rows]).encode()).hexdigest(),
+        'contentStamp': hashlib.sha256(_json([[item for item in sessions if item['id'] not in side_ids],
+                                             artifacts, owned_rows]).encode()).hexdigest(),
+        **({'sideChats': sorted(side_ids)} if side_ids else {}),
         **({'fileStamp': hashlib.sha256(_json(owned_file_stamps).encode()).hexdigest()} if owned_file_stamps is not None else {}),
         'resourceIds': resources,
         'attachmentIds': attachments,
         'rows': [[table, identity] for table, identity, _ in owned_rows],
         'summary': {
             'conversationCount': len(native_ids) if history is not None else 1,
-            'workerCount': max(0, len(native_ids) - 1),
+            'workerCount': max(0, len(native_ids - side_ids) - 1),
+            **({'sideChatCount': len(side_ids)} if side_ids else {}),
             'fileCount': sum(item.get('fileCount', 0) for item in entries),
             'fileBytes': sum(item.get('fileBytes', 0) for item in entries),
             'attachmentCount': len(attachments),
@@ -2301,7 +2342,7 @@ def _preview_scope_changed(saved_preview, current, *, history=None):
     # For token-bearing single-chat deletion (Storage settings / agent callers),
     # enforce the reviewed chat's own scope, records AND owned-file stamp while
     # ignoring unrelated app revisions and allowing newly adopted shared resources.
-    for key in ('id', 'ids', 'rootId', 'workspace', 'project', 'preserveWorkspace', 'nativeIds', 'sharedIds', 'artifactIds', 'rows', 'contentStamp', 'fileStamp'):
+    for key in ('id', 'ids', 'rootId', 'workspace', 'project', 'preserveWorkspace', 'nativeIds', 'sharedIds', 'artifactIds', 'rows', 'contentStamp', 'fileStamp', 'sideChats'):
         if current.get(key) != saved_preview.get(key):
             return True
     return False
@@ -2315,11 +2356,11 @@ def _retained_root_refs(state, clients, plan_result):
     return frozenset(collect_refs([retained, retained_clients]))
 
 
-async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp=False, strip_deleting=False, _witness_out=None):
+async def reviewed_plan(app, sid, history=None, *, include_file_stats=False, include_file_stamp=False, strip_deleting=False, _witness_out=None, answering_side=False):
     async with app.lock:
         if history is None:
             _, _, sessions, ids = _scope(app, sid, allow_deleting=strip_deleting)
-            _idle(app, sessions, ids, ignore_deleting=strip_deleting)
+            _idle(app, sessions, ids, ignore_deleting=strip_deleting, answering_side=answering_side)
         state, clients = _snapshot_for_plan(app, strip_deleting=strip_deleting)
         if _witness_out is not None:
             _witness_out['db_witness'] = _db_witness(app.db)
@@ -2535,7 +2576,8 @@ async def dispatch(app, action, args, origin, include_state, history=None):
     sync_in_flight_fut = None
     try:
         if action == 'session.deletePreview':
-            current = await reviewed_plan(app, sid, history, include_file_stats=True, include_file_stamp=(history is None))
+            current = await reviewed_plan(app, sid, history, include_file_stats=True, include_file_stamp=(history is None),
+                                          answering_side=history is None)
             risks = await asyncio.to_thread(
                 _inspect_deletion_risks,
                 app.data_dir,
@@ -2549,7 +2591,7 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                 else:
                     ids = set(current['ids'])
                     sessions = [row for row in app.state['sessions'] if row['id'] in ids]
-                _idle(app, sessions, ids)
+                _idle(app, sessions, ids, answering_side=history is None)
                 value = {**current, 'token': uuid.uuid4().hex, 'expiresAt': time.time() + 600}
                 app.db.execute('INSERT OR REPLACE INTO managed_deletions VALUES (?,?,?,?)', (sid, value['token'], 'preview', _json(value)))
                 app.db.commit()
@@ -2573,6 +2615,11 @@ async def dispatch(app, action, args, origin, include_state, history=None):
                         description='Permanently delete this chat, its managed files, saved history, and unshared attachments and artifacts. Published links from this chat stop working.',
                         preserved=['Independent copies and files saved outside this chat', 'Separately saved global memories, exports, and existing backups'],
                     )
+                if value.get('sideChats'):
+                    answering = any(row.get('status') in ACTIVE for row in sessions if row['id'] in value['sideChats'])
+                    result['sideChat'] = {'included': True, 'answering': answering}
+                    result['description'] += (' Its side chat is included.'
+                                              + (' The side answer will stop.' if answering else ''))
                 return {'accepted': True, 'result': result}
 
         # session.delete: direct single-chat confirmation is allowed for interactive
@@ -2610,6 +2657,15 @@ async def dispatch(app, action, args, origin, include_state, history=None):
             for identity in settle_ids:
                 for question in app.questions.store.all(identity):
                     app.questions.publish_attachments(question)
+
+        # Stop this chat's side answer and wait. If it does not settle, delete nothing.
+        if history is None:
+            async with app.lock:
+                _, marker, _, _ = _scope(app, sid)
+            for identity in marker.get('sideChats', ()):
+                from .side_chat import settle
+                if not await settle(app, identity):
+                    raise ValueError('The side chat answer did not stop. Nothing was deleted.')
 
         # Resolve lightweight scope & lock targets (no full plan / deepcopy / resource scan),
         # then fence sessions BEFORE retiring runtimes.

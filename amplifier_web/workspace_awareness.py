@@ -101,7 +101,8 @@ def packet(service, sid, *, principal=None, offset=0, limit=MAX_PEERS):
     for identity in index.active:
         peer = index.by_id[identity]
         flags = activity_flags(peer)
-        if identity == sid or peer.get('workspace') != source['workspace'] or not (flags['execution'] or flags['preparing']):
+        if (identity == sid or peer.get('workspace') != source['workspace'] or not (flags['execution'] or flags['preparing'])
+                or peer.get('sessionPurpose') == 'side-chat'):  # A side chat is never a peer.
             continue
         directory = peer.get('workingDirectory') or peer['workspace']
         intent = observed_intent(service, peer)

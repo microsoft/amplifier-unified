@@ -8,6 +8,7 @@ from typing import Any
 from copy import deepcopy
 from collections import OrderedDict
 from .browser_detail import PRIVATE_SESSION_FIELDS, project
+from .side_chat import interests, public_link, summary_link
 from .chat_navigation import ChatPage, snapshot as chat_snapshot, _matches, recent_activity
 from .conversation_participants import participants_for
 from .session_navigation import is_top_level
@@ -18,7 +19,7 @@ SUMMARY_FIELDS = ('location', 'id', 'title', 'titleSource', 'nativeNameSource', 
     'workspaceId', 'workspaceAvailable', 'bundle', 'createdAt', 'recentActivityAt', 'navigationActivityAt',
     'sessionKind', 'sessionPurpose', 'parentId', 'nativeParentId', 'nativeIdentity', 'nativeProject',
     'runtimeSessionId', 'externalAgent', 'historyManaged', 'historyLoaded', 'historyReadOnlyReason', 'nativeAvailable',
-    'sharedHistoryTotal', 'turnCount', 'unreadCompletion', 'creationCommandId')
+    'sharedHistoryTotal', 'turnCount', 'unreadCompletion', 'creationCommandId', 'sideChat')
 ACTIVE = {'starting', 'working', 'running', 'stopping'}
 
 
@@ -26,6 +27,8 @@ def summary(session):
     result = {**{key: session[key] for key in SUMMARY_FIELDS if key in session},
               'messages': [], 'workers': [], 'approvals': [],
               'participants': participants_for(session)}
+    if 'sideChat' in result:
+        result['sideChat'] = summary_link(result['sideChat'])
     if 'externalAgent' in result:
         def slim(binding):
             return {k: v for k, v in binding.items() if k not in ('configOptions', 'optionRevision')}
@@ -252,6 +255,8 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
     selected_row = index.by_id.get(selected) or (directory.resolve(selected) if directory else None) or {}
     visible.add(selected_row.get('parentId'))
     full = {selected, session_id, result.get('voice', {}).get('sessionId')}
+    if (owner := getattr(directory, 'service', None)) is not None:
+        full |= interests(owner, result, voice=True)  # Adds an open Side Chat tab.
     if client_id is None:
         full.update(index.active)  # Legacy unbound readers retain compatibility.
     visible.update(full)
@@ -295,7 +300,9 @@ def snapshot(state, derived, *, session_id=None, index=None, copies=None, client
     from .shared_conversation import public_output
     from .queued_delivery import public_queue
     result['sessions'] = [{**{key: value for key, value in row.items() if key not in PRIVATE_SESSION_FIELDS}, **public_queue(row), 'workers': [{key: value for key, value in worker.items() if key != 'reportReceipts'}
-                           for worker in row.get('workers', [])]} for row in map(public_output, result['sessions'])]
+                           for worker in row.get('workers', [])],
+                           **({'sideChat': public_link(row['sideChat'])} if 'sideChat' in row else {})}
+                          for row in map(public_output, result['sessions'])]
     # Only the selected owner's current, indexed waits; no transcript or peer
     # configuration loads, and this read never consumes a return notification.
     if directory is not None and selected_row:

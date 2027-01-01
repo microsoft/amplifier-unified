@@ -14,7 +14,8 @@ def subscribed_sessions(service):
         identity = service.queue_sessions.get(queue)
         if identity is None:
             view = service._state if client_id is None else service.clients.records.get(client_id, {})
-            identity = view.get('selectedSessionId')
+            from .side_chat import interests
+            sessions |= interests(service, view)
         if identity is not None:
             sessions.add(identity)
     return sessions
