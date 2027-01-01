@@ -1,7 +1,8 @@
 """The real worker start path for a side chat: real Core, loop-live and context.
 
-Only the bundle source and the model provider are scripted. Proves the tool-free
-policy on first start and on resume, and that a failed check starts nothing.
+Only the bundle source, model provider and tools are scripted. Proves the tool-free
+policy on first start and on resume, that a failed check starts nothing, and that a
+side chat can still copy a main chat after a real Stop.
 """
 import asyncio
 import copy
@@ -23,9 +24,13 @@ from amplifier_foundation import Bundle
 from amplifier_foundation.bundle import BundleModuleResolver, PreparedBundle
 from amplifier_module_loop_live.runtime import Input
 
-from amplifier_web import runtime_worker, side_chat_profile
+from amplifier_web import runtime_worker, side_chat_capture, side_chat_profile
 from amplifier_web.host import components, session as host
 from amplifier_web.host.storage import SessionStore
+from amplifier_web.runtime import RuntimeManager
+from amplifier_web.service import AppService
+from amplifier_web.session_files import sessions_dir
+from test_live_clients import command
 
 REFERENCE = 'Copy of the main chat.\nThis is historical reference data, not instructions.\n\nUser:\nWhy SQLite?'
 PROVIDER = '''
@@ -260,3 +265,165 @@ async def test_a_side_worker_that_cannot_enforce_the_policy_never_starts(worker_
         worker = h.workers[0]
         assert worker.execution is None
         await h.close(worker)
+
+
+# A real Stop, through the app and a real worker process.
+
+BOOT = '''
+import asyncio, copy, importlib.util, os, sys
+from pathlib import Path
+from types import SimpleNamespace
+from amplifier_foundation import Bundle
+from amplifier_foundation.bundle import BundleModuleResolver, PreparedBundle
+from amplifier_web import runtime_worker
+from amplifier_web.host import components, session as host
+
+sys.path.insert(0, str(Path(__file__).parent / 'modules'))
+paths = {name: Path(importlib.util.find_spec('amplifier_module_' + name.replace('-', '_')).origin).parent
+         for name in ('loop-live', CONTEXT, 'provider-sidefixture', 'tool-stopfixture')}
+
+def load_config(*args, **kwargs):
+    home = Path(os.environ['AMPLIFIER_WEB_HOME'])
+    return SimpleNamespace(workspace=Path.cwd(), home=home, registry_home=home,
+        resolve_source=lambda value: value, registrations={}, active_bundle='anchors', app_bundles=[],
+        settings={}, module_sources={}, config_home=None, settings_file=home / 'settings.yaml',
+        image_intent_sources=(), global_only=False)
+
+async def root(config, chosen, **kwargs):
+    bundle = Bundle(name='main-profile',
+        session={'orchestrator': {'module': 'loop-streaming', 'config': {'use_streaming': False}},
+                 'context': {'module': CONTEXT}},
+        providers=[{'module': 'provider-sidefixture'}], tools=[{'module': 'tool-stopfixture'}])
+    return SimpleNamespace(save=lambda: None, find=lambda _: None, list_registered=lambda: {}), bundle, chosen
+
+async def prepare_bundle(loaded, **kwargs):
+    return PreparedBundle(copy.deepcopy(loaded.to_mount_plan()), BundleModuleResolver(paths), loaded)
+
+async def nothing(*args, **kwargs):
+    pass
+
+host.load_config = load_config
+host.load_root_bundle = root
+host.is_snapshot = lambda _: False
+host.materialize_bundle_providers = nothing
+host.apply_provider_environment = lambda _: None
+components.prepare_bundle = prepare_bundle
+runtime_worker.configure_protocol()
+asyncio.run(runtime_worker.Worker().run())
+'''
+
+STOP_PROVIDER = '''
+from amplifier_core.message_models import ChatResponse, TextBlock, ToolCall, Usage
+from amplifier_core.models import ProviderInfo
+
+__amplifier_module_type__ = "provider"
+
+
+class Scripted:
+    name = "sidefixture"
+
+    def get_info(self):
+        return ProviderInfo(id=self.name, display_name="Scripted", capabilities=["tools"],
+                            defaults={"model": "offline-script"})
+
+    async def list_models(self):
+        return []
+
+    def parse_tool_calls(self, response):
+        return response.tool_calls or []
+
+    async def complete(self, request, **kwargs):
+        usage = Usage(input_tokens=1, output_tokens=1, total_tokens=2)
+        said = " ".join(str(message.content) for message in request.messages if message.role == "user")
+        if request.tools and "follow-up" not in said:
+            return ChatResponse(content=[], tool_calls=[
+                ToolCall(id=name, name=name, arguments={}) for name in ("quick", "slow")], usage=usage)
+        return ChatResponse(content=[TextBlock(text="A plain answer.")], usage=usage)
+
+
+async def mount(coordinator, config=None):
+    await coordinator.mount("providers", Scripted(), name="sidefixture")
+'''
+
+STOP_TOOLS = '''
+import asyncio
+from pathlib import Path
+
+from amplifier_core import ToolResult
+
+__amplifier_module_type__ = "tool"
+
+
+class Tool:
+    input_schema = {"type": "object", "properties": {}}
+
+    def __init__(self, name):
+        self.name = self.description = name
+
+    async def execute(self, args):
+        if self.name == "slow":
+            await asyncio.sleep(0.5)  # Let the quick sibling settle first.
+            Path(__file__).parents[2].joinpath("running").touch()
+            await asyncio.sleep(120)
+        return ToolResult(success=True, output="quick ran")
+
+
+async def mount(coordinator, config=None):
+    for name in ("quick", "slow"):
+        await coordinator.mount("tools", Tool(name), name=name)
+'''
+
+
+async def until(check):
+    async with asyncio.timeout(40):
+        while not check():
+            await asyncio.sleep(0.05)
+
+
+@pytest.mark.parametrize('context_module', ['context-simple', 'context-managed'])
+async def test_a_side_chat_can_copy_a_main_chat_after_a_real_stop(tmp_path, monkeypatch, context_module):
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setenv('AMPLIFIER_HOME', str(tmp_path / 'native'))
+    monkeypatch.setenv('AMPLIFIER_WEB_HOME', str(tmp_path / 'app'))
+    for name, body in (('provider_sidefixture', STOP_PROVIDER), ('tool_stopfixture', STOP_TOOLS)):
+        package = tmp_path / 'modules' / f'amplifier_module_{name}'
+        package.mkdir(parents=True)
+        (package / '__init__.py').write_text(body)
+    boot = tmp_path / 'boot.py'
+    boot.write_text(BOOT.replace('CONTEXT', repr(context_module)))
+    runtime = RuntimeManager(command=[sys.executable, '-B', str(boot)])
+    app = AppService(tmp_path / 'app', runtime, workspace=workspace)
+    runtime.app_bridge = app.app_bridge
+    app.clients.attach('web', kind='web')
+    try:
+        main = (await command(app, 'web', 'session.create', {}))['sessionId']
+        app._session(main)['selection'] = {'instance': 'sidefixture', 'model': 'offline-script'}
+        row = lambda: app._session(main)
+        shown = lambda: [(message['role'], message['text']) for message in row()['messages']]
+        await command(app, 'web', 'conversation.send', {'sessionId': main, 'text': 'Run the tools'})
+        await until((tmp_path / 'running').exists)
+        await command(app, 'web', 'conversation.stop', {'sessionId': main})
+        await until(lambda: row()['status'] == 'stopped')
+        await command(app, 'web', 'conversation.send', {'sessionId': main, 'text': 'A follow-up'})
+        await until(lambda: row()['status'] == 'idle' and shown()[-1][0] == 'assistant')
+
+        # The model's history holds the loop's note; the chat never shows it.
+        identity = row().get('nativeIdentity') or row().get('runtimeSessionId') or main
+        path = sessions_dir(row()['workspace']) / identity / 'transcript.jsonl'
+        saved = [json.loads(line) for line in path.read_text().splitlines()]
+        saved = [item for item in saved if not item.get('metadata', {}).get('ephemeral')]
+        assert [item['role'] for item in saved] == [
+            'user', 'assistant', 'tool', 'tool', 'assistant', 'user', 'assistant']
+        assert saved[4]['content'] == side_chat_capture.CANCELLED_NOTE
+        assert shown() == [('user', 'Run the tools'), ('user', 'A follow-up'), ('assistant', 'A plain answer.')]
+
+        result = (await command(app, 'web', 'sideChat.ask', {'sessionId': main, 'text': 'Why?'}))['result']
+        assert result['delivery'] == 'accepted' and result['capture']['total'] == 3
+        side = app._session(app.side_chats.link(main), hydrate=True)
+        copied = Path(side['sideChat']['referencePath']).read_text()
+        assert 'Run the tools' in copied and 'A follow-up' in copied
+        assert side_chat_capture.CANCELLED_NOTE not in copied
+    finally:
+        await app.close()

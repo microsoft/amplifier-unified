@@ -19,6 +19,9 @@ LIMIT = 12000
 DEFAULT_CHARACTERS = 96000
 CHARACTERS_PER_TOKEN = 3
 BUSY = {'starting', 'working', 'running', 'stopping'}
+# loop-streaming closes a cancelled tool turn with this assistant row. It is
+# saved for the model but never published to the chat, so the app view lacks it.
+CANCELLED_NOTE = 'The previous operation was cancelled. Results from completed tools have been preserved.'
 
 
 def eligible(row):
@@ -82,6 +85,16 @@ def _saved_history(service, session):
     return rows, False
 
 
+def _cancellation_note(row, saved):
+    """Whether this exported row is the loop's own note, exactly where it writes it."""
+    index = row.get('nativeIndex')
+    if saved is None or type(index) is not int or not 0 < index < len(saved):
+        return False
+    written = saved[index]
+    return (written.get('role') == 'assistant' and written.get('content') == CANCELLED_NOTE
+            and not written.get('tool_calls') and saved[index - 1].get('role') == 'tool')
+
+
 def _read_prefix(service, snapshot, boundary):
     """Canonical rows ending at the terminal captured row, holding the captured content."""
     from .conversation_export import messages
@@ -107,18 +120,23 @@ def _read_prefix(service, snapshot, boundary):
     if damaged and type(rows[-1].get('nativeIndex')) is not int:
         raise ValueError('The saved transcript needs recovery.')  # Damage is not proven to be later.
     # The saved prefix must end in exactly the captured rows, one for one and in
-    # order. Only a paged view may have older saved rows before its first one.
-    start = len(rows) - len(boundary)
-    if start < 0 or start and not snapshot.get('sharedHistoryOffset'):
-        raise ValueError('Saved history differs from the captured messages.')
-    held = []
-    for captured, row in zip(boundary, rows[start:]):
-        if not _identities(captured) & _identities(row):
+    # order, apart from the loop's unpublished cancellation notes. Only a paged
+    # view may have older saved rows before its first one.
+    held, aligned, index = [], [], len(rows) - 1
+    for captured in reversed(boundary):
+        while (index >= 0 and not _identities(captured) & _identities(rows[index])
+               and _cancellation_note(rows[index], saved)):
+            index -= 1
+        if index < 0 or not _identities(captured) & _identities(rows[index]):
             raise ValueError('Saved history differs from the captured messages.')
-        held.append({'id': captured['id'], 'role': row.get('role'), 'text': row.get('text')})
-    if digest(held) != digest(boundary):
+        held.append({'id': captured['id'], 'role': rows[index].get('role'), 'text': rows[index].get('text')})
+        aligned.append(rows[index])
+        index -= 1
+    if index >= 0 and not snapshot.get('sharedHistoryOffset'):
         raise ValueError('Saved history differs from the captured messages.')
-    return rows
+    if digest(held[::-1]) != digest(boundary):
+        raise ValueError('Saved history differs from the captured messages.')
+    return rows[:index + 1] + aligned[::-1]
 
 
 def _turn_start(snapshot, rows):

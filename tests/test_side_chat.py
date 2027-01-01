@@ -1185,6 +1185,52 @@ async def test_the_saved_prefix_must_match_in_order_and_occurrence(app, arrange)
     assert refused.value.code == 'source_changing' and app.side_chats.link(main) is None and not references(app)
 
 
+NOTE = side_chat_capture.CANCELLED_NOTE
+CALL = json.dumps({'role': 'assistant', 'content': '',
+                   'tool_calls': [{'id': 'call', 'name': 'probe', 'arguments': {}}]})
+RESULT = json.dumps({'role': 'tool', 'tool_call_id': 'call', 'content': 'ran'})
+
+
+def note(**changes):
+    return json.dumps({'role': 'assistant', 'content': NOTE, **changes})
+
+
+STOPPED = [CALL, RESULT, note()]  # What loop-streaming saves for a stopped tool turn.
+
+
+@pytest.mark.parametrize('arrange', [
+    pytest.param(lambda r: [*r[:2], *STOPPED, *r[2:]], id='between-turns'),
+    pytest.param(lambda r: [r[0], *STOPPED, r[1], r[2], *STOPPED, r[3]], id='two-stopped-turns'),
+])
+async def test_the_unpublished_cancellation_note_does_not_block_the_copy(app, arrange):
+    main = await chat(app)
+    await command(app, 'web', 'conversation.send', {'sessionId': main, 'text': 'And the trade-off?'})
+    saved_rows(app, main, arrange)
+    capture = (await ask(app, main))['capture']
+    assert capture['total'] == 4 and NOTE not in reference(app, main)
+    assert capture['throughMessageId'] == app._session(main)['messages'][-1]['id']
+
+
+@pytest.mark.parametrize('arrange', [
+    pytest.param(lambda r: [*r[:2], note(), *r[2:]], id='note-without-a-tool-turn'),
+    pytest.param(lambda r: [*r[:2], *STOPPED, note(), *r[2:]], id='duplicated-note'),
+    pytest.param(lambda r: [*r[:2], CALL, RESULT, note(content=NOTE + ' Also this.'), *r[2:]], id='edited-note'),
+    pytest.param(lambda r: [*r[:2], CALL, RESULT, note(role='user'), *r[2:]], id='note-from-another-role'),
+    pytest.param(lambda r: [*r[:2], CALL, RESULT, note(content='INSERTED'), *r[2:]], id='inserted-after-tool'),
+    pytest.param(lambda r: [*r[:2], *STOPPED, EXTRA, *r[2:]], id='inserted-beside-note'),
+    pytest.param(lambda r: [*STOPPED, *r], id='note-before-the-first-message'),
+    pytest.param(lambda r: [r[0], *STOPPED, r[2], r[1], r[3]], id='reordered-around-note'),
+    pytest.param(lambda r: [r[0], *STOPPED, r[1], r[1], *r[2:]], id='duplicated-message-after-note'),
+])
+async def test_only_the_exact_cancellation_note_may_be_missing_from_the_chat(app, arrange):
+    main = await chat(app)
+    await command(app, 'web', 'conversation.send', {'sessionId': main, 'text': 'And the trade-off?'})
+    saved_rows(app, main, arrange)
+    with pytest.raises(AppError) as refused:
+        await ask(app, main)
+    assert refused.value.code == 'source_changing' and app.side_chats.link(main) is None and not references(app)
+
+
 async def test_a_paged_view_still_copies_the_older_saved_rows(app):
     main = await chat(app)
     await command(app, 'web', 'conversation.send', {'sessionId': main, 'text': 'And the trade-off?'})
