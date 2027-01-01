@@ -14,8 +14,9 @@ from .execution_working_set import current as current_execution
 
 
 def _source(session):
+    from .conversation_participants import native_execution_id
     return {"sessionId": session["id"], "workspace": session.get("workspace"),
-            "nativeIdentity": session.get("runtimeSessionId") or session.get("nativeIdentity") or session["id"],
+            "nativeIdentity": native_execution_id(session) or session["id"],
             "workingDirectory": session.get("workingDirectory") or session.get("workspace"),
             "executionRevision": session.get("executionRevision", 0)}
 
@@ -33,6 +34,10 @@ def _authority(service, action, session, origin, caller):
         raise AppError("This conversation is controlled elsewhere. Request ownership before continuing.", 409)
     if session.get("historyReadOnlyReason") or session.get("historyError"):
         raise AppError("This conversation's saved ownership cannot be verified.", 409)
+    if origin == "acp":
+        if caller != session["id"]:
+            raise AppError("ACP continuation controls must target the bound conversation.", 403)
+        return
     if origin not in {"ui", "user"}:
         source = session
         if caller != session["id"]:
@@ -48,10 +53,11 @@ def _authority(service, action, session, origin, caller):
 
 
 def _same_execution(session, target, boundary):
+    from .execution import _native_status
     turn, active = _turn(session), session.get("collaborationGeneration") or {}
     if (_source(session) != target
             or session.get("interruptionRevision", 0) != boundary["interruptionRevision"]
-            or session.get("status") in {"stopped", "stopping"}):
+            or _native_status(session) in {"stopped", "stopping"}):
         return False
     if boundary.get("boundaryKind") == "between-turns":
         # The parent finished normally; only the retained native work continues.
@@ -192,8 +198,9 @@ async def dispatch(service, action, args, origin, command_id, caller, *, include
         turn_owner = turn.get("runtimeOwnerId")
         marker = session.get("executionSuspension") or {}
         if action == "conversation.pause":
+            from .execution import _native_status
             if (session.get("executionSuspensionSupported") is not True
-                    or session.get("status") not in {"working", "running", "starting"}
+                    or _native_status(session) not in {"working", "running", "starting"}
                     or not worker or worker.get("runtimeOwnerId") != turn["runtimeOwnerId"]):
                 raise AppError("This run does not currently offer Pause.", 409)
             epoch = str(uuid.uuid4())
