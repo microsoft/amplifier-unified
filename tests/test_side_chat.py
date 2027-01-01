@@ -198,6 +198,17 @@ async def test_read_pages_and_reports_status_without_draft_text(app):
     assert (await read(app, main, clientId='web'))['expectedDraftRevision'] > 0
 
 
+async def test_read_returns_the_live_partial_answer(app):
+    main = await chat(app)
+    app.runtime.hold = {'side'}
+    await ask(app, main)
+    side = app.side_chats.link(main)
+    await app.on_runtime_event('assistant.delta', {'sessionId': side, 'text': 'Half an '})
+    await app.on_runtime_event('assistant.delta', {'sessionId': side, 'text': 'answer'})
+    page = await read(app, main)
+    assert page['answering'] and page['streaming'] == 'Half an answer'
+
+
 async def test_unused_tab_creates_nothing(app):
     main = await chat(app)
     count, sent = len(app.state['sessions']), len(app.runtime.sent)
