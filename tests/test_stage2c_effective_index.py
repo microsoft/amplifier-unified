@@ -656,3 +656,86 @@ def test_trigger_epochs_prevent_false_invalidations_and_enable_rw_local_refresh(
     finally:
         effective_index.set_enabled(None)
         app_db.close()
+
+
+def test_shared_sql_helpers_preserve_parity_across_suppression_notices_and_live_overlay(tmp_path):
+    """Materialized and general directory CTE paths share SQL builders and return identical rows."""
+    from amplifier_web.history_directory import (
+        COLUMNS,
+        activity_projection_expr,
+        live_rows_cte,
+        native_row_expressions,
+        notice_status_ctes,
+        suppression_filters,
+    )
+
+    assert len(native_row_expressions(COLUMNS, duplicate_expr='n.identity')) == len(COLUMNS)
+    assert len(native_row_expressions(effective_index.INDEX_COLUMNS, duplicate_expr='n.identity', with_aliases=False)) == len(effective_index.INDEX_COLUMNS)
+    assert live_rows_cte(('id', 'title')).startswith('live_rows AS MATERIALIZED (SELECT ')
+    assert len(notice_status_ctes(has_live=True, materialize_status=True)) == 3
+    assert len(notice_status_ctes(has_live=False, materialize_status=False)) == 3
+    assert "source='native'" in activity_projection_expr('activity_kind', 'b', with_ns=True, guard_native=True)
+    assert "source='native'" not in activity_projection_expr('activity_kind', 'l', with_ns=True, guard_native=False)
+
+    app_db, _cat, hd, state, _now = _seed_corpus(tmp_path)
+    try:
+        # Add an unread error notice, a reviewed error notice, and a live overlay row.
+        app_db.execute(
+            "INSERT OR REPLACE INTO history_directory_notices VALUES('local-agent', 0, 'err-key', 'fp-err', 1, '{}')"
+        )
+        app_db.execute(
+            "UPDATE history_local_rows SET base_activity_kind='attention', base_activity_label='Needs attention' WHERE id='local-agent'"
+        )
+        # Seed both a managed-chat tombstone (projects + ids) and a workspace-chat tombstone (native pair).
+        app_db.execute(
+            "INSERT INTO managed_deletions VALUES('del-1', 'tok-1', 'done', ?)",
+            (json.dumps({"project": "proj-managed-del", "ids": ["local-shadow-root"], "preserveWorkspace": False}),),
+        )
+        app_db.execute(
+            "INSERT INTO managed_deletions VALUES('del-2', 'tok-2', 'confirmed', ?)",
+            (json.dumps({"project": "proj-1", "ids": ["nat-0003"], "preserveWorkspace": True}),),
+        )
+        app_db.commit()
+
+        # Verify suppression_filters returns exact required fields and predicates.
+        rich_state = {
+            **state,
+            "hiddenNativeSessions": [
+                uuid.uuid5(uuid.NAMESPACE_URL, "amplifier-native:proj-0/nat-0006").hex,
+            ],
+            "attentionRead": {},
+        }
+        req_fields, filt_clauses, filt_params = suppression_filters(app_db, rich_state)
+        assert {'hidden_id', 'id', 'native_project', 'native_id'}.issubset(req_fields)
+        assert len(filt_clauses) == len(filt_params) >= 4
+
+        query_fields = {'id', 'title', 'source', 'unread', 'activity_kind', 'activity_label', 'recent'}
+
+        def _run_effective(enabled: bool, cur_state: dict):
+            effective_index.set_enabled(enabled)
+            effective_index.invalidate(hd)
+            sql, params = hd.effective(cur_state, roots_only=True, fields=query_fields)
+            cols = [c for c in COLUMNS if c in query_fields]
+            return app_db.execute(
+                sql + f" SELECT {','.join(cols)} FROM directory_rows ORDER BY id, source",
+                params,
+            ).fetchall()
+
+        # 1. With unread error notice (attention)
+        assert _run_effective(True, rich_state) == _run_effective(False, rich_state)
+        # 2. After marking the error notice reviewed (flips Needs attention -> Idle)
+        reviewed_state = {**rich_state, "attentionRead": {"err-key": "fp-err"}}
+        mat_rows = _run_effective(True, reviewed_state)
+        gen_rows = _run_effective(False, reviewed_state)
+        assert mat_rows == gen_rows
+        by_id = {row[0]: row for row in mat_rows}
+        assert "local-shadow-root" not in by_id
+        assert "nat-0003" not in by_id
+        assert "nat-0006" not in by_id
+        # Reviewed error on local-agent flips to idle/Idle/0 unread
+        cols = [c for c in COLUMNS if c in query_fields]
+        agent_row = dict(zip(cols, by_id["local-agent"]))
+        assert (agent_row["unread"], agent_row["activity_kind"], agent_row["activity_label"]) == (0, "idle", "Idle")
+    finally:
+        effective_index.set_enabled(None)
+        app_db.close()
