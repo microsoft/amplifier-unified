@@ -12,9 +12,18 @@ import json
 import uuid
 from pathlib import Path
 
+from .conversation_participants import LOCAL_PARTICIPANT_ID, is_mixed_conversation
+from .participant_capabilities import capabilities_for
 from .runtime_event_batches import EventSink, MAX_EVENTS
 from .runtime_protocol import MAX_MESSAGE_BYTES
 from .errors import AppError
+
+
+def _native_status(service, session):
+    fn = getattr(service, "_native_status", None)
+    if callable(fn):
+        return fn(session)
+    return session.get("status", "idle")
 
 
 class Projection:
@@ -144,7 +153,7 @@ class ExecutionOwner:
         self.attached.add(identity)
         return identity
 
-    async def create(self, cwd, *, mcp_servers=None, agent_created=None):
+    async def create(self, cwd, *, mcp_servers=None, agent_created=None, execution_session_id=None):
         self.require_connection()
         if mcp_servers is not None and self.mcp_capabilities is None:
             raise ValueError("MCP attachment is not enabled by this trusted launcher")
@@ -155,6 +164,8 @@ class ExecutionOwner:
         payload = {"workspace": str(self.workspace), "bundle": self.bundle, "select": False}
         if self.agent_created or bool(agent_created):
             payload["agentCreated"] = True
+        if execution_session_id is not None:
+            payload["executionSessionId"] = execution_session_id
         receipt = await self.service.dispatch("session.create", payload, origin=self.origin, include_state=False)
         identity = receipt["result"]["sessionId"]
         return await self._attach_session(identity, mcp_servers)
@@ -175,11 +186,13 @@ class ExecutionOwner:
         requested = Path(cwd).resolve(strict=True)
         async with self.service.lock:
             source, = self.service._session_read_sources([identity], (
-                "id", "workspace", "workingDirectory", "sessionKind"))
+                "id", "workspace", "workingDirectory", "sessionKind", "externalAgent", "participants"))
             if source["id"] != identity:
                 raise ValueError("Use the exact saved conversation identity")
             if source.get("sessionKind") != "root":
                 raise ValueError("Only saved root conversations support this attachment")
+            if not capabilities_for(source).native_runtime:
+                raise ValueError("Only native Amplifier conversations support this attachment")
             workspace = source.get("workspace")
             if not workspace or Path(workspace).resolve(strict=True) != self.workspace:
                 raise ValueError("This conversation belongs to a different workspace")
@@ -210,6 +223,15 @@ class ExecutionOwner:
             args = {"sessionId": identity, "text": text}
             if expected_interruption_revision is not None:
                 args["expectedInterruptionRevision"] = expected_interruption_revision
+            target_session = None
+            lookup = getattr(self.service, "_session", None)
+            if callable(lookup):
+                try:
+                    target_session = lookup(identity, hydrate=False)
+                except AppError:
+                    target_session = None
+            if is_mixed_conversation(target_session):
+                args["recipientAgentId"] = LOCAL_PARTICIPANT_ID
             admission = self.service._task(self.service.dispatch("conversation.send", args,
                 origin=origin or self.origin, command_id=input_id, include_state=False,
                 **({"caller_session_id": identity} if origin is not None else {}),
@@ -261,8 +283,16 @@ class ExecutionOwner:
             return
         command = str(uuid.uuid4())
         row["stop"] = command
+        stop_args = {"sessionId": identity}
+        lookup = getattr(self.service, "_session", None)
+        if callable(lookup):
+            try:
+                if is_mixed_conversation(lookup(identity, hydrate=False)):
+                    stop_args["participantId"] = LOCAL_PARTICIPANT_ID
+            except AppError:
+                pass
         try:
-            await self.service.dispatch("conversation.stop", {"sessionId": identity},
+            await self.service.dispatch("conversation.stop", stop_args,
                 origin=self.origin, command_id=command, include_state=False,
                 **({'admission_check': lambda: self.attachment_guard(identity)}
                    if self.attachment_guard is not None else {}))
@@ -314,7 +344,8 @@ class ExecutionOwner:
                 await asyncio.shield(task)
                 session = self.service._session(identity, hydrate=False)
                 for approval in list(session.get('approvals', [])):
-                    if approval.get('id') not in identities or approval.get('status') != 'pending':
+                    if (approval.get('id') not in identities or approval.get('status') != 'pending'
+                            or approval.get('source') == 'external'):
                         continue
                     if self.request_permission is None:
                         row["delivery"].fail("Interactive approval is unavailable on this attachment. The owner retains the pending request; inspect it before retrying. No decision or work was replayed.")
@@ -376,6 +407,8 @@ class ExecutionOwner:
         if kind in {"assistant.delta", "assistant.message"}:
             if payload.get("inputId") != input_id:
                 return
+            if payload.get("agentId") not in (None, LOCAL_PARTICIPANT_ID):
+                return
             event = {"type": kind, "text": payload.get("text", "")}
         elif kind == "execution.event":
             if payload.get("turnId") != input_id:
@@ -390,7 +423,7 @@ class ExecutionOwner:
         elif kind == "runtime.error":
             current = self.service._session(identity, hydrate=False)
             if (row["stop"] is not None and not row["stopped"].done()
-                    and current.get("status") == "error"
+                    and _native_status(self.service, current) == "error"
                     and (current.get("lastInterruption") or {}).get("commandId") == row["stop"]):
                 # A rejected/stale event must not settle this wait. Completion
                 # still wins in the canonical waiter before this result is used.
@@ -399,7 +432,7 @@ class ExecutionOwner:
         elif kind == "runtime.status" and payload.get("status") == "stopped":
             current = self.service._session(identity, hydrate=False)
             if (row["stop"] is not None and not row["stopped"].done()
-                    and current.get("status") == "stopped"):
+                    and _native_status(self.service, current) == "stopped"):
                 if (current.get("lastInterruption") or {}).get("commandId") == row["stop"]:
                     row["stopped"].set_result(None)
                 else:

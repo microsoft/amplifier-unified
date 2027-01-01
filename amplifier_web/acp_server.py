@@ -32,18 +32,36 @@ SESSION_META = 'com.microsoft.amplifier.session'
 _REQUEST_FAILED = -31000
 
 
-def _session_agent_created(kwargs):
-    meta = kwargs.get(SESSION_META)
-    if meta is None:
-        return None
-    if not isinstance(meta, dict) or not set(meta).issubset({'agentCreated'}):
-        raise ValueError('Session metadata must be an object with optional boolean agentCreated.')
-    if 'agentCreated' not in meta:
-        return None
-    value = meta['agentCreated']
-    if type(value) is not bool:
-        raise ValueError('Session metadata agentCreated must be a boolean.')
-    return value
+def _session_options(kwargs, *, allow_session_meta=True):
+    if SESSION_META not in kwargs:
+        return None, None
+    if not allow_session_meta:
+        raise ValueError('Session creation metadata is only supported on session/new.')
+    meta = kwargs[SESSION_META]
+    if not isinstance(meta, dict) or not set(meta).issubset({'agentCreated', 'executionSessionId'}):
+        raise ValueError(
+            'Session metadata must be an object with optional boolean agentCreated '
+            'and optional string executionSessionId.'
+        )
+    agent_created = None
+    if 'agentCreated' in meta:
+        value = meta['agentCreated']
+        if type(value) is not bool:
+            raise ValueError('Session metadata agentCreated must be a boolean.')
+        agent_created = value
+    exec_id = None
+    if 'executionSessionId' in meta:
+        raw = meta['executionSessionId']
+        if (
+            not isinstance(raw, str)
+            or not raw
+            or raw != raw.strip()
+            or len(raw) > 100
+            or any(ord(c) < 32 or 0x7f <= ord(c) <= 0x9f for c in raw)
+        ):
+            raise ValueError('Session metadata executionSessionId must be a valid non-empty string.')
+        exec_id = raw
+    return agent_created, exec_id
 
 
 def _http_servers(servers):
@@ -269,15 +287,17 @@ class HostAgent:
         async with self.creation:
             try:
                 metadata = self.instance_metadata(kwargs)
-                agent_created = _session_agent_created(kwargs)
+                agent_created, execution_session_id = _session_options(kwargs, allow_session_meta=True)
                 servers = _http_servers([row.model_dump(mode='json', by_alias=True)
                                          for row in (mcp_servers or [])])
                 if metadata is not None:
                     identity, info = await self.instance.connect(
-                        cwd, metadata, servers, agent_created=agent_created)
+                        cwd, metadata, servers, agent_created=agent_created,
+                        execution_session_id=execution_session_id)
                 else:
                     identity = await self.owner.create(
-                        cwd, mcp_servers=servers, agent_created=agent_created)
+                        cwd, mcp_servers=servers, agent_created=agent_created,
+                        execution_session_id=execution_session_id)
             except (AppError, ValueError, OSError) as error:
                 raise RequestError(_REQUEST_FAILED, str(error)) from None
         return NewSessionResponse(session_id=identity, config_options=await self.config_options(identity) or None, field_meta=(
@@ -290,6 +310,7 @@ class HostAgent:
                 raise RequestError.invalid_params({'details': 'Session already attached.'})
             try:
                 metadata = self.instance_metadata(kwargs)
+                _session_options(kwargs, allow_session_meta=False)
                 servers = _http_servers([row.model_dump(mode='json', by_alias=True)
                                          for row in (mcp_servers or [])])
                 if metadata is not None:

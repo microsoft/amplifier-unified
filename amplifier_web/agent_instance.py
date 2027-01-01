@@ -116,7 +116,7 @@ class InstanceProfile:
             raise ValueError('The exact negotiated public agent identity is required.')
         return {'agentId': value['agentId'], 'source': ref}
 
-    async def connect(self, cwd, value, servers, identity=None, *, agent_created=None):
+    async def connect(self, cwd, value, servers, identity=None, *, agent_created=None, execution_session_id=None):
         if not isinstance(value, dict) or set(value) != {'agentId', 'source'}:
             raise ValueError('Session metadata contains unsupported fields.')
         binding = self.request(value)
@@ -132,12 +132,17 @@ class InstanceProfile:
             }
             if self.owner.agent_created or bool(agent_created):
                 payload['agentCreated'] = True
+            if execution_session_id is not None:
+                payload['executionSessionId'] = execution_session_id
             await self.owner.service.dispatch('session.create', payload,
                 origin=self.owner.origin, command_id=_identity('create', binding),
                 include_state=False, admission_check=lambda: self.current(binding['source']))
         async with self.owner.service.lock:
             self.current(binding['source'])
             session = self.owner.service._session(expected, hydrate=False)
+            from .participant_capabilities import capabilities_for
+            if not capabilities_for(session).native_runtime:
+                raise ValueError('Only native Amplifier conversations support this attachment.')
             execution_source = self.execution_source(session)
             saved = session.setdefault('messageAnnotations', {}).get(BINDING)
             if saved is not None and saved != binding:
@@ -166,16 +171,20 @@ class InstanceProfile:
 
     @staticmethod
     def execution_source(session):
+        from .conversation_participants import native_execution_id
         from .session_identity import native_id
-        # Directory/history refresh fills aliases with the same native identity.
-        # That is not a writer/source replacement; a genuinely different native
-        # identity or effective execution location still changes the witness.
-        native = native_id(session)
-        if session.get('runtimeSessionId') and session['runtimeSessionId'] != native:
+        # Support decoupled executionSessionId (runtimeSessionId / participants[])
+        # while still rejecting conflicting explicit native identities.
+        runtime_sid = session.get('runtimeSessionId')
+        native_ident = session.get('nativeIdentity')
+        if runtime_sid and native_ident and runtime_sid != native_ident:
+            raise ValueError('The execution source or location changed: conflicting native identities.')
+        resolved = native_execution_id(session) or native_id(session)
+        if (runtime_sid and resolved != runtime_sid) or (native_ident and resolved != native_ident):
             raise ValueError('The execution source or location changed: conflicting native identities.')
         return {'workspace': session.get('workspace'),
                 'workingDirectory': session.get('workingDirectory') or session.get('workspace'),
-                'nativeIdentity': native}
+                'nativeIdentity': resolved}
 
     def bound(self, identity, value):
         binding = self.request(value)
@@ -190,8 +199,10 @@ class InstanceProfile:
         return session, binding
 
     def session_info(self, identity):
+        from .conversation_participants import native_execution_id
         session = self.owner.service._session(identity, hydrate=False)
         return {**self.bindings[identity],
+                'executionSessionId': native_execution_id(session) or session['id'],
                 'expectedInterruptionRevision': session.get('interruptionRevision', 0)}
 
     def input(self, identity, value):
@@ -219,11 +230,14 @@ class InstanceProfile:
                              sort_keys=True, ensure_ascii=False) + '\n\n' + text)
         # A duplicate is an observation, not another call to conversation.send.
         # Compare the same owner fingerprint, including Stop/source attribution.
+        from .conversation_participants import LOCAL_PARTICIPANT_ID, is_mixed_conversation
         from .service import command_fingerprint
-        args = {'sessionId': identity, 'text': body,
-                'expectedInterruptionRevision': value['expectedInterruptionRevision']}
         async with self.owner.service.lock:
-            self.bound(identity, value)
+            session, _ = self.bound(identity, value)
+            args = {'sessionId': identity, 'text': body,
+                    'expectedInterruptionRevision': value['expectedInterruptionRevision']}
+            if is_mixed_conversation(session):
+                args['recipientAgentId'] = LOCAL_PARTICIPANT_ID
             previous = self.owner.service.db.execute(
                 'SELECT fingerprint FROM commands WHERE id=?', (command,)).fetchone()
             if previous and previous[0] != command_fingerprint('conversation.send', args, 'acp', None):
@@ -292,9 +306,12 @@ class InstanceProfile:
             result = await self.owner.service.dispatch('task.get', {'sessionId': identity},
                 origin='acp', caller_session_id=identity, include_state=False)
             session, _ = self.bound(identity, binding)
+            from .conversation_participants import native_execution_id
+            from .execution_owner import _native_status
             from .message_delivery import execution_boundary
             return {'agentId': self.selected['id'], 'source': copy.deepcopy(binding['source']),
-                    'work': result['result'], 'executionStatus': session.get('status'),
+                    'executionSessionId': native_execution_id(session) or session['id'],
+                    'work': result['result'], 'executionStatus': _native_status(self.owner.service, session),
                     'expectedExecution': execution_boundary(session)}
         if operation == 'workReceipt' and set(params) == {'sessionId', 'binding', 'operation', 'commandId'}:
             if not _text(params['commandId']):
