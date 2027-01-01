@@ -38,6 +38,7 @@ try{
  const finished={
   version:1,inputId:'restored-native-input',generationId:'restored-native-generation',
   phase:'done',basis:'generation_finished',startedAt:1767268800,updatedAt:1767268842,endedAt:1767268842,
+  receipt:'done',
  };
  assert.deepEqual(saved[0].inputStatus,finished);
  const savedRow=page.locator(`[data-message-id="${saved[0].id}"]`);
