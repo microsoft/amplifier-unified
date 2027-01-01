@@ -346,7 +346,7 @@ class Diagnostics:
             if captures_unchanged(scopes, metadata_cache=self.capture_metadata_cache):
                 return False
         before_identity=self._file_identity()
-        if db_identity is not None and before_identity!=db_identity:
+        if db_identity is None or before_identity!=db_identity:
             self.capture_metadata_cache.clear_indexed()
         with self._db() as db:
             for identity,now,stream,session,workspace,event,data,routes in items:

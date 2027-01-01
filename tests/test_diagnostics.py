@@ -1021,6 +1021,23 @@ async def test_idle_persist_skips_opening_sqlite_when_captures_unchanged_and_reo
         assert db.execute('SELECT count(*) FROM captures').fetchone()[0] == 1
         assert db.execute('SELECT count(*) FROM records').fetchone()[0] >= 1
 
+    # Also test DB replacement BETWEEN a writing pass and the next read-only pass
+    # while the session remains omitted, then restored.
+    await collector.flush(run_retention=False)
+    await collector.flush(run_retention=False)
+    service.state['sessions'] = []
+    collector.record('updates', {'event': 'update:write-before-replace', 'data': {'phase': 'probe'}})
+    await collector.flush(run_retention=False)
+    replacement3 = collector.path.with_name('replacement3.sqlite3')
+    make_empty_db(replacement3)
+    replacement3.replace(collector.path)
+    await collector.flush(run_retention=False)  # establishes new DB identity while session omitted
+    service.state['sessions'] = saved_sessions
+    await collector.flush(run_retention=False)
+    with original_db() as db:
+        assert db.execute('SELECT count(*) FROM captures').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM records').fetchone()[0] >= 1
+
     # Re-warm steady state, then corrupt events.sqlite3 in-place (preserving inode).
     await collector.flush(run_retention=False)
     await collector.flush(run_retention=False)
