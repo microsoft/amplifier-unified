@@ -82,14 +82,11 @@ class SharedConversations:
         if mention:
             message['mentionedAgentIds'] = [mention]
         native_targeted = is_mixed_conversation(session) and mention in {None, LOCAL_PARTICIPANT_ID}
-        if message['role'] == 'user':
+        if message['role'] == 'user' and not native_targeted:
             # On mixed rooms where native Amplifier will run, keep message['delivery']
             # owned by the native delivery state machine ('sending' -> 'accepted'/'failed'/'unknown')
             # instead of pre-marking it accepted before native admission is confirmed.
-            if native_targeted:
-                message['roomAccepted'] = True
-            else:
-                message['delivery'] = {'status': 'accepted', 'scope': 'conversation'}
+            message['delivery'] = {'status': 'accepted', 'scope': 'conversation'}
         if not skip_external:
             for participant in session['externalAgent']['participants']:
                 identity = participant['id']
@@ -234,6 +231,8 @@ class SharedConversations:
     @staticmethod
     def _source_proof(message):
         """Immutable source identity/content snapshot, independent of mutable delivery receipts."""
+        if not isinstance(message, dict):
+            return None
         return {
             'id': message.get('id'),
             'role': message.get('role'),

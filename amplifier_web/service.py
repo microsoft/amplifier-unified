@@ -5974,6 +5974,8 @@ class AppService:
                 # retire its outbox before the awaited send RPC returns.
                 self.clients.consume_attachments(session, message.get('attachments', []))
             message['delivery'] = {'status':status}
+            if status == 'accepted' and isinstance(message.get('nativeDelivery'), dict):
+                message['nativeDelivery'] = {'status': 'accepted'}
             if status in {'accepted', 'failed', 'unknown'}:
                 self._post_disposition(session, message, 'accepted' if status == 'accepted' else 'retained')
                 if message.get('navigationPost'):
@@ -5987,6 +5989,8 @@ class AppService:
                 # that exact observation for a lost-response replay, including
                 # early acceptance while the send RPC is still outstanding.
                 receipt.setdefault('_deliveryStateRevision', self._state['revision'] + 1)
+            if status == 'accepted' and isinstance(receipt.get('nativeDelivery'), dict):
+                receipt['nativeDelivery'] = {'status': 'accepted'}
             if status == 'accepted' and receipt.get('code') == 'worker_startup_failed':
                 receipt['accepted'] = True
                 for key in ('error', 'status', 'code', 'receipt'):
@@ -6395,15 +6399,25 @@ class AppService:
         worker_key = ((worker or {}).get('runtimeOwnerId'), (worker or {}).get('inputId'))
         preparation = getattr(runtime, '_preparations', {}).get(sid)
         preparation_owner = (preparation or {}).get('runtimeOwnerId')
+        from .conversation_participants import LOCAL_PARTICIPANT_ID, is_mixed_conversation
+        mixed = is_mixed_conversation(session)
+
+        def _is_native_user_message(row):
+            if row.get('role') != 'user':
+                return False
+            if mixed and row.get('recipientAgentId') not in {None, LOCAL_PARTICIPANT_ID}:
+                return False
+            return True
+
         # Reader delivery can lag submission. Input already saved when this
         # Stop was admitted still belongs to its original owner; observing that
         # delivery later must not cancel the interruption of that same work.
         saved_inputs = frozenset(message['inputId'] for message in session.get('messages', ())
-                                 if message.get('role') == 'user'
+                                 if _is_native_user_message(message)
                                  and isinstance(message.get('inputId'), str))
         delivery_inputs = saved_inputs if worker_key[0] or preparation_owner else frozenset()
         last_input = next((row for row in reversed(session.get('messages', ()))
-                           if row.get('role') == 'user'), None)
+                           if _is_native_user_message(row)), None)
         last_message_id = (last_input or {}).get('id')
         last_input_id = (last_input or {}).get('inputId')
 
@@ -6436,7 +6450,7 @@ class AppService:
             # Inspect every intervening user input. A newer human input followed
             # by a queued peer must not conceal the human's execution boundary.
             for message in reversed(target.get('messages', ())):
-                if message.get('role') != 'user':
+                if not _is_native_user_message(message):
                     continue
                 if last_input is not None and (
                         message.get('id') == last_message_id if last_message_id

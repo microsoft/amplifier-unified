@@ -247,7 +247,7 @@ def dispatch(service, session, action, args):
             raise AppError('Your draft has other content. Finish or clear it before editing this waiting message.',
                            409, code='draft_not_empty')
         draft = {'text': item['text'], 'attachmentIds': [row['id'] for row in item['attachments']]}
-        for key in ('document', 'replyTo'):
+        for key in ('document', 'replyTo', 'recipientAgentId'):
             if key in item:
                 draft[key] = copy.deepcopy(item[key])
         # Save the transfer itself, not just its HTTP response: closing the page

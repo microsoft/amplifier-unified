@@ -1283,7 +1283,7 @@ class ExternalConversations:
     async def stop(self, sid, *, interruption_revision=None):
         async with self.service.lock:
             session = self.service._session(sid)
-            self.approvals.expire(session, resolve=False)
+            self.approvals.expire(session, resolve=False, interruption_revision=interruption_revision)
             self.service._publish_changes(sessions={sid})
         if is_shared(self.service._session(sid)):
             return await self.shared.stop(sid, interruption_revision=interruption_revision)

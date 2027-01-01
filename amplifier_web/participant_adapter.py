@@ -333,7 +333,7 @@ class MixedRoomAdapter(NativeLoopAdapter):
         )
         native = native_participant(session)
         if native is not None and native['status'] in {'starting', 'working', 'running', 'stopping'}:
-            set_native_participant_status(session, 'idle')
+            set_native_participant_status(session, 'interrupted')
         self.service.external_conversations.restore(session)
 
     def check_send_ready(self, session: dict[str, Any], args: dict[str, Any]) -> None:
@@ -383,13 +383,12 @@ class MixedRoomAdapter(NativeLoopAdapter):
         self, sid: str, input_id: str, exc: Exception,
     ) -> dict[str, Any]:
         import json as _json
-        from .runtime import RuntimeOperationPending
-        outcome = {
-            'status': 'unknown' if isinstance(exc, RuntimeOperationPending) else 'failed',
-            'code': exc.code if isinstance(exc, AppError) and exc.code else None,
-            'error': str(exc) if isinstance(exc, AppError) else 'Local Amplifier delivery could not be confirmed.',
-        }
         async with self.service.lock:
+            outcome: dict[str, Any] = {
+                'status': 'unknown',
+                'code': exc.code if isinstance(exc, AppError) and exc.code else None,
+                'error': str(exc) if isinstance(exc, AppError) else 'Local Amplifier delivery could not be confirmed.',
+            }
             try:
                 cur = self.service._session(sid, hydrate=False)
                 msg = next(
@@ -397,6 +396,11 @@ class MixedRoomAdapter(NativeLoopAdapter):
                      if row.get('inputId') == input_id and row.get('role') == 'user'),
                     None,
                 )
+                # Derive status from authoritative native delivery evidence: only
+                # 'failed' when non-delivery was established by _send_native().
+                recorded = (msg.get('delivery') or {}).get('status') if isinstance(msg, dict) else None
+                if recorded in {'failed', 'unknown', 'accepted'}:
+                    outcome['status'] = recorded
                 if msg is not None:
                     msg['nativeDelivery'] = outcome
                 row = self.service.db.execute('SELECT receipt FROM commands WHERE id=?', (input_id,)).fetchone()
@@ -406,6 +410,8 @@ class MixedRoomAdapter(NativeLoopAdapter):
                     except (TypeError, ValueError):
                         saved = None
                     if isinstance(saved, dict):
+                        for stale in ('status', 'code', 'error', 'receipt'):
+                            saved.pop(stale, None)
                         saved.update(accepted=True, delivery=outcome['status'], nativeDelivery=outcome)
                         self.service.db.execute(
                             'UPDATE commands SET receipt=? WHERE id=?', (_json.dumps(saved), input_id),
@@ -427,6 +433,7 @@ class MixedRoomAdapter(NativeLoopAdapter):
         known_undelivered: bool = False,
     ) -> Any:
         from .conversation_participants import LOCAL_PARTICIPANT_ID, mixed_native_prompt
+        from .runtime import RuntimeOperationPending
         async with self.service.lock:
             current = self.service._session(session['id'])
             message = next(
@@ -457,7 +464,7 @@ class MixedRoomAdapter(NativeLoopAdapter):
             self.service.external_conversations.shared.send(session, input_id, preserve_draft),
             return_exceptions=True,
         )
-        if isinstance(native_res, asyncio.CancelledError):
+        if isinstance(native_res, (asyncio.CancelledError, RuntimeOperationPending)):
             raise native_res
         if isinstance(ext_res, asyncio.CancelledError):
             raise ext_res
@@ -470,7 +477,14 @@ class MixedRoomAdapter(NativeLoopAdapter):
             raise native_res
         if isinstance(ext_res, Exception):
             raise ext_res
-        return {**ext_res, 'nativeDelivery': native_res} if isinstance(ext_res, dict) else native_res
+        if isinstance(ext_res, dict):
+            top_delivery = (
+                native_res.get('delivery')
+                if isinstance(native_res, dict) and native_res.get('delivery')
+                else ext_res.get('delivery')
+            )
+            return {**ext_res, 'delivery': top_delivery, 'nativeDelivery': native_res}
+        return native_res
 
     async def stop(self, sid: str, *, boundary: Any = None, current: Any = None) -> Any:
         interruption_revision = boundary.get('interruptionRevision') if isinstance(boundary, dict) else None
@@ -502,19 +516,19 @@ class MixedRoomAdapter(NativeLoopAdapter):
             )
             is_room_post = isinstance(message, dict) and 'roomSequence' in message
             mention = message.get('recipientAgentId') if is_room_post else LOCAL_PARTICIPANT_ID
-            external_delivery = (
-                self.service.external_conversations.shared.delivery(session, input_id)
-                if is_room_post and mention != LOCAL_PARTICIPANT_ID else None
-            )
+            if is_room_post and mention not in {None, LOCAL_PARTICIPANT_ID}:
+                return self.service.external_conversations.shared.delivery(session, input_id)
         if not is_room_post or mention == LOCAL_PARTICIPANT_ID:
             return await self.service._check_native_delivery(sid, input_id)
-        if mention is not None:
-            return external_delivery
+        # Reconcile native delivery FIRST so the external snapshot and top-level
+        # delivery reflect any just-confirmed acceptance.
         native_delivery = await self.service._check_native_delivery(sid, input_id)
+        async with self.service.lock:
+            external_delivery = self.service.external_conversations.shared.delivery(self.service._session(sid), input_id)
         if isinstance(external_delivery, dict):
             combined = {**external_delivery, 'nativeDelivery': native_delivery}
             native_status = native_delivery.get('delivery') if isinstance(native_delivery, dict) else None
-            if native_status in {'failed', 'unknown', 'sending'}:
+            if isinstance(native_status, str) and native_status:
                 combined['delivery'] = native_status
             return combined
         return native_delivery

@@ -391,10 +391,11 @@ class ExternalApprovals:
                 return
             future.set_result({'outcome': {'outcome': 'selected', 'optionId': option_id}})
 
-    def expire(self, session, *, turn=None, tool_call_id=None, resolve=True, terminal=False):
+    def expire(self, session, *, turn=None, tool_call_id=None, resolve=True, terminal=False, interruption_revision=None):
         """End callbacks when their owning turn/request ends; never recreate one."""
         for sid, _, current, _, future, card in list(self.pending.values()):
             if (sid != session['id'] or turn is not None and current is not turn
+                    or interruption_revision is not None and getattr(current, 'revision', 0) >= interruption_revision
                     or tool_call_id is not None and card['toolCall'].get('toolCallId') != tool_call_id):
                 continue
             if not future.done():
