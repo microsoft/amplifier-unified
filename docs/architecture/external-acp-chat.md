@@ -72,8 +72,8 @@ selection forms cannot be combined. Setting `includeLocalAgent: true` alongside
 `externalAgentId` or `externalAgentIds` creates a **mixed room** pairing local
 native Amplifier (`participants[]` entry `id: "local"`, with a decoupled
 `runtimeSessionId` and optional explicit `executionSessionId`) with one or more
-external ACP peers in one conversation. Mixed rooms support `@local`,
-`@<external>`, and broadcast routing, bounded `<peer_messages_json>` peer deltas
+external ACP peers in one conversation. Mixed rooms support targeted (`recipientAgentId`: `"local"` or an external
+participant ID) and broadcast routing, bounded `<peer_messages_json>` peer deltas
 for local Amplifier, native pause/resume alongside concurrent external turns,
 and optional `conversation.stop(..., participantId="local")` for local-only
 cancellation without interrupting concurrent external peers. **Add agent** includes another configured

@@ -356,9 +356,10 @@ Use the conversation owner's configured public origin for `sourceId` where
 available and retain the exact pair. Local UUID-qualified room references are
 correlation only; they cannot distinguish copies/imports on different hosts.
 `session/new` also accepts optional `_meta["com.microsoft.amplifier.session"]`
-with boolean `agentCreated` and/or canonical string `executionSessionId`
-(decoupling the native Foundation execution session ID from the public
-conversation ID); `session/resume` rejects `_meta["com.microsoft.amplifier.session"]`.
+with boolean `agentCreated` and/or a fresh canonical lowercase UUID
+`executionSessionId` (decoupling the native Foundation execution session ID from
+the public conversation ID); `session/resume` rejects
+`_meta["com.microsoft.amplifier.session"]`.
 The response repeats the binding, `executionSessionId`, and current
 `expectedInterruptionRevision`.
 The existing host creation receipt recovers the same root after a lost reply;

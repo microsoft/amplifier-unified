@@ -313,6 +313,23 @@ def test_repair_paused_supports_mixed_room_with_participant_only_execution_id(pa
         HistoryDirectory(None, db=db, snapshot=True).sync([mixed], state)
         db.commit()
 
+    # A live ownership lease held on the participant-only executionSessionId MUST refuse repair
+    # without modifying the saved projection; releasing that lease allows repair to succeed.
+    from amplifier_foundation.session import SharedSessionStore
+    live_store = SharedSessionStore.from_identity(
+        {'version': 1, 'workspace': str(paused.locations['workspace']), 'sessionId': exec_id},
+        root=paused.locations['ownership'],
+    )
+    live_lease = live_store.acquire(app='live-owner-probe')
+    try:
+        with pytest.raises(Exception):
+            execution_repair.repair_paused(paused.home, 'mixed-chat')
+        still_unrepaired = next(row for row in load(paused)['sessions'] if row['id'] == 'mixed-chat')
+        assert still_unrepaired['status'] == 'working'
+        assert [row['status'] for row in still_unrepaired['workers']] == ['running', 'running']
+    finally:
+        live_lease.release()
+
     repaired = execution_repair.repair_paused(paused.home, 'mixed-chat')
     assert repaired['ok'] is True and repaired['changed'] is True and repaired['workersReconciled'] == 2
     saved_mixed = next(row for row in load(paused)['sessions'] if row['id'] == 'mixed-chat')

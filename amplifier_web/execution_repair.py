@@ -124,6 +124,7 @@ def repair_paused(home, identity):
                 raise ValueError('The saved pause does not match this conversation; nothing was changed.')
             from .conversation_participants import is_mixed_conversation, mixed_room_status
             if is_mixed_conversation(session):
+                # Repair runs strictly on a stopped host (no live external turns/dispatch).
                 session['status'] = mixed_room_status(session, external_active=False, external_pending=False)
             changed = saved(session) != original
             count = sum(before != (row.get('status') if isinstance(row, dict) else None)

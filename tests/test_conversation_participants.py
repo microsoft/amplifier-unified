@@ -854,6 +854,7 @@ async def test_live_service_transports_and_mixed_and_explicit_external_guards(tm
 
 
 def test_native_participant_status_canonical_helper():
+    from amplifier_web.cold_display import ColdRecord
     from amplifier_web.conversation_participants import (
         make_external_participant,
         make_native_participant,
@@ -862,8 +863,14 @@ def test_native_participant_status_canonical_helper():
 
     assert native_participant_status(None) == 'idle'
     assert native_participant_status({'id': 'n1'}) == 'idle'
+    assert native_participant_status({'id': 'n1', 'status': None}) == 'idle'
+    assert native_participant_status({'id': 'n1', 'status': '   '}) == 'idle'
+    assert native_participant_status({'id': 'n1', 'status': 123}) == 'idle'
     assert native_participant_status({'id': 'n1', 'status': 'working'}) == 'working'
     assert native_participant_status({'id': 'n1', 'status': 'paused'}) == 'paused'
+    assert native_participant_status({
+        'id': 'ext1', 'status': 'working', 'externalAgent': {'id': 'soren', 'label': 'Soren'},
+    }) == 'working'
     mixed = {
         'id': 'm1',
         'status': 'working',
@@ -873,3 +880,9 @@ def test_native_participant_status_canonical_helper():
         ],
     }
     assert native_participant_status(mixed) == 'paused'
+    class FailDb:
+        def execute(self, *_args, **_kwargs):
+            raise AssertionError('ColdRecord must not hydrate')
+
+    cold = ColdRecord({**mixed, MARKER: {'messages': {'$resource': 'a' * 64}}}, FailDb())
+    assert native_participant_status(cold) == 'paused'

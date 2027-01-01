@@ -200,11 +200,12 @@ def _retained_store(row, locations):
     retained conversation's transfer-fence owner. Restore it before any await.
     """
     from amplifier_foundation.session import SharedSessionStore
+    from .conversation_participants import native_execution_id
     previous = os.environ.get("AMPLIFIER_HOME")
     try:
         os.environ["AMPLIFIER_HOME"] = str(locations["shared"])
         return SharedSessionStore.from_identity({"version": 1, "workspace": row["workspace"],
-            "sessionId": row.get("runtimeSessionId") or row.get("nativeIdentity") or row["id"]},
+            "sessionId": native_execution_id(row) or row["id"]},
             root=locations["ownership"])
     finally:
         if previous is None:
