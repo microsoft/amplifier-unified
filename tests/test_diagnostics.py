@@ -953,12 +953,15 @@ async def test_idle_persist_skips_opening_sqlite_when_captures_unchanged_and_reo
     await collector.flush(run_retention=True)
     assert opens == before_periodic + 1
 
-    # Retention config or destination revision changes bypass the idle open-skip.
+    # Retention config or destination revision changes each independently bypass the idle open-skip.
     before_ret = opens
-    collector._persist([], {**collector.config, 'maxRecords': 500}, run_retention=False)
+    retention_cfg = {**collector.config, 'maxRecords': 500}
+    collector._persist([], retention_cfg, run_retention=False)
+    assert opens == before_ret + 1
+    collector._persist([], retention_cfg, run_retention=False)  # same key: idle skip active
     assert opens == before_ret + 1
     before_rev = opens
-    collector._persist([], {**collector.config, 'destinations': [destination(enabled=True)]}, run_retention=False)
+    collector._persist([], {**retention_cfg, 'destinations': [destination(enabled=True)]}, run_retention=False)
     assert opens == before_rev + 1
     # Restore original config and warm steady state again.
     await collector.flush(run_retention=True)
@@ -968,23 +971,50 @@ async def test_idle_persist_skips_opening_sqlite_when_captures_unchanged_and_reo
     assert opens == steady
 
     # Replacing events.sqlite3 with a fresh empty DB while a session is temporarily
-    # omitted must clear stale cached capture offsets so restoring the session indexes it.
+    # omitted must clear stale cached capture offsets — both on an idle pass and
+    # right after a writing pass closes its connection.
+    def make_empty_db(target_path):
+        with closing(sqlite3.connect(target_path)) as fresh:
+            fresh.executescript('''
+                PRAGMA journal_mode=WAL;
+                CREATE TABLE records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,at REAL,stream TEXT,session TEXT,workspace TEXT,event TEXT,data TEXT);
+                CREATE INDEX record_session ON records(session,seq);
+                CREATE INDEX record_at ON records(at);
+                CREATE TABLE deliveries(record_id TEXT,destination TEXT,revision TEXT,payload TEXT,status TEXT,attempts INTEGER DEFAULT 0,next_at REAL DEFAULT 0,error TEXT,updated REAL,PRIMARY KEY(record_id,destination));
+                CREATE INDEX delivery_ready ON deliveries(destination,status,next_at);
+                CREATE TABLE counters(name TEXT PRIMARY KEY,value INTEGER);
+                CREATE TABLE captures(path TEXT PRIMARY KEY,offset INTEGER,inode INTEGER);
+            ''')
+
     replacement = collector.path.with_name('replacement.sqlite3')
-    with closing(sqlite3.connect(replacement)) as fresh:
-        fresh.executescript('''
-            PRAGMA journal_mode=WAL;
-            CREATE TABLE records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,at REAL,stream TEXT,session TEXT,workspace TEXT,event TEXT,data TEXT);
-            CREATE INDEX record_session ON records(session,seq);
-            CREATE INDEX record_at ON records(at);
-            CREATE TABLE deliveries(record_id TEXT,destination TEXT,revision TEXT,payload TEXT,status TEXT,attempts INTEGER DEFAULT 0,next_at REAL DEFAULT 0,error TEXT,updated REAL,PRIMARY KEY(record_id,destination));
-            CREATE INDEX delivery_ready ON deliveries(destination,status,next_at);
-            CREATE TABLE counters(name TEXT PRIMARY KEY,value INTEGER);
-            CREATE TABLE captures(path TEXT PRIMARY KEY,offset INTEGER,inode INTEGER);
-        ''')
+    make_empty_db(replacement)
     replacement.replace(collector.path)
     saved_sessions = list(service.state['sessions'])
     service.state['sessions'] = []
     await collector.flush(run_retention=False)
+    service.state['sessions'] = saved_sessions
+    await collector.flush(run_retention=False)
+    with original_db() as db:
+        assert db.execute('SELECT count(*) FROM captures').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM records').fetchone()[0] >= 1
+
+    # Also test DB replacement immediately after a writing pass closes its connection.
+    await collector.flush(run_retention=False)
+    await collector.flush(run_retention=False)
+    replacement2 = collector.path.with_name('replacement2.sqlite3')
+    make_empty_db(replacement2)
+    @contextmanager
+    def replace_on_close_db():
+        nonlocal opens
+        opens += 1
+        with original_db() as db:
+            yield db
+        replacement2.replace(collector.path)
+    service.state['sessions'] = []
+    collector.record('updates', {'event': 'update:write-then-replace', 'data': {'phase': 'probe'}})
+    monkeypatch.setattr(collector, '_db', replace_on_close_db)
+    await collector.flush(run_retention=False)
+    monkeypatch.setattr(collector, '_db', counting_db)
     service.state['sessions'] = saved_sessions
     await collector.flush(run_retention=False)
     with original_db() as db:

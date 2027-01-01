@@ -412,11 +412,13 @@ class Diagnostics:
                     db.execute("UPDATE deliveries SET status='cancelled',payload='{}' WHERE destination=? AND revision=? AND status IN ('pending','failed')",tuple(row))
             changed=db.total_changes>0
         after_identity=self._file_identity()
-        concurrent_change=(not changed) and (before_identity is None or before_identity!=after_identity)
-        if concurrent_change:
+        replaced=(before_identity is None or after_identity is None
+                  or before_identity[0][:2]!=after_identity[0][:2])
+        if replaced or (not changed and before_identity!=after_identity):
             self.capture_metadata_cache.clear_indexed()
+        stable=not changed and not replaced and before_identity==after_identity
         with self._summary_lock:
-            self._db_identity=None if concurrent_change else after_identity
+            self._db_identity=after_identity if stable else None
             self._last_revisions=revisions
         if changed:
             self._mark_summary_dirty()
