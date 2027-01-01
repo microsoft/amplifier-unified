@@ -614,30 +614,24 @@ def _rebuild(directory) -> None:
     db.execute('DELETE FROM temp.effective_root_index')
     _insert_local_rows(directory)
     if native_path:
-        # COUNT(DISTINCT project) > 1 matches EXISTS(d.project != n.project) even for nullable project values.
+        from .history_directory import (
+            local_shadow_keys_cte,
+            native_dup_ids_cte,
+            native_row_expressions,
+        )
+        native_select = ','.join(native_row_expressions(
+            INDEX_COLUMNS,
+            duplicate_expr='CASE WHEN n.project IS NOT NULL AND n.identity IN (SELECT identity FROM native_dups) THEN n.public_id ELSE n.identity END',
+            coalesce_recent=True,
+            with_aliases=False,
+        ))
         db.execute(
-            f'''WITH native_dups AS MATERIALIZED (
-                    SELECT identity FROM history_native.native_rows
-                    WHERE namespace=? AND project IS NOT NULL AND identity IS NOT NULL
-                    GROUP BY identity HAVING COUNT(DISTINCT project) > 1
-                ),
-                local_shadow AS MATERIALIZED (
-                    SELECT json_array(CAST(native_project AS TEXT), CAST(native_id AS TEXT)) AS skey
-                    FROM history_local_rows
-                    WHERE native_project IS NOT NULL AND native_id IS NOT NULL
-                )
+            f'''WITH {native_dup_ids_cte('native_dups')},
+                {local_shadow_keys_cte('history_local_rows', 'local_shadow')}
                 INSERT INTO temp.effective_root_index(row_key,{cols})
                 SELECT
                     'N:'||json_array(n.project, n.identity),
-                    CASE WHEN n.project IS NOT NULL AND n.identity IN (SELECT identity FROM native_dups) THEN n.public_id ELSE n.identity END,
-                    n.identity, n.project, n.kind, n.purpose,
-                    n.workspace_path, n.workspace_id,
-                    (loc.path IS NOT NULL), COALESCE(loc.available, n.available),
-                    n.title, n.description, n.created, COALESCE(n.recent, 0), n.ordinal,
-                    'idle', 0, 0, 0, 0, 0,
-                    'native', n.public_id, n.hidden_id, 0,
-                    'idle', 'Idle', 1,
-                    'native', n.name_source, n.auto_name, n.name_revision, n.name_policy_revision
+                    {native_select}
                 FROM history_native.native_rows n
                 LEFT JOIN history_directory_locations loc ON loc.path=n.workspace_path
                 WHERE n.namespace=? AND n.kind='root'
@@ -686,76 +680,34 @@ def build_materialized_root_cte(
     ctes: list[str] = []
     params: list = []
 
+    from .history_directory import (
+        activity_projection_expr,
+        live_rows_cte,
+        notice_status_ctes,
+    )
+
     if has_live:
-        live_columns = ','.join(
-            f"json_extract(value,'$[{index}]') AS {name}"
-            for index, name in enumerate(columns)
-        )
         rows_json, notices_json = directory._overlay_parameters(include_summary=False)
-        ctes.append(f'live_rows AS MATERIALIZED (SELECT {live_columns} FROM json_each(?))')
+        ctes.append(live_rows_cte(columns))
         params.append(rows_json)
     else:
         notices_json = '[]'
 
     if has_notices:
+        ctes.extend(notice_status_ctes(has_live=has_live, materialize_status=True))
         if has_live:
-            ctes.append(
-                "directory_notices AS ("
-                "SELECT json_extract(value,'$[0]') owner,json_extract(value,'$[2]') key,"
-                "json_extract(value,'$[3]') fingerprint,json_extract(value,'$[4]') is_error "
-                "FROM json_each(?) UNION ALL "
-                "SELECT owner,key,fingerprint,is_error FROM history_directory_notices n "
-                "WHERE n.owner NOT IN (SELECT id FROM live_rows))"
-            )
             params.append(notices_json)
-        else:
-            ctes.append(
-                'directory_notices AS ('
-                'SELECT owner,key,fingerprint,is_error FROM history_directory_notices)'
-            )
-        ctes.append('read_receipts AS MATERIALIZED (SELECT key,value FROM json_each(?))')
         params.append(json.dumps(state.get('attentionRead', {}), separators=(',', ':')))
-        ctes.append(
-            'notice_status AS MATERIALIZED ('
-            'SELECT owner,MAX(COALESCE(r.value != n.fingerprint,1)) AS unread,'
-            'MAX(n.is_error AND r.value=n.fingerprint) AS error_reviewed,'
-            'MAX(n.is_error AND COALESCE(r.value!=n.fingerprint,1)) AS error_unread '
-            'FROM directory_notices n LEFT JOIN read_receipts r ON r.key=n.key GROUP BY owner)'
-        )
-
-    quiet = "(b.base_activity_label IN ('Idle','New response') OR (b.base_activity_label='Needs attention' AND ns.error_reviewed))"
-    current_error = (
-        "(ns.error_unread AND b.base_activity_kind!='working' "
-        "AND b.base_activity_label NOT IN ('Approval requested','Answer requested','Check answer delivery'))"
-    )
 
     def _project_expr(name: str, alias: str = 'b', *, with_ns: bool = False, is_live_local: bool = False) -> str:
-        # Native rows NEVER join local notice_status: they always retain idle/0 unread.
-        if name == 'unread':
-            if with_ns:
-                return 'COALESCE(ns.unread,0) AS unread' if is_live_local else f"CASE WHEN {alias}.source='native' THEN 0 ELSE COALESCE(ns.unread,0) END AS unread"
-            return '0 AS unread' if needs_notice_status else f'{alias}.unread AS unread'
-        if name == 'activity_kind':
-            if with_ns:
-                local_expr = f"CASE WHEN {current_error} THEN 'attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'unread' ELSE 'idle' END ELSE {alias}.base_activity_kind END"
-                return f"{local_expr} AS activity_kind" if is_live_local else f"CASE WHEN {alias}.source='native' THEN 'idle' ELSE {local_expr} END AS activity_kind"
-            return (
-                f"CASE WHEN {alias}.source='native' THEN 'idle' "
-                f"WHEN {alias}.base_activity_label IN ('Idle','New response') THEN 'idle' "
-                f"ELSE {alias}.base_activity_kind END AS activity_kind"
-            )
-        if name == 'activity_label':
-            if with_ns:
-                local_expr = f"CASE WHEN {current_error} THEN 'Needs attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'New response' ELSE 'Idle' END ELSE {alias}.base_activity_label END"
-                return f"{local_expr} AS activity_label" if is_live_local else f"CASE WHEN {alias}.source='native' THEN 'Idle' ELSE {local_expr} END AS activity_label"
-            return (
-                f"CASE WHEN {alias}.source='native' THEN 'Idle' "
-                f"WHEN {alias}.base_activity_label IN ('Idle','New response') THEN 'Idle' "
-                f"ELSE {alias}.base_activity_label END AS activity_label"
-            )
-        if name == 'recent' and is_live_local:
-            return f'COALESCE({alias}.recent, 0) AS recent'
-        return f'{alias}.{name} AS {name}'
+        return activity_projection_expr(
+            name,
+            alias,
+            with_ns=with_ns,
+            guard_native=not is_live_local,
+            needs_notice_status=needs_notice_status,
+            coalesce_recent=is_live_local,
+        )
 
     base_source = 'temp.effective_root_index'
     if native_root_workspace is not None and directory._native_path:

@@ -405,6 +405,200 @@ def canonical_local_expressions(columns, *, parent_expr='l.parent_id', coalesce_
     return expressions
 
 
+def live_rows_cte(columns=COLUMNS) -> str:
+    """Build the MATERIALIZED ``live_rows`` CTE extracting admitted overlay scalars."""
+    live_columns = ','.join(f"json_extract(value,'$[{index}]') AS {name}" for index, name in enumerate(columns))
+    return f'live_rows AS MATERIALIZED (SELECT {live_columns} FROM json_each(?))'
+
+
+def notice_status_ctes(*, has_live: bool, scoped_local: bool = False,
+                       notice_values: bool = False, materialize_status: bool = False) -> list[str]:
+    """Build ``directory_notices``, ``read_receipts``, and ``notice_status`` CTEs.
+
+    Single source of truth shared by ``HistoryDirectory.effective()`` and
+    ``effective_index.build_materialized_root_cte()`` so attention and unread
+    semantics stay identical across materialized and general query paths.
+    """
+    ctes: list[str] = []
+    if has_live:
+        extra_live = ",json_extract(value,'$[1]') slot,json_extract(value,'$[5]') value" if notice_values else ''
+        extra_stored = ',slot,value' if notice_values else ''
+        scope_clause = 'n.owner IN (SELECT id FROM stored_local_rows) AND ' if scoped_local else ''
+        ctes.append(
+            f"directory_notices AS ("
+            f"SELECT json_extract(value,'$[0]') owner,json_extract(value,'$[2]') key,"
+            f"json_extract(value,'$[3]') fingerprint,json_extract(value,'$[4]') is_error{extra_live} "
+            f"FROM json_each(?) UNION ALL "
+            f"SELECT owner,key,fingerprint,is_error{extra_stored} FROM history_directory_notices n "
+            f"WHERE {scope_clause}n.owner NOT IN (SELECT id FROM live_rows))"
+        )
+    else:
+        extra_stored = ',slot,value' if notice_values else ''
+        ctes.append(
+            f'directory_notices AS ('
+            f'SELECT owner,key,fingerprint,is_error{extra_stored} FROM history_directory_notices)'
+        )
+    ctes.append('read_receipts AS MATERIALIZED (SELECT key,value FROM json_each(?))')
+    mat = ' AS MATERIALIZED (' if materialize_status else ' AS ('
+    ctes.append(
+        f'notice_status{mat}'
+        'SELECT owner,MAX(COALESCE(r.value != n.fingerprint,1)) AS unread,'
+        'MAX(n.is_error AND r.value=n.fingerprint) AS error_reviewed,'
+        'MAX(n.is_error AND COALESCE(r.value!=n.fingerprint,1)) AS error_unread '
+        'FROM directory_notices n LEFT JOIN read_receipts r ON r.key=n.key GROUP BY owner)'
+    )
+    return ctes
+
+
+def activity_projection_expr(name: str, alias: str = 'l', *, with_ns: bool = False,
+                             guard_native: bool = False, needs_notice_status: bool = True,
+                             coalesce_recent: bool = False) -> str:
+    """Build a projected column expression with shared notice/activity status rules.
+
+    When ``guard_native=True``, native rows (`source='native'`) never inherit
+    local ``notice_status`` and always retain ``idle`` / ``Idle`` / ``0`` unread.
+    """
+    quiet = (
+        f"({alias}.base_activity_label IN ('Idle','New response') "
+        f"OR ({alias}.base_activity_label='Needs attention' AND ns.error_reviewed))"
+    )
+    current_error = (
+        f"(ns.error_unread AND {alias}.base_activity_kind!='working' "
+        f"AND {alias}.base_activity_label NOT IN ('Approval requested','Answer requested','Check answer delivery'))"
+    )
+    if name == 'unread':
+        if with_ns:
+            expr = f"CASE WHEN {alias}.source='native' THEN 0 ELSE COALESCE(ns.unread,0) END" if guard_native else 'COALESCE(ns.unread,0)'
+            return f'{expr} AS unread'
+        return '0 AS unread' if needs_notice_status else f'{alias}.unread AS unread'
+    if name == 'activity_kind':
+        if with_ns:
+            local_expr = f"CASE WHEN {current_error} THEN 'attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'unread' ELSE 'idle' END ELSE {alias}.base_activity_kind END"
+            expr = f"CASE WHEN {alias}.source='native' THEN 'idle' ELSE {local_expr} END" if guard_native else local_expr
+            return f'{expr} AS activity_kind'
+        return (
+            f"CASE WHEN {alias}.source='native' THEN 'idle' "
+            f"WHEN {alias}.base_activity_label IN ('Idle','New response') THEN 'idle' "
+            f"ELSE {alias}.base_activity_kind END AS activity_kind"
+        )
+    if name == 'activity_label':
+        if with_ns:
+            local_expr = f"CASE WHEN {current_error} THEN 'Needs attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'New response' ELSE 'Idle' END ELSE {alias}.base_activity_label END"
+            expr = f"CASE WHEN {alias}.source='native' THEN 'Idle' ELSE {local_expr} END" if guard_native else local_expr
+            return f'{expr} AS activity_label'
+        return (
+            f"CASE WHEN {alias}.source='native' THEN 'Idle' "
+            f"WHEN {alias}.base_activity_label IN ('Idle','New response') THEN 'Idle' "
+            f"ELSE {alias}.base_activity_label END AS activity_label"
+        )
+    if name == 'recent' and coalesce_recent:
+        return f'COALESCE({alias}.recent, 0) AS recent'
+    return f'{alias}.{name} AS {name}'
+
+
+def native_dup_ids_cte(name: str = 'native_dup_ids') -> str:
+    """CTE finding native identities present in more than one distinct project.
+
+    COUNT(DISTINCT project) > 1 matches EXISTS(d.project != n.project) even for
+    nullable project values.
+    """
+    return (
+        f'{name} AS MATERIALIZED ('
+        'SELECT identity FROM history_native.native_rows '
+        'WHERE namespace=? AND project IS NOT NULL AND identity IS NOT NULL '
+        'GROUP BY identity HAVING COUNT(DISTINCT project) > 1)'
+    )
+
+
+def local_shadow_keys_cte(source_table: str, name: str = 'local_shadow_keys') -> str:
+    """CTE collecting ``(native_project, native_id)`` shadow keys from a local source."""
+    return (
+        f'{name} AS MATERIALIZED ('
+        'SELECT json_array(CAST(native_project AS TEXT), CAST(native_id AS TEXT)) AS skey '
+        f'FROM {source_table} WHERE native_project IS NOT NULL AND native_id IS NOT NULL)'
+    )
+
+
+def native_row_expressions(columns, *, duplicate_expr: str, parent_expr: str = 'n.parent_id',
+                           managed_expr: str = '(loc.path IS NOT NULL)',
+                           available_expr: str = 'COALESCE(loc.available,n.available)',
+                           coalesce_recent: bool = False, with_aliases: bool = True) -> list[str]:
+    """Build SQL projections mapping ``history_native.native_rows`` (``n``) to directory columns."""
+    mapping = {
+        'id': duplicate_expr,
+        'native_id': 'n.identity',
+        'native_project': 'n.project',
+        'parent_id': parent_expr,
+        'native_parent_id': 'n.parent_id',
+        'session_kind': 'n.kind',
+        'purpose': 'n.purpose',
+        'workspace': 'n.workspace_path',
+        'workspace_id': 'n.workspace_id',
+        'managed': managed_expr,
+        'available': available_expr,
+        'title': 'n.title',
+        'description': 'n.description',
+        'created': 'n.created',
+        'recent': 'COALESCE(n.recent, 0)' if coalesce_recent else 'n.recent',
+        'ordinal': 'n.ordinal',
+        'status': "'idle'",
+        'agent_created': '0',
+        'activity_kind': "'idle'",
+        'activity_label': "'Idle'",
+        'unread': '0',
+        'execution': '0',
+        'preparing': '0',
+        'loading': '0',
+        'summary': 'n.value',
+        'source': "'native'",
+        'alias_id': 'n.public_id',
+        'hidden_id': 'n.hidden_id',
+        'notice_count': '0',
+        'base_activity_kind': "'idle'",
+        'base_activity_label': "'Idle'",
+        'history_managed': '1',
+        'title_source': "'native'",
+        'name_source': 'n.name_source',
+        'auto_name': 'n.auto_name',
+        'name_revision': 'n.name_revision',
+        'name_policy_revision': 'n.name_policy_revision',
+    }
+    if with_aliases:
+        return [f'{mapping[name]} AS {name}' for name in columns]
+    return [mapping[name] for name in columns]
+
+
+def suppression_filters(db, state) -> tuple[set[str], list[str], list]:
+    """Build canonical hidden/deleted suppression predicates shared by all directory paths.
+
+    Suppression is keyed, independent of residency. Receipts remain the
+    deletion authority; hiding a directory row never deletes a record.
+    """
+    from .managed_deletion import CatalogSuppression
+    hidden = state.get('hiddenNativeSessions', [])
+    hidden_workspaces = state.get('hiddenNativeWorkspaces', [])
+    deleted = CatalogSuppression(db)
+    required: set[str] = set()
+    filters: list[str] = []
+    params: list = []
+    for column, values in (('hidden_id', hidden), ('workspace_id', hidden_workspaces),
+                           ('native_project', sorted(deleted.projects)),
+                           ('id', sorted(deleted.ids))):
+        if values:
+            required.add(column)
+            filters.append(f"COALESCE(r.{column},'') NOT IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(values))
+    if deleted.native:
+        required.update(('native_project', 'native_id', 'id'))
+        native_keys = json.dumps(deleted.keys(deleted.native))
+        for col_id in ('native_id', 'id'):
+            filters.append(
+                f"COALESCE(r.native_project,'')||char(0)||COALESCE(r.{col_id},'') NOT IN (SELECT value FROM json_each(?))"
+            )
+            params.append(native_keys)
+    return required, filters, params
+
+
 def initialize(db, *, data_dir=None):
     from .client_presentation import initialize as presentation_initialize
     presentation_initialize(db)
@@ -1406,28 +1600,10 @@ class HistoryDirectory:
         # Fast path: use connection-local materialized temp.effective_root_index
         # for unscoped root-only queries (both global and workspace-scoped) without
         # heavy summary/parent columns.
+        sup_required, sup_filters, sup_params = suppression_filters(self.db, state)
         if (roots_only and not scoped and not notice_values and not local_only):
             from . import effective_index
-            from .managed_deletion import CatalogSuppression
-            hidden = state.get('hiddenNativeSessions', [])
-            hidden_workspaces = state.get('hiddenNativeWorkspaces', [])
-            deleted = CatalogSuppression(self.db)
-            mat_required = set(required_fields)
-            mat_filters: list[str] = []
-            mat_filter_params: list = []
-            for column, values in (('hidden_id', hidden), ('workspace_id', hidden_workspaces),
-                                   ('native_project', sorted(deleted.projects)),
-                                   ('id', sorted(deleted.ids))):
-                if values:
-                    mat_required.add(column)
-                    mat_filters.append(f"COALESCE(r.{column},'') NOT IN (SELECT value FROM json_each(?))")
-                    mat_filter_params.append(json.dumps(values))
-            if deleted.native:
-                mat_required.update(('native_project', 'native_id', 'id'))
-                native_keys = json.dumps(deleted.keys(deleted.native))
-                for col_id in ('native_id', 'id'):
-                    mat_filters.append(f"COALESCE(r.native_project,'')||char(0)||COALESCE(r.{col_id},'') NOT IN (SELECT value FROM json_each(?))")
-                    mat_filter_params.append(native_keys)
+            mat_required = required_fields | sup_required
             if (mat_required.issubset(effective_index.INDEX_COLUMN_SET | {'activity_kind', 'activity_label'})
                     and effective_index.ensure_fresh(self, allow_rebuild=native_root_workspace is None)
                     and effective_index.live_preserves_native_shadows(self)):
@@ -1437,8 +1613,8 @@ class HistoryDirectory:
                     requested_fields=requested_fields,
                     required_fields=mat_required,
                     needs_notice_status=needs_notice_status,
-                    filters=mat_filters,
-                    filter_params=mat_filter_params,
+                    filters=list(sup_filters),
+                    filter_params=list(sup_params),
                     columns=COLUMNS,
                     native_root_workspace=native_root_workspace,
                 )
@@ -1446,7 +1622,6 @@ class HistoryDirectory:
         columns = ','.join(COLUMNS)
         # A VALUES projection avoids taking a writer transaction during a read.
         # Only the bounded admitted working set is encoded in this parameter.
-        live_columns = ','.join(f"json_extract(value,'$[{index}]') AS {name}" for index, name in enumerate(COLUMNS))
         lookup = "(id=(SELECT requested FROM lookup_input) OR native_id=(SELECT requested FROM lookup_input) OR alias_id=(SELECT requested FROM lookup_input))"
         prefix = "lookup_input AS (SELECT ? AS requested)," if identity is not None else ''
         scope_params = [identity] if identity is not None else []
@@ -1481,25 +1656,16 @@ class HistoryDirectory:
         # Extract the admitted scalar overlay once per statement. Inlining it
         # makes native ownership/parent lookups parse each live row's summary
         # again for every catalog row, even when the query only needs counts.
-        local = prefix + f'''live_rows AS MATERIALIZED (SELECT {live_columns} FROM json_each(?)), stored_local_rows AS (
+        local = prefix + f'''{live_rows_cte(COLUMNS)}, stored_local_rows AS (
             SELECT {columns} FROM live_rows {'WHERE ' + live_lookup if scoped else ''} UNION ALL
             SELECT {columns} FROM history_local_rows l
             WHERE {'(' + stored_lookup + ') AND ' if scoped else ''}l.id NOT IN (SELECT id FROM live_rows))'''
         if needs_attention:
             # Materialize receipts only for a current attention projection. A
             # membership count must not encode or scan unrelated read history.
-            local += f''', directory_notices AS (
-                SELECT json_extract(value,'$[0]') owner,json_extract(value,'$[2]') key,
-                       json_extract(value,'$[3]') fingerprint,json_extract(value,'$[4]') is_error
-                       {",json_extract(value,'$[1]') slot,json_extract(value,'$[5]') value" if notice_values else ''}
-                FROM json_each(?) UNION ALL
-                SELECT owner,key,fingerprint,is_error{',slot,value' if notice_values else ''} FROM history_directory_notices n
-                WHERE {'n.owner IN (SELECT id FROM stored_local_rows) AND ' if scoped else ''}n.owner NOT IN (SELECT id FROM live_rows)),
-            read_receipts AS MATERIALIZED (SELECT key,value FROM json_each(?)),
-            notice_status AS (SELECT owner,MAX(COALESCE(r.value != n.fingerprint,1)) AS unread,
-                MAX(n.is_error AND r.value=n.fingerprint) AS error_reviewed,
-                MAX(n.is_error AND COALESCE(r.value!=n.fingerprint,1)) AS error_unread
-                FROM directory_notices n LEFT JOIN read_receipts r ON r.key=n.key GROUP BY owner)'''
+            local += ',' + ','.join(
+                notice_status_ctes(has_live=True, scoped_local=scoped, notice_values=notice_values)
+            )
         needs_parent = 'parent_id' in required_fields or children_of is not None or exact_parent is not None
         if self._native_path:
             parent = (
@@ -1515,18 +1681,12 @@ class HistoryDirectory:
                 LEFT JOIN history_native.native_rows n ON n.namespace=? AND n.project=l.native_project AND n.identity=l.native_id)'''
         else:
             local += ', raw_local_rows AS (SELECT * FROM stored_local_rows)'
-        expressions = []
-        quiet = "(l.base_activity_label IN ('Idle','New response') OR (l.base_activity_label='Needs attention' AND ns.error_reviewed))"
-        current_error = """(ns.error_unread AND l.base_activity_kind!='working'
-            AND l.base_activity_label NOT IN ('Approval requested','Answer requested','Check answer delivery'))"""
-        for name in COLUMNS:
-            expression = ("COALESCE(ns.unread,0)" if name == 'unread' else
-                f"CASE WHEN {current_error} THEN 'attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'unread' ELSE 'idle' END ELSE l.base_activity_kind END" if name == 'activity_kind' else
-                f"CASE WHEN {current_error} THEN 'Needs attention' WHEN {quiet} THEN CASE WHEN ns.unread THEN 'New response' ELSE 'Idle' END ELSE l.base_activity_label END" if name == 'activity_label' else f'l.{name}')
-            expressions.append(expression + ' AS ' + name)
         root_local_where = " WHERE l.session_kind='root'" if roots_only else ''
-        local += (', local_rows AS (SELECT ' + ','.join(expressions) + ' FROM raw_local_rows l LEFT JOIN notice_status ns ON ns.owner=l.id' + root_local_where + ')'
-                  if needs_notice_status else ', local_rows AS (SELECT * FROM raw_local_rows l' + root_local_where + ')')
+        if needs_notice_status:
+            expressions = [activity_projection_expr(name, 'l', with_ns=True) for name in COLUMNS]
+            local += ', local_rows AS (SELECT ' + ','.join(expressions) + ' FROM raw_local_rows l LEFT JOIN notice_status ns ON ns.owner=l.id' + root_local_where + ')'
+        else:
+            local += ', local_rows AS (SELECT * FROM raw_local_rows l' + root_local_where + ')'
         rows, notices = self._overlay_parameters(include_summary='summary' in requested_fields)
         parameters = scope_params + [rows]
         if needs_attention:
@@ -1540,83 +1700,70 @@ class HistoryDirectory:
             # running correlated EXISTS/location subqueries per row.
             use_bulk_native = roots_only and not scoped and native_root_workspace is None
             if use_bulk_native:
-                native = f'''native_dup_ids AS MATERIALIZED (
-                    SELECT identity FROM history_native.native_rows
-                    WHERE namespace=? AND project IS NOT NULL AND identity IS NOT NULL
-                    GROUP BY identity HAVING COUNT(DISTINCT project) > 1
-                ), local_shadow_keys AS MATERIALIZED (
-                    SELECT json_array(CAST(native_project AS TEXT), CAST(native_id AS TEXT)) AS skey
-                    FROM stored_local_rows
-                    WHERE native_project IS NOT NULL AND native_id IS NOT NULL
-                ), native_rows AS (
-                    SELECT CASE WHEN n.project IS NOT NULL AND n.identity IN (SELECT identity FROM native_dup_ids) THEN n.public_id ELSE n.identity END AS id,
-                        n.identity AS native_id,n.project AS native_project,{parent} AS parent_id,n.parent_id AS native_parent_id,
-                        n.kind AS session_kind,n.purpose,n.workspace_path AS workspace,n.workspace_id,
-                        (loc.path IS NOT NULL) AS managed,
-                        COALESCE(loc.available,n.available) AS available,n.title,n.description,n.created,n.recent,
-                        n.ordinal,'idle' AS status,0 AS agent_created,'idle' AS activity_kind,
-                        'Idle' AS activity_label,0 AS unread,0 AS execution,0 AS preparing,0 AS loading,
-                        n.value AS summary,'native' AS source,n.public_id AS alias_id,n.hidden_id,
-                        0 AS notice_count,'idle' AS base_activity_kind,'Idle' AS base_activity_label,
-                        1 AS history_managed,'native' AS title_source,n.name_source,n.auto_name,n.name_revision,n.name_policy_revision
-                    FROM history_native.native_rows n
-                    LEFT JOIN history_directory_locations loc ON loc.path=n.workspace_path
-                    WHERE n.namespace=? AND n.kind='root'
-                      AND (n.project IS NULL OR n.identity IS NULL
-                           OR json_array(CAST(n.project AS TEXT), CAST(n.identity AS TEXT)) NOT IN (SELECT skey FROM local_shadow_keys))
-                )'''
+                bulk_proj = ','.join(native_row_expressions(
+                    COLUMNS,
+                    duplicate_expr='CASE WHEN n.project IS NOT NULL AND n.identity IN (SELECT identity FROM native_dup_ids) THEN n.public_id ELSE n.identity END',
+                    parent_expr=parent,
+                ))
+                native = (
+                    f"{native_dup_ids_cte('native_dup_ids')}, "
+                    f"{local_shadow_keys_cte('stored_local_rows', 'local_shadow_keys')}, "
+                    f"native_rows AS ("
+                    f"SELECT {bulk_proj} "
+                    f"FROM history_native.native_rows n "
+                    f"LEFT JOIN history_directory_locations loc ON loc.path=n.workspace_path "
+                    f"WHERE n.namespace=? AND n.kind='root' "
+                    f"AND (n.project IS NULL OR n.identity IS NULL "
+                    f"OR json_array(CAST(n.project AS TEXT), CAST(n.identity AS TEXT)) NOT IN (SELECT skey FROM local_shadow_keys)))"
+                )
                 parameters.extend((self._native_namespace, self._native_namespace))
             else:
-                native = '''native_rows AS (
-                    SELECT CASE WHEN EXISTS(SELECT 1 FROM history_native.native_rows d
-                        WHERE d.namespace=n.namespace AND d.identity=n.identity AND d.project!=n.project)
-                        THEN n.public_id ELSE n.identity END AS id,
-                        n.identity AS native_id,n.project AS native_project,n.parent_id,n.parent_id AS native_parent_id,
-                        n.kind AS session_kind,n.purpose,n.workspace_path AS workspace,n.workspace_id,
-                        EXISTS(SELECT 1 FROM history_directory_locations p WHERE p.path=n.workspace_path) AS managed,
-                        COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available) AS available,n.title,n.description,n.created,n.recent,
-                        n.ordinal,'idle' AS status,0 AS agent_created,'idle' AS activity_kind,
-                        'Idle' AS activity_label,0 AS unread,0 AS execution,0 AS preparing,0 AS loading,
-                        n.value AS summary,'native' AS source,n.public_id AS alias_id,n.hidden_id,
-                        0 AS notice_count,'idle' AS base_activity_kind,'Idle' AS base_activity_label,
-                        1 AS history_managed,'native' AS title_source,n.name_source,n.auto_name,n.name_revision,n.name_policy_revision
-                    FROM history_native.native_rows n WHERE n.namespace=?
-                    AND (n.project IS NULL OR n.identity IS NULL OR json_array(n.project,n.identity) NOT IN (
-                        SELECT json_array(CAST(native_project AS TEXT),CAST(native_id AS TEXT)) FROM stored_local_rows
-                        WHERE native_project IS NOT NULL AND native_id IS NOT NULL))
-                )'''
-                native = native.replace('n.project AS native_project,n.parent_id,', 'n.project AS native_project,' + parent + ' AS parent_id,')
+                scoped_proj = ','.join(native_row_expressions(
+                    COLUMNS,
+                    duplicate_expr=(
+                        'CASE WHEN EXISTS(SELECT 1 FROM history_native.native_rows d '
+                        'WHERE d.namespace=n.namespace AND d.identity=n.identity AND d.project!=n.project) '
+                        'THEN n.public_id ELSE n.identity END'
+                    ),
+                    parent_expr=parent,
+                    managed_expr='EXISTS(SELECT 1 FROM history_directory_locations p WHERE p.path=n.workspace_path)',
+                    available_expr='COALESCE((SELECT available FROM history_directory_locations p WHERE p.path=n.workspace_path),n.available)',
+                ))
+                from_clause = 'FROM history_native.native_rows n WHERE n.namespace=?'
                 parameters.append(self._native_namespace)
                 if identity is not None:
-                    native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
+                    from_clause = (
                         'FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? AND n.rowid IN ('
                         'SELECT rowid FROM history_native.native_rows WHERE namespace=? AND identity=? UNION '
-                        'SELECT rowid FROM history_native.native_rows WHERE namespace=? AND public_id=?)')
+                        'SELECT rowid FROM history_native.native_rows WHERE namespace=? AND public_id=?)'
+                    )
                     parameters.extend((self._native_namespace, identity, self._native_namespace, identity))
                 elif native_root_workspace is not None:
                     # Prune only native candidates. All local owners still shadow
                     # native identities before final canonical workspace filtering.
                     # Registered IDs win over paths; only unknown IDs use a path.
                     workspace_id, fallback_paths = native_root_workspace
-                    native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
+                    from_clause = (
                         "FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? AND n.rowid IN ("
                         "SELECT rowid FROM history_native.native_rows WHERE namespace=? AND workspace_id=? AND kind='root' UNION "
                         "SELECT rowid FROM history_native.native_rows WHERE namespace=? AND workspace_path IN "
-                        "(SELECT value FROM json_each(?)) AND kind='root' AND NOT directory_known_workspace(workspace_id))")
+                        "(SELECT value FROM json_each(?)) AND kind='root' AND NOT directory_known_workspace(workspace_id))"
+                    )
                     parameters.extend((self._native_namespace, workspace_id, self._native_namespace,
                                        json.dumps(fallback_paths, separators=(',', ':'))))
                 elif public_ids is not None or children_of is not None or exact_parent is not None:
-                    native = native.replace('FROM history_native.native_rows n WHERE n.namespace=?',
+                    from_clause = (
                         'FROM history_native.native_rows n NOT INDEXED WHERE n.namespace=? '
-                        'AND n.rowid IN (SELECT rowid FROM native_candidates)')
+                        'AND n.rowid IN (SELECT rowid FROM native_candidates)'
+                    )
+                native = (
+                    f'native_rows AS (SELECT {scoped_proj} {from_clause} '
+                    'AND (n.project IS NULL OR n.identity IS NULL OR json_array(n.project,n.identity) NOT IN ('
+                    'SELECT json_array(CAST(native_project AS TEXT),CAST(native_id AS TEXT)) FROM stored_local_rows '
+                    'WHERE native_project IS NOT NULL AND native_id IS NOT NULL)))'
+                )
         else:
             native = f'native_rows AS (SELECT {columns} FROM local_rows WHERE 0)'
-        # Suppression is keyed, independent of residency. Receipts remain the
-        # deletion authority; hiding a directory row never deletes a record.
-        hidden = state.get('hiddenNativeSessions', [])
-        hidden_workspaces = state.get('hiddenNativeWorkspaces', [])
-        from .managed_deletion import CatalogSuppression
-        deleted = CatalogSuppression(self.db)
         filters = ['r.id IN (SELECT id FROM requested_ids)'] if public_ids is not None else []
         if public_ids is not None:
             required_fields.add('id')
@@ -1633,19 +1780,9 @@ class HistoryDirectory:
         if exact_parent is not None:
             required_fields.update(('session_kind', 'parent_id'))
             filters.append("r.session_kind!='root' AND r.parent_id IS (SELECT id FROM child_input)")
-        for column, values in (('hidden_id', hidden), ('workspace_id', hidden_workspaces),
-                               ('native_project', sorted(deleted.projects)),
-                               ('id', sorted(deleted.ids))):
-            if values:
-                required_fields.add(column)
-                filters.append(f"COALESCE(r.{column},'') NOT IN (SELECT value FROM json_each(?))")
-                parameters.append(json.dumps(values))
-        if deleted.native:
-            required_fields.update(('native_project', 'native_id', 'id'))
-            native_keys = json.dumps(deleted.keys(deleted.native))
-            for identity in ('native_id', 'id'):
-                filters.append(f"COALESCE(r.native_project,'')||char(0)||COALESCE(r.{identity},'') NOT IN (SELECT value FROM json_each(?))")
-                parameters.append(native_keys)
+        required_fields.update(sup_required)
+        filters.extend(sup_filters)
+        parameters.extend(sup_params)
         selected_columns = ','.join(name for name in COLUMNS if name in required_fields)
         output_columns = ','.join(name for name in COLUMNS if name in requested_fields)
         return (f'''WITH {local},{native}, all_directory_rows AS (
