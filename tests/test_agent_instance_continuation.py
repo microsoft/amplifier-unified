@@ -395,18 +395,32 @@ async def test_agent_instance_continuation_pause_resume_receipt_and_guards(cont_
         assert len(runtime.controls) == 1
         service.state['updates'] = {}
 
-        # Duplicate continuation command waiting on service.lock MUST fail if profile binding is revoked before lock acquisition.
+        # Duplicate continuation command waiting on service.lock MUST fail if profile binding is revoked
+        # AFTER passing InstanceProfile.control()'s pre-lock self.bound() check and BEFORE lock acquisition.
         saved_cfg = dict(service.server_config['agentInstance'])
-        async with service.lock:
-            dup_task = asyncio.create_task(peer.call(
-                '_amplifier/instance', sessionId=sid, binding=binding, operation='pauseExecution',
-                commandId='p-1', generationId=gen_id, interruptionRevision=0,
-            ))
-            await asyncio.sleep(0.05)
-            service.server_config['agentInstance']['id'] = 'urn:example:agent:REVOKED'
-        revoked_dup = await asyncio.wait_for(dup_task, timeout=10)
-        assert 'error' in revoked_dup
-        service.server_config['agentInstance'] = saved_cfg
+        reached_pre_lock = asyncio.Event()
+        orig_write_ctx = service.portability.write_context
+
+        def spy_write_ctx(target_sid):
+            res = orig_write_ctx(target_sid)
+            if target_sid == sid:
+                reached_pre_lock.set()
+            return res
+
+        service.portability.write_context = spy_write_ctx
+        try:
+            async with service.lock:
+                dup_task = asyncio.create_task(peer.call(
+                    '_amplifier/instance', sessionId=sid, binding=binding, operation='pauseExecution',
+                    commandId='p-1', generationId=gen_id, interruptionRevision=0,
+                ))
+                await asyncio.wait_for(reached_pre_lock.wait(), timeout=5)
+                service.server_config['agentInstance']['id'] = 'urn:example:agent:REVOKED'
+            revoked_dup = await asyncio.wait_for(dup_task, timeout=10)
+            assert 'error' in revoked_dup
+        finally:
+            service.portability.write_context = orig_write_ctx
+            service.server_config['agentInstance'] = saved_cfg
 
         # Simulate worker process release after pause, then resume after clearing update hold & restoring binding.
         runtime.workers.pop(sid, None)
@@ -506,6 +520,23 @@ async def test_mixed_room_native_pause_guard_local_cancel_and_restart_paths(tmp_
             admitted = reopened._admit_session(reopened.directory.resolve(sid))
             assert participants_for(admitted)[0]['status'] == 'paused' and admitted['status'] == 'paused'
 
+            # 3c. Successful mixed-room conversation.resume after restart using participant-only executionSessionId!
+            resumed = await reopened.dispatch(
+                'conversation.resume', {'sessionId': sid, 'epoch': epoch, 'interruptionRevision': 0},
+                command_id='mixed-resume-after-restart',
+            )
+            assert resumed['result']['state'] == 'working'
+            assert participants_for(admitted)[0]['status'] == 'working' and admitted['status'] == 'working'
+
+            # Re-pause cleanly before testing local-Cancel invalidation.
+            admitted['executionSuspensionSupported'] = True
+            pause2 = await reopened.dispatch(
+                'conversation.pause', {'sessionId': sid, 'generationId': gen_id, 'interruptionRevision': 0},
+                command_id='mixed-pause-2',
+            )
+            epoch2 = pause2['result']['epoch']
+            assert participants_for(admitted)[0]['status'] == 'paused' and admitted['status'] == 'paused'
+
             # 4. Local-only Cancel (participantId='local') invalidates paused continuation even if runtime.stop fails
             #    AND across restart — preventing resurrection of a cancelled pause!
             runtime2.fail_stop = True
@@ -516,29 +547,46 @@ async def test_mixed_room_native_pause_guard_local_cancel_and_restart_paths(tmp_
             await until(lambda: participants_for(admitted)[0]['status'] == 'error')
             with pytest.raises(AppError, match='saved pause cannot be confirmed'):
                 await reopened.dispatch(
-                    'conversation.resume', {'sessionId': sid, 'epoch': epoch, 'interruptionRevision': 0},
+                    'conversation.resume', {'sessionId': sid, 'epoch': epoch2, 'interruptionRevision': 0},
                     command_id='resume-after-local-cancel',
                 )
             await reopened.close()
 
-            # Restart after local Cancel MUST NOT restore 'paused'.
+            # 5. Restart after local Cancel MUST NOT restore 'paused', AND unconfirmed pause markers
+            #    settle cleanly to 'interrupted' on BOTH startup restore AND dormant _admit_session.
             reopened2 = AppService(data_dir, ContinuationRuntime(data_dir), workspace=str(ws))
             try:
                 after_cancel = reopened2._session(sid)
                 assert participants_for(after_cancel)[0]['status'] != 'paused'
-                # Dormant admission with unconfirmed pause marker settles cleanly to 'interrupted'.
-                after_cancel['executionSuspension'] = {
+                stale_marker = {
                     'state': 'paused', 'epoch': 'missing-epoch', 'generationId': gen_id,
                     'runtimeOwnerId': 'old-owner', 'interruptionRevision': 0,
                 }
+                # 5a. Dormant admission restore with unconfirmed pause -> 'interrupted'.
+                after_cancel['executionSuspension'] = dict(stale_marker)
                 reopened2._set_native_status(after_cancel, 'paused')
                 reopened2._save_changes(sessions={sid})
                 reopened2.state['sessions'] = [r for r in reopened2.state['sessions'] if r['id'] != sid]
                 admitted_bad = reopened2._admit_session(reopened2.directory.resolve(sid))
                 assert participants_for(admitted_bad)[0]['status'] == 'interrupted'
                 assert admitted_bad['status'] == 'interrupted'
-            finally:
+
+                # 5b. Startup restore with unconfirmed pause -> 'interrupted'.
+                admitted_bad['executionSuspension'] = dict(stale_marker)
+                reopened2._set_native_status(admitted_bad, 'paused')
+                reopened2._save_changes(sessions={sid})
                 await reopened2.close()
+
+                reopened3 = AppService(data_dir, ContinuationRuntime(data_dir), workspace=str(ws))
+                try:
+                    startup_bad = reopened3._session(sid)
+                    assert participants_for(startup_bad)[0]['status'] == 'interrupted'
+                    assert startup_bad['status'] == 'interrupted'
+                finally:
+                    await reopened3.close()
+            finally:
+                if not reopened2.closed:
+                    await reopened2.close()
         finally:
             if not reopened.closed:
                 await reopened.close()
