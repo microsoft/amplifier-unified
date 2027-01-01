@@ -414,15 +414,18 @@ async def test_acp_mixed_room_local_prompt_isolated_cancel_and_failed_stop(acp_h
         assert service.external_conversations.shared.room(session)['deliveries'] == []
         assert peer_ops(tmp_path, 'soren') == []
 
-        # 2. Concurrent external Soren turn + local ACP prompt: ACP session/cancel MUST cancel
-        #    ONLY local Amplifier without bumping interruptionRevision or interrupting Soren!
+        # 2. Concurrent external Soren turn (gated via 'busy exchange') + local ACP prompt:
+        #    ACP session/cancel MUST cancel ONLY local Amplifier while Soren remains actively
+        #    running (same turn object, turn.stop is False, interruptionRevision unchanged),
+        #    then Soren finishes cleanly with accepted delivery once released.
         rev_before = session.get('interruptionRevision', 0)
         await service.dispatch(
             'conversation.send',
-            {'sessionId': sid, 'text': 'Concurrent Soren work', 'recipientAgentId': 'soren'},
+            {'sessionId': sid, 'text': 'busy exchange', 'recipientAgentId': 'soren'},
             command_id='ext-concurrent-1',
         )
-        await until(lambda: (sid, 'soren') in service.external_conversations.shared.turns)
+        await until(lambda: (sid, 'soren') in service.external_conversations.shared.turns and bool(session.get('externalStreams')))
+        soren_turn = service.external_conversations.shared.turns[(sid, 'soren')]
 
         local_cancel_task = asyncio.create_task(peer.call(
             'session/prompt',
@@ -434,13 +437,19 @@ async def test_acp_mixed_room_local_prompt_isolated_cancel_and_failed_stop(acp_h
         cancelled = await asyncio.wait_for(local_cancel_task, timeout=10)
         assert cancelled['result']['stopReason'] == 'cancelled'
         assert service._native_status(session) == 'stopped'
-        # Room-wide interruptionRevision stayed unchanged, and Soren finishes cleanly with accepted delivery!
+        # Soren's turn is deterministically STILL active and untouched AFTER local cancel settled.
+        assert service.external_conversations.shared.turns.get((sid, 'soren')) is soren_turn
+        assert soren_turn.stop is False
         assert session.get('interruptionRevision', 0) == rev_before
+        assert session['status'] == 'working'
+
+        # Release Soren and verify its concurrent work completes cleanly.
+        (tmp_path / 'peer-soren' / 'peer' / 'release').write_text('go', encoding='utf-8')
         await until(lambda: not service.external_conversations.shared.turns)
         ext_delivery = await service.dispatch('conversation.delivery', {'sessionId': sid, 'inputId': 'ext-concurrent-1'})
         assert ext_delivery['result']['participants'][0]['state'] == 'accepted'
         assert any(
-            m.get('agentId') == 'soren' and 'Concurrent Soren work' in m.get('text', '')
+            m.get('agentId') == 'soren' and 'Beta finished first work' in m.get('text', '')
             for m in session['messages']
         )
 
