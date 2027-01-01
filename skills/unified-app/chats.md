@@ -121,3 +121,37 @@ For requested organization, discover `session.pin` / `session.pinOrder` rather
 than rewriting lists. `session.rename` turns automatic naming off;
 `session.naming` can change that preference or regenerate once without a chat
 turn. Inspect `naming.status` for completion.
+
+## Side chat: ask beside a main chat
+
+Use only when the user asks for a side question. Each main root chat has at most
+one side chat. It answers from a frozen text copy of the main chat taken at the
+first question. It has no tools, never changes the main chat, and stays hidden
+from chat lists, search, recall and generic history or state reads.
+
+`sessionId` is always the **main** chat. The person in the UI and that chat's
+root agent may use these actions; workers, peers, other chats and the side chat
+itself are refused (`side_chat_scope`).
+
+- `sideChat.ask {sessionId,text,quote?}`: create or continue. One question at a
+  time (`side_chat_busy`). `quote {messageId,sourceDigest,spans}` adds an exact
+  passage of a main message. The result lists what was copied and omitted.
+  `replace:true` is for the person's confirmed **New side chat** only.
+- `sideChat.read {sessionId,offset?,limit?,clientId?}`: status, capture facts,
+  usage and messages. Reading brings side text into your context, visibly.
+  `partial: true` marks an interrupted answer.
+- `sideChat.stop {sessionId}`: stop only the side answer.
+- `sideChat.discard {sessionId}` previews; call again with `confirmationToken`
+  to delete the side history. To start over, an agent discards and asks again.
+  `side_chat_cleanup_pending` means removal is not complete; do not report it
+  as discarded.
+  The main chat and all files remain. Deleting the main chat deletes both.
+- `sideChat.addToDraft {sessionId,messageId,clientId,expectedDraftRevision,selection?}`:
+  quote a completed answer into that client's main draft. It never sends and
+  never returns draft text. Get the revision from `sideChat.read` with the same
+  `clientId`; on `draft_changed`, read again before retrying. Incomplete or
+  interrupted answers are refused (`side_chat_incomplete`).
+
+A side chat is not a worker, fork or peer: do not message, select, export or
+configure it. External-agent, worker, internal and side chats cannot have one.
+`read_only_unavailable` means tools could not be disabled, so nothing was sent.

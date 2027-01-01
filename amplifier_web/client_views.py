@@ -542,6 +542,12 @@ class ClientViews:
     def draft(self, session_id, text, document=...):
         document = self.prepare_draft(session_id, text, document)
         record = self.record()
+        key = session_id or ""
+        if (record.get("drafts", {}).get(key, "") != text
+                or record.get("draftDocuments", {}).get(key) != document):
+            # Monotonic: editing and reverting still invalidates an observed revision.
+            revisions = record.setdefault("draftRevisions", {})
+            revisions[key] = revisions.get(key, 1) + 1
         record.setdefault("drafts", {})[session_id or ""] = text
         documents = record.setdefault("draftDocuments", {})
         if document is None:

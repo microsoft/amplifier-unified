@@ -7,6 +7,7 @@ import uuid
 
 from amplifier_recall import RecallStore
 from amplifier_recall.store import digest
+from .side_chat import NOT_SIDE_SQL
 
 
 def definitions(schema, string):
@@ -95,7 +96,7 @@ class Recall:
         scope = selected(args) if session is not None else 'all'
         if directory is not None:
             sql, params = directory.effective(self.app.state)
-            clauses = ['1']
+            clauses = [NOT_SIDE_SQL]  # Never indexed or listed.
             if scope == 'task':
                 clauses.append('id=?'); params.append(session['id'])
             elif scope == 'workspace':
@@ -108,7 +109,7 @@ class Recall:
             return [row[0] for row in directory.db.execute(sql+' SELECT id FROM directory_rows WHERE '+
                 ' AND '.join(clauses)+' ORDER BY ordinal,id', params)]
         return [row['id'] for row in self.app.state['sessions']
-                if (session is None or includes(session, row, scope))
+                if row.get('sessionPurpose') != 'side-chat' and (session is None or includes(session, row, scope))
                 and (session is None or args.get('includeInternal') or row.get('sessionKind') != 'internal')
                 and (session is None or args.get('includeChildren') or row.get('sessionKind') != 'worker')]
 

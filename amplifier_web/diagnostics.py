@@ -274,6 +274,9 @@ class Diagnostics:
         identifiers = {session_id, parent_id, event.get('sessionId'), event.get('data', {}).get('sessionId'), event.get('data', {}).get('rootSessionId')}
         if identifiers & getattr(self.service, '_deleted_session_ids', set()):
             return
+        links = getattr(self.service, 'side_chats', None)
+        if links is not None and any(links.contains(value) for value in identifiers):
+            return  # Side chat activity is not captured or forwarded.
         try:
             self._record(stream,event,session_id=session_id,workspace=workspace,parent_id=parent_id)
         except Exception:

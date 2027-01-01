@@ -87,8 +87,8 @@ def _export_message(row, index, session):
     return displayed
 
 
-def messages(home, session):
-    saved = _saved_messages(home, session)
+def messages(home, session, *, saved=None):
+    saved = _saved_messages(home, session) if saved is None else saved
     visible = copy.deepcopy(session.get('messages', []))
     native = []
     for index, row in enumerate(saved):

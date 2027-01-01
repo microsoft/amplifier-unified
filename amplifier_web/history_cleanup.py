@@ -48,6 +48,9 @@ def scope(app, selection):
             if children <= native:
                 break
             native |= children
+        # A deleted conversation takes its side chat history with it.
+        native |= {sid for sid, meta in records.items()
+                   if meta.get('session_purpose') == 'side-chat' and meta.get('side_chat_source') in native}
     else:
         native = set(records)
     if not native:

@@ -9,6 +9,7 @@ from collections import Counter
 
 from jsonschema import validate
 from .owned_history import includes, selected as selected_scope, require, metadata
+from .side_chat import NOT_SIDE_SQL
 
 
 SCHEMA = {"type": "object", "properties": {
@@ -152,7 +153,8 @@ async def query_history(service, args, caller_id):
         offset, limit = args.get("offset", 0), args.get("limit", 20)
         directory = getattr(service, 'directory', None)
         if directory is not None:
-            clauses, parameters = ['1'], []
+            # include_internal never reveals a side chat.
+            clauses, parameters = [NOT_SIDE_SQL], []
             if scope != 'all':
                 clauses.append('workspace IS ?')
                 parameters.append(caller.get('workspace'))
@@ -186,7 +188,7 @@ async def query_history(service, args, caller_id):
             mark(timing, 'history.copy.end')
         else:
             sessions = [_read_snapshot(row) for row in service.state.get("sessions", [])
-                        if includes(caller, row, scope)
+                        if includes(caller, row, scope) and row.get("sessionPurpose") != "side-chat"
                         and (not args.get("workspace") or row.get("workspace") == args["workspace"])
                         and (not args.get("nativeProject") or native_project(row) == args["nativeProject"])
                         and (args.get("include_internal", False) or row.get("sessionKind") != "internal")

@@ -240,6 +240,11 @@ class HandoffNotStartedError(SessionInUseError):
 def _worker_error(data):
     if data.get("code") == "session_busy":
         return SessionInUseError(data.get("owner"))
+    if data.get("code") == "read_only_unavailable":
+        from .side_chat_profile import ReadOnlyUnavailable
+        error = RuntimeStartupError(str(ReadOnlyUnavailable()))
+        error.code = "read_only_unavailable"
+        return error
     if data.get("code") == "module_load_failed":
         from .module_failures import ConfiguredModuleError
         return ConfiguredModuleError(data.get("moduleFailures", []))
@@ -906,7 +911,7 @@ class RuntimeManager:
                 current["emit"] = emit
             current['start_session'] = {key: session[key] for key in (
                 'id', 'workspace', 'workingDirectory', 'executionRevision', 'interruptionRevision', 'bundle', 'selection',
-                'runtimeSessionId', 'nativeIdentity', 'forkContext') if key in session}
+                'runtimeSessionId', 'nativeIdentity', 'forkContext', 'sideChat') if key in session}
             await asyncio.wait_for(asyncio.shield(current["ready"]), self.startup_timeout)
             return
         await emit("runtime.status", {"sessionId": sid, "status": "starting", "phase": "runtime-setup",
@@ -1154,7 +1159,7 @@ class RuntimeManager:
         row["heartbeat"] = asyncio.create_task(self._progress(sid, row))
         # The worker restores normal history from its checkpoint. Sending the
         # browser's execution logs, catalogs and attachment history is redundant.
-        config = {key:session[key] for key in ('id','workspace','workingDirectory','executionRevision','interruptionRevision','bundle','selection','inheritedSelection','forkContext','replaceSavedSelection','bundleReplacement','composerImageReferences') if key in session}
+        config = {key:session[key] for key in ('id','workspace','workingDirectory','executionRevision','interruptionRevision','bundle','selection','inheritedSelection','forkContext','replaceSavedSelection','bundleReplacement','composerImageReferences','sideChat') if key in session}
         config['id'] = native_execution_id(session) or sid
         config['configurationPendingRevision'] = session.get('configurationPendingRevision', 0)
         if execution_runtime is not None:

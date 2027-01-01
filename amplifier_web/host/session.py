@@ -1540,9 +1540,12 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                           application_host="Amplifier", shared_handle=None,
                           shared_handle_getter=None, shared_snapshot=None,
                           write_guard=None, resolved_root=None, execution_workspace=None, owner_session_id=None,
-                          refresh_dependencies=False, install_overrides=None, qualification_readonly=False, global_only=False, runtime_plan=None, startup_timing=None, ephemeral_mcp_servers=None, suspended_execution=None, mcp_skills_bridge=None, **kwargs):
+                          refresh_dependencies=False, install_overrides=None, qualification_readonly=False, global_only=False, runtime_plan=None, startup_timing=None, ephemeral_mcp_servers=None, suspended_execution=None, mcp_skills_bridge=None, side_chat=None, **kwargs):
     from ..worker_diagnostics import StartupTimings
     startup_timing = startup_timing or StartupTimings()
+    if side_chat is not None:
+        from .. import side_chat_profile
+        side_chat_profile.validate(side_chat)
     if refresh_dependencies and resume:
         raise ValueError("Dependency refresh is limited to a new isolated qualification session.")
     from amplifier_foundation import SessionConfigurator
@@ -1602,6 +1605,10 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                 if saved is not None:
                     history_source = "native"
         native_guard.check()
+    if side_chat is None and saved and saved[1].get('session_purpose') == 'side-chat':
+        # No start path may mount tools for a side chat, whatever it forgot.
+        from ..side_chat_profile import ReadOnlyUnavailable
+        raise ReadOnlyUnavailable()
     saved_bundle = (saved[1].get("bundle_name") or saved[1].get("bundle")) if saved else None
     if isinstance(saved_bundle, str):
         saved_bundle = saved_bundle.removeprefix("bundle:")
@@ -1641,6 +1648,11 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         from .config import configure_skill_cache
         injected_skill_caches = configure_skill_cache(loaded, config.registry_home)
         adapted = components.normalize(adapted)
+        if side_chat is not None:
+            # Frozen provider, ordinary loop and context only: no tools, agents,
+            # skills, MCP, app hooks or instruction files.
+            loaded = side_chat_profile.minimal_bundle(loaded, selection)
+            baseline = adapted = loaded.to_mount_plan()
         write_private(directory / "baseline-mount-plan.json", json.dumps(redact(baseline), indent=2, default=str))
         write_private(directory / "live-mount-plan.json", json.dumps(redact(adapted), indent=2, default=str))
     def progress(action, detail):
@@ -1710,7 +1722,8 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         if messages is not None and suspended_execution is None:
             messages = repair_interrupted_receipts(messages)
     session = None
-    approvals = Approvals(runtime, ask, coordinator=lambda: session.coordinator if session else None)
+    approvals = Approvals(runtime, None if side_chat is not None else ask,
+                          coordinator=lambda: session.coordinator if session else None)
     from ..provider_catalog import mounted_catalog_keys
     catalog_sources={row.get('instance_id') or row.get('id') or row['module'].removeprefix('provider-'):
         module_source(config,snapshot,row['module'],row.get('source'),components)
@@ -1730,7 +1743,7 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         def media(constructing):
             bind_media(constructing, store)
         skills_installer = None
-        if mcp_skills_bridge is not None:
+        if mcp_skills_bridge is not None and side_chat is None:
             from .mcp_skills import Installer
             skills_installer = Installer(mcp_skills_bridge, store, approvals)
         initialization = initialization_hooks(isolation=isolation, decision_accounts=decision_accounts,
@@ -1745,6 +1758,9 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
                 **initialization)
         decision_accounts.require_complete()
         coordinator = session.coordinator
+        if side_chat is not None:
+            # Deny before any later mount or generation can run.
+            await side_chat_profile.install_guard(coordinator)
         from ..skill_cache_move import verified_move
         coordinator.register_capability("web.context_transition.skill_cache_move",
             lambda contract, old_sha, generation: verified_move(
@@ -1792,7 +1808,8 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
             if messages is not None:
                 await coordinator.get("context").set_messages(messages)
         with startup_timing.phase('manager.children'):
-            await install_children(session, prepared, runtime, store, approvals, host_adapter=adapter)
+            if side_chat is None:
+                await install_children(session, prepared, runtime, store, approvals, host_adapter=adapter)
         media_state = coordinator.get_capability("web.media.construction")
         if media_state is not None and "coordinator" in inspect.signature(SessionConfigurator).parameters:
             configurator = SessionConfigurator(session, prepared, coordinator=media_state.registration)
@@ -1808,7 +1825,7 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         coordinator.register_capability("web.agent_definitions",
                                         copy.deepcopy(coordinator.config.get("agents", {})))
         with startup_timing.phase('manager.settings'):
-            if not snapshot:
+            if not snapshot and side_chat is None:
                 from .config import normalize_configurator
                 settings = normalize_configurator(config.settings)
                 if settings:
@@ -1980,8 +1997,11 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         coordinator.register_capability("live.checkpoint", checkpoint)
         coordinator.register_capability("session.durable_checkpoint",
                                         partial(checkpoint, capture_messages=False))
-        from ..attachments import install_media_context
-        await install_media_context(coordinator)
+        if side_chat is None:
+            from ..attachments import install_media_context
+            await install_media_context(coordinator)
+        # Also required for side chats: durable context compaction saves its
+        # own evidence before fitting a request. It mounts no hook or tool.
         from ..context_continuity import install as install_continuity
         continuity = install_continuity(coordinator, runtime.session_id, edited_path.parent,
                                        partial(checkpoint, capture_messages=False), writer_guard=recovery_write_guard)
@@ -1989,6 +2009,8 @@ async def prepare_manager(workspace, *, runtime=None, bundle=None, background_de
         async def cleanup_jobs():
             jobs.close()
         coordinator.register_cleanup(cleanup_jobs)
+        if side_chat is not None:
+            side_chat_profile.seal(coordinator)
         with startup_timing.phase('manager.checkpoint'):
             await checkpoint('paused' if suspended_execution is not None else 'in_progress', capture_messages=False)
         from ..module_failures import clear_failures

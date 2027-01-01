@@ -96,6 +96,7 @@ class Worker:
         self.paused_release = False
         self.control_invocations = {}
         self.naming = None
+        self.side_chat = False  # Tool-free profile from the saved host record.
         self.workspace = None
         self.home = None
         self.shared_store = None
@@ -1011,7 +1012,7 @@ class Worker:
         # ask_user is delivered over the host's durable approval channel even
         # though this worker has no terminal. This advertises transport only;
         # each request still waits for its own explicit client response.
-        coordinator.register_capability("approval.interactive", True)
+        coordinator.register_capability("approval.interactive", not self.side_chat)
         if self.telemetry and self.session and coordinator is self.session.coordinator:
             from amplifier_web.settled_compaction import bind_scheduler
             bind_scheduler(coordinator.get("context"), self.telemetry)
@@ -1216,10 +1217,11 @@ class Worker:
                     if issued and entry[0] is not coordinator and native and native.provider:
                         native.bind_execution(loop, entry[0])
                     host.install_activity(coordinator)
-                    host.install_collaboration_checkpoint(coordinator)
-                    from amplifier_web.app_guidance import install_app_access
-                    await install_app_access(coordinator, host.app_access_bridge(coordinator),
-                        execution_role='root' if coordinator is host.session.coordinator else 'native_child')
+                    if not host.side_chat:  # Side chats get no app or collaboration tools.
+                        host.install_collaboration_checkpoint(coordinator)
+                        from amplifier_web.app_guidance import install_app_access
+                        await install_app_access(coordinator, host.app_access_bridge(coordinator),
+                            execution_role='root' if coordinator is host.session.coordinator else 'native_child')
                     from amplifier_web.host.session import SelectedProvider
                     transform = coordinator.get_capability('web.provider_transform')
                     if isinstance(getattr(loop,'root_provider',None), SelectedProvider):
@@ -1227,6 +1229,8 @@ class Worker:
                     runtime, selected, scope = result
                     from amplifier_web.host.media import flush_adapters
                     await flush_adapters(coordinator)
+                    if transform is None:  # No app access, so no app provider transform.
+                        return result
                     return runtime, {name: transform(value) for name, value in selected.items()}, scope
                 return result
         return ObservedHost()
@@ -1339,8 +1343,13 @@ class Worker:
             requested = config.get('bundleReplacement') or {}
             release_inherited = (replace_saved or requested.get('replaceSavedSelection') is True
                                  or requested.get('resetModel') is True)
+            side_chat = None
+            self.side_chat = config.get('sideChat') is not None
+            if self.side_chat:
+                from amplifier_web.side_chat_profile import load_policy
+                side_chat = load_policy(config['sideChat'])
             controls_path = self.home / 'sessions' / config['id'] / 'control-state.json'
-            if not replace_saved and controls_path.exists():
+            if not self.side_chat and not replace_saved and controls_path.exists():
                 saved_controls = json.loads(controls_path.read_text())
                 if 'selection' in saved_controls:
                     selection = saved_controls['selection']
@@ -1358,6 +1367,7 @@ class Worker:
                     raise ValueError('The saved execution is unconfirmed; no continuation was started')
                 self.session, self.runtime, report = await prepare_manager(workspace,
                     runtime=self.runtime, bundle=config.get("bundle") or None, ask=self.ask,
+                    side_chat=side_chat,
                     resume=True, application_host="Amplifier Web", selection=selection or None,
                     inherited_selection=inherited_selection,
                     replace_saved_selection=release_inherited,
@@ -1387,7 +1397,7 @@ class Worker:
                 self.telemetry.admission_guard = self.controls.capacity.guard
                 # Preserve app controls on native mounts. A legacy common snapshot
                 # retains its previous restoration policy during one-time recovery.
-                if report.get("history_source") != "legacy-checkpoint":
+                if not self.side_chat and report.get("history_source") != "legacy-checkpoint":
                     if config.get('replaceSavedSelection') is True:
                         await self.controls.restore(selection_override=config['selection'])
                     else:
@@ -1439,14 +1449,15 @@ class Worker:
                     and read_mode(self.home, self.workspace, policy_session.session_id,
                         owner_session_id=(self.start_config or {}).get('ownerSessionId')) == source.config.access_mode)
             source = self.session.coordinator.get_capability('web.write_policy.source')
-            if source is not None:
+            if source is not None and not self.side_chat:
                 install_write_policy(self.session.coordinator, source,
                     self.session.session_id, current=policy_current)
             from amplifier_web.app_guidance import install_app_access
             with startup_timing.phase('worker.app.access'):
-                await install_app_access(self.session.coordinator, self.app_access_bridge(self.session.coordinator),
-                                         execution_role='root')
-                self.install_collaboration_checkpoint(self.session.coordinator)
+                if not self.side_chat:
+                    await install_app_access(self.session.coordinator, self.app_access_bridge(self.session.coordinator),
+                                             execution_role='root')
+                    self.install_collaboration_checkpoint(self.session.coordinator)
             # loop-live propagates this host through its existing ContextVar to
             # delegated sessions. Observe their public lifecycle without changing
             # spawning, provider routing, approvals, or execution ownership.
@@ -1456,7 +1467,7 @@ class Worker:
             self.session.coordinator.register_capability("web.context_transition.input", self.transition_input)
             from amplifier_web.host.naming import LiveSessionNaming
             completed=[identity for event in config.get('generations',[]) if event.get('event')=='generation.finished' for identity in event.get('input_ids',[]) if identity in {t['id'] for t in config.get('execution',{}).get('turns',[])}]
-            self.naming=LiveSessionNaming(self.session.coordinator,self.home,publish,completed)
+            self.naming=None if self.side_chat else LiveSessionNaming(self.session.coordinator,self.home,publish,completed)
             # Register hooks before the first turn, but leave provider methods
             # intact until prepare_execution installs the native adapter. That
             # phase then observes the actual mounted provider, without adding
@@ -1472,7 +1483,12 @@ class Worker:
             self.capture_manager_failures()
             from amplifier_web.host.media import ensure_pre_seal_media
             ensure_pre_seal_media(self.session.coordinator)
+            if self.side_chat:
+                from amplifier_web.side_chat_profile import inject_reference, seal
+                await inject_reference(self.session.coordinator, side_chat)
             await self.start_execution()
+            if self.side_chat:
+                seal(self.session.coordinator)  # Late mounts happen during startup.
             report["tools"] = list(self.session.coordinator.get("tools"))
             # Keep absolute module sources and full mount plans on disk. The UI
             # gets a compact capability report, not credentials or config blobs.
@@ -1531,6 +1547,8 @@ class Worker:
                 error.update(code="module_load_failed", moduleFailures=exc.failures)
             if type(exc).__name__ == "SessionBusyError":
                 error.update(code="session_busy", owner=getattr(exc, "owner", None))
+            if type(exc).__name__ == "ReadOnlyUnavailable":
+                error.update(code="read_only_unavailable")
             publish(error)
             self.shutdown.set()
         finally:

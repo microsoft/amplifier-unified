@@ -126,6 +126,8 @@ def session_item_count(session):
 
 def session_item_at(session, read, position):
     """Canonical session notice used by both the web projection and HTTP readers."""
+    if session.get('sessionPurpose') == 'side-chat':
+        return None  # A side answer raises no badge, notification or wake-up.
     questions = session.get('questions', [])
     target = {'sessionId': session['id'], 'workspace': session.get('workspace')}
     def item(key, title, detail='', version=None, **extra):

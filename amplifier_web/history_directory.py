@@ -333,7 +333,7 @@ FIELDS = {
     'createdAt', 'updatedAt', 'recentActivityAt', 'navigationActivityAt',
     'activityPresentation', 'runtimeSessionId', 'nativeIdentity', 'nativeProject', 'externalAgent', 'participants', 'parentId', 'nativeParentId',
     'nativeRevision', 'turnCount', 'shared', 'historyManaged', 'historyLoaded',
-    'historyLoading', 'sharedHistoryTotal', 'displayMessageCount', 'sessionKind', 'sessionPurpose', 'location', 'nativeAvailable',
+    'historyLoading', 'sharedHistoryTotal', 'displayMessageCount', 'sessionKind', 'sessionPurpose', 'sideChat', 'location', 'nativeAvailable',
     'historyReadOnlyReason', 'primaryAgent', 'recordedBundle', 'agentName', 'agentRoster', 'status', 'configurationBusy', 'configurationPending', 'fileAccessPending',
     'preparation', 'pendingConfiguration', 'ownership', 'completion', 'manualUnread', 'unreadCompletion',
     'error', 'errorAt', 'approvals', 'questions', 'agentCreated', 'collaboration', 'handoffProvenance', 'coordinationReference',
@@ -759,6 +759,9 @@ def summary(row, *, copy_values=True):
     """Metadata only; do not touch ColdRecord messages/execution or view bodies."""
     picked = {key: item for key, item in dict.items(row) if key in FIELDS}
     value = copy.deepcopy(picked) if copy_values else picked
+    if 'sideChat' in value:  # Only the bounded link; capture facts stay with the record.
+        from .side_chat import summary_link
+        value['sideChat'] = summary_link(value['sideChat'])
     value['workingDirectory'] = dict.get(row, 'workingDirectory') or dict.get(row, 'workspace')
     value['executionRevision'] = dict.get(row, 'executionRevision', 0)
     value['interruptionRevision'] = dict.get(row, 'interruptionRevision', 0)

@@ -148,6 +148,9 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     if hasattr(runtime, 'retention'):
         service.state['runtime']['retention'] = dict(runtime.retention.settings)
     app["service"] = service
+    # Every data route that names a session shares the side-chat refusal.
+    from .side_chat import http_guard as side_chat_guard
+    app.middlewares.append(side_chat_guard(service))
     from .linked_instances import install as setup_linked_instances
     setup_linked_instances(app, service)
     from .acp_server import setup_routes as setup_acp
