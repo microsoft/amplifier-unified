@@ -88,7 +88,12 @@ try{
   const u=new URL(request.url());
   if(u.pathname==='/api/conversation/detail'&&u.searchParams.get('field')==='output')outputRequests.push(request);
  });
- page.on('requestfailed',r=>noteFailure({path:new URL(r.url()).pathname,error:r.failure()?.errorText}));
+ page.on('requestfailed',r=>{
+  const path=new URL(r.url()).pathname,error=r.failure()?.errorText;
+  // Abortable per-session read endpoints intentionally cancel in-flight fetches on navigation/reconnect.
+  if(['/api/conversation/annotations','/api/conversation/navigation'].includes(path)&&error==='net::ERR_ABORTED')return;
+  noteFailure({path,error});
+ });
  page.on('response',r=>{
   const url=new URL(r.url());
   if(url.pathname==='/api/actions'&&r.request().method()==='POST'){

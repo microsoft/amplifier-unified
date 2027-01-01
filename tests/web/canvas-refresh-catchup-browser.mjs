@@ -252,7 +252,7 @@ try{
       gridRow:style.gridRow,gridColumn:style.gridColumn,display:style.display};
     };
     const nodes=[
-     ['add','[aria-label="Open file or website in Canvas"]'],
+     ['add','[aria-label="Add to Canvas"]'],
      ['more','[aria-label="More canvas options"]'],
      ['focus','.a-canvas-focus-toggle']
     ].map(([name,selector])=>[name,bar.querySelector(selector)]);

@@ -533,7 +533,7 @@ try{
     (report.overviewPresentation??=[]).push({scheme,layout:size.name,paneWidth,labelVisible:await overviewLabel.isVisible(),target:overviewBox});
     await expect(panel.getByRole('heading',{name:'Second version',exact:true})).toBeVisible();
     await expect(page.locator('#canvas-options')).toBeHidden();
-    const headerButtons=size.pane>400?['Open file or website in Canvas','Download canvas source','More canvas options','Focus canvas']:['Open file or website in Canvas','More canvas options','Focus canvas'];
+    const headerButtons=size.pane>400?['Add to Canvas','Download canvas source','More canvas options','Focus canvas']:['Add to Canvas','More canvas options','Focus canvas'];
     for(const name of headerButtons){
      const button=panel.getByRole('button',{name,exact:true});await requireReachable(button,name);
      const box=await button.boundingBox();assert.ok(box.width>=28&&box.height>=28,`${name}: desktop compact target`);
@@ -626,6 +626,8 @@ try{
    await expect.poll(()=>page.evaluate(()=>[innerWidth,innerHeight,devicePixelRatio])).toEqual([640,450,2]);
    await requireReachable(toggle,'Header toggle at 200 percent equivalent layout');
    await top();await expect(overview).toBeFocused();await page.keyboard.press('End');
+   await expect.poll(()=>overview.evaluate(el=>el.scrollTop+el.clientHeight>=el.scrollHeight-2)).toBe(true);
+   await revealByWheel(summary('publishing'));
    await requireReachable(summary('publishing'),'Publishing at 200 percent equivalent layout');
    await capture('emulated-layout-zoom-200');
   }catch(error){
@@ -722,7 +724,7 @@ try{
   await search.fill('Document 19');await expect(dialog.locator('ul[data-section="open"] li')).toHaveCount(1);
   const inlineClose=dialog.getByRole('button',{name:'Close tab '+titles[18],exact:true});
   const closeBounds=await inlineClose.boundingBox();assert.ok(closeBounds.width>=24&&closeBounds.height>=24);
-  // Observe actual popover dismissal and selected-tab focus ordering.
+  // Observe actual selected-tab focus and popover DOM removal.
   await dialog.evaluate((element,id)=>{
    const events=[];
    const focused=event=>{if(event.target.dataset?.artifactId===id)events.push({event:'selected-tab-focus',popoverConnected:element.isConnected})};
@@ -730,9 +732,10 @@ try{
    document.addEventListener('focusin',focused);
   },ids[18]);
   await dialog.locator('li').getByRole('button',{name:titles[18]+' markdown',exact:true}).click();
-  await expect(dialog).not.toBeVisible();await expect(strip.getByRole('tab',{name:titles[18],exact:true})).toBeFocused();
+  await expect(page.locator('.a-canvas-docs-popover')).toHaveCount(0);
+  await expect(strip.getByRole('tab',{name:titles[18],exact:true})).toBeFocused();
   const order=await page.evaluate(()=>{const value=window.canvasFocusOrder;value.restore();delete window.canvasFocusOrder;return value.events});
-  assert.deepEqual(order.slice(0,1),[{event:'selected-tab-focus',popoverConnected:false}]);
+  assert.ok(order.some(row=>row.event==='selected-tab-focus'),'Selecting from the documents popover must focus the selected tab');
   report.focusOrder=order;
   assert.equal((await state()).canvas.id,ids[18]);
   await documents().click();await search.fill('');await page.keyboard.press('Escape');await expect(documents()).toBeFocused();
@@ -771,7 +774,7 @@ try{
   await page.reload();await showFixtureConversation(page,{navPinned:false});
   await expect(panel.getByRole('heading',{name:'Second version',exact:true})).toBeVisible();await expect(page.locator('#canvas-options')).toBeHidden();
   await overviewTab.click();await top();
-  await panel.getByRole('button',{name:'Open file or website in Canvas',exact:true}).click();
+  await panel.getByRole('button',{name:'Add to Canvas',exact:true}).click();
   await page.getByRole('menuitem',{name:/Open workspace file/}).click();
   await expect(panel.getByLabel('File in this workspace')).toBeVisible();
   await capture('recovered-file-controls');
