@@ -33,7 +33,7 @@ class StartupTimings:
         'worker.runtime.verify.tool_sources',
         'worker.recovery', 'manager.prepare', 'manager.config', 'manager.history.load',
         'manager.bundle.load', 'manager.plan', 'manager.bundle.prepare',
-        'manager.providers', 'manager.history.repair', 'manager.session.create',
+        'manager.providers', 'manager.history.repair', 'manager.catalog.keys', 'manager.session.create',
         'manager.context.restore', 'manager.children', 'manager.settings',
         'manager.provider.info', 'manager.checkpoint', 'manager.report',
         'worker.controls.restore', 'worker.app.access', 'worker.ownership.register',

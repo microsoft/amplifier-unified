@@ -314,6 +314,7 @@ async def prepare(service, captured, *, frozen=False):
                 session_id=session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id'],
                 catalog=True, desired_bundle=bool(pending),
                 instance=selection['instance'], selected_only=True,
+                cache_only=not selection.get('effort'),
                 catalog_cache=service.management.provider_catalog,
                 global_only=session.get('location', {}).get('kind') == 'managed')
             check()

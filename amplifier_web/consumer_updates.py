@@ -177,7 +177,22 @@ def _observed_runtime(folder, checksum, manifest_signature, qualification_signat
     # Observation does not rehash hundreds of MB for every health/UI read.
     # Explicit candidate/launcher verification remains uncached; module source
     # admission independently rechecks the tree before loading it.
-    return load_runtime(Path(folder), expected_sha256=checksum)
+    runtime = load_runtime(Path(folder), expected_sha256=checksum)
+    from .consumer_runtime import record_verified_runtime
+    record_verified_runtime(
+        folder, checksum, manifest_signature, runtime, loader=load_runtime
+    )
+    return runtime
+
+
+@lru_cache(maxsize=8)
+def _observed_runtime_manifest(
+    folder, checksum, manifest_signature, sources_signature, qualification_signature, loader
+):
+    # Lightweight manifest + runtime/sources.json verification for metadata callers
+    # (e.g. worker provider catalog key computation). Kept separate from _observed_runtime
+    # so verify_files=True callers still perform full payload validation.
+    return loader(Path(folder), expected_sha256=checksum)
 
 
 def runtime_qualification(home, folder):
@@ -221,7 +236,7 @@ def runtime_delivery(runtime, validated):
     return delivery
 
 
-def running_runtime(home=None):
+def running_runtime(home=None, *, verify_files=True):
     """Read serving provenance from its generation or installer-owned baseline."""
     folder, checksum = os.environ.get("AMPLIFIER_CONSUMER_BUNDLE"), os.environ.get("AMPLIFIER_CONSUMER_BUNDLE_SHA256")
     if not folder and not checksum:
@@ -237,7 +252,19 @@ def running_runtime(home=None):
     if Path(sys.prefix).resolve() != folder / "python":
         raise ValueError("Consumer payload is not the serving interpreter")
     validated, signature = runtime_qualification(home, folder)
-    runtime = _observed_runtime(str(folder), checksum, _file_signature(folder / 'bundle.json'), signature)
+    manifest_signature = _file_signature(folder / 'bundle.json')
+    if verify_files:
+        runtime = _observed_runtime(str(folder), checksum, manifest_signature, signature)
+    else:
+        from . import consumer_runtime
+        try:
+            sources_signature = _file_signature(folder / 'runtime' / 'sources.json')
+        except OSError:
+            sources_signature = None
+        runtime = _observed_runtime_manifest(
+            str(folder), checksum, manifest_signature, sources_signature, signature,
+            consumer_runtime._load_runtime_for_worker,
+        )
     runtime_delivery(runtime, validated)
     return runtime
 

@@ -20,7 +20,9 @@ class Management:
         self.notifications=Notifications(service.data_dir, shared_home=lambda: self.settings.shared_home)
         service.state["notificationSettings"]=self.notifications.public()
         from .provider_catalog import CATALOG_REFRESH_INTERVAL_SECONDS, ProviderCatalog
-        self.provider_catalog=ProviderCatalog(service.data_dir / "cache" / "provider-catalogs.json", ttl=CATALOG_REFRESH_INTERVAL_SECONDS)
+        self.provider_catalog=ProviderCatalog(service.data_dir / "cache" / "provider-catalogs.json",
+                                              ttl=CATALOG_REFRESH_INTERVAL_SECONDS,
+                                              on_background_update=self._on_background_catalog_update)
         self.catalog_refresh_interval=CATALOG_REFRESH_INTERVAL_SECONDS
         self.catalog_limit=asyncio.Semaphore(3)
         self.catalog_rosters={}
@@ -269,13 +271,34 @@ class Management:
             except Exception:
                 pass
 
+    def _on_background_catalog_update(self, key):
+        """Publish a refreshed catalog entry when a background catalog load finishes."""
+        if not (isinstance(key, tuple) and len(key) == 2 and key[0] == 'providers.models'):
+            return
+        catalog_key = key[1]
+        if catalog_key not in self.service.state.get('modelCatalogs', {}):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        async def _publish():
+            async with self.service.lock:
+                from .conversation_models import publish_catalogs
+                if catalog_key not in self.service.state.get('modelCatalogs', {}):
+                    return
+                if publish_catalogs(self, {catalog_key: self.provider_catalog.entry(key)}):
+                    self.service._publish_changes(globals={'modelCatalogs'})
+        self.background(_publish())
+
     async def start_catalogs(self, *, periodic=False, warm_defaults=False):
         """Startup publishes configured references, warms inventory, and schedules periodic checks."""
         self.seed_cached_catalogs()
-        await self.refresh_service_catalog(silent=True)
         await self._warm_selected_session_catalog()
+        tasks = [self.refresh_service_catalog(silent=True)]
         if warm_defaults:
-            await self.warm_draft_defaults()
+            tasks.append(self.warm_draft_defaults())
+        await asyncio.gather(*tasks)
         if periodic and self.catalog_refresh_interval > 0:
             if self.catalog_periodic_task is None or self.catalog_periodic_task.done():
                 self.catalog_periodic_task = asyncio.create_task(self._periodic_catalog_refresh())
@@ -412,16 +435,21 @@ class Management:
                 self.service._publish_changes(globals={'setup', 'modelCatalogs'})
         if not pending:
             return
+        from .setup import AWAIT_CATALOG_REFRESH, HEAVY_LIST_MODELS_MODULES
+        pending.sort(key=lambda item: 1 if item[0].get('module') in HEAVY_LIST_MODELS_MODULES else 0)
         await asyncio.sleep(0)
         changed_configuration = False
         async def load(row, revision, quiet):
             nonlocal changed_configuration
             args = {'id': row['id'], 'workspace': workspace, 'refresh': refresh, **({'silent': True} if quiet else {})}
             async with self.catalog_limit:
+                token = AWAIT_CATALOG_REFRESH.set(True)
                 try:
                     await manager.perform('providers.models', args)
                 except Exception:
                     pass  # The shared cache retains the safe failure and prior list.
+                finally:
+                    AWAIT_CATALOG_REFRESH.reset(token)
             try:
                 current_key = manager.catalog_key(args, workspace)
             except (ValueError, KeyError):
