@@ -702,6 +702,11 @@ def _remote_address(app, origin) -> bool:
     return parsed.scheme == "https" and not loopback_host(parsed.hostname)
 
 
+def _has_remote_address(app) -> bool:
+    """Whether this host has any configured HTTPS address for another device."""
+    return any(_remote_address(app, origin) for origin in app["server_config"].get("public_origins", ()))
+
+
 def remote_origin(request) -> str | None:
     """Require HTTPS and the explicit exact Origin of one configured remote address.
 
@@ -821,15 +826,16 @@ async def redeem(request):
     session = None if target is None else sign_in(request.app)
     if session is None:
         return web.Response(text=next_step(request), status=403)
-    from .deployment import load_server_config
-    try:
-        config = load_server_config(request.app["service"].data_dir)
-        saved = request.app.get("browser_key")
-        if (saved is not None and saved.state(request.app) == "none"
-                and not config.get("sign_in_setup_dismissed")):
-            target = PASSWORD_PATH + "?first=1"
-    except Exception:
-        pass  # Setup is optional. An unreadable setting must not spend the ticket without a cookie.
+    if _has_remote_address(request.app):
+        from .deployment import load_server_config
+        try:
+            config = load_server_config(request.app["service"].data_dir)
+            saved = request.app.get("browser_key")
+            if (saved is not None and saved.state(request.app) == "none"
+                    and not config.get("sign_in_setup_dismissed")):
+                target = PASSWORD_PATH + "?first=1"
+        except Exception:
+            pass  # Setup is optional. An unreadable setting must not spend the ticket without a cookie.
     response = web.HTTPSeeOther(target, headers={"Cache-Control": "no-store"})
     existing = request.cookies.get(SESSION_COOKIE)
     # Windows of one browser share a cookie. Another local opening keeps that
@@ -925,6 +931,10 @@ _WITHOUT_PASSWORD_TEMPLATE = (
     'On the PC that runs Amplifier, open __SETTINGS_PATH__ to set a username and password. '
     'Or open a new terminal window there and run: amplifier browsers password.</p>\n'
 )
+_LOCAL_ONLY_WITHOUT_PASSWORD = (
+    '<p id="password-help">No Amplifier password is set. '
+    'You do not need a password on this PC; open Amplifier using the step above.</p>\n'
+)
 
 
 def __getattr__(name: str):
@@ -990,8 +1000,14 @@ def remote_login_page(request):
         error = "That username or password did not work. Check both and try again."
     else:
         error = ""
-    forms = _WITH_PASSWORD if with_password else {
-        "none": _WITHOUT_PASSWORD_TEMPLATE, "unknown": _NOT_READ, "off": _NO_SIGN_IN}[state]
+    is_local = not _other_address(request)
+    local_only = is_local and not _has_remote_address(request.app)
+    if with_password:
+        forms = _WITH_PASSWORD
+    elif state == "none" and local_only:
+        forms = _LOCAL_ONLY_WITHOUT_PASSWORD
+    else:
+        forms = {"none": _WITHOUT_PASSWORD_TEMPLATE, "unknown": _NOT_READ, "off": _NO_SIGN_IN}[state]
     forms = forms.replace('__SETTINGS_PATH__', html.escape(resolve_breadcrumb('sign-in-password')))
     if with_password:
         try:
@@ -1005,7 +1021,7 @@ def remote_login_page(request):
     # current next step separately. No client bundle is changed here.
     launcher = ""
     script = ""
-    if not _other_address(request):
+    if is_local:
         script = '<script src="/browser-entry.js" defer></script>'
         step = next_step(request)
         if step == ON_THE_PC:
@@ -1015,7 +1031,8 @@ def remote_login_page(request):
                     f'<form id="browser-entry" method="post" action="{REDEEM_PATH}" hidden>'
                     '<input type="hidden" name="csrf" value="__CSRF__">'
                     '<input type="hidden" name="ticket" value=""></form>')
-    page = (_REMOTE_PAGE.replace("</head>", script + "</head>").replace("__FORMS__", forms + launcher)
+    body = (launcher + forms) if (is_local and not with_password and state == "none") else (forms + launcher)
+    page = (_REMOTE_PAGE.replace("</head>", script + "</head>").replace("__FORMS__", body)
             .replace("__ERROR__", error).replace("__CSRF__", csrf))
     page = request.app['service'].instance_branding.document(page, login=True)
     response = web.Response(text=page,
