@@ -14,7 +14,8 @@ def _released(home, session, locations):
     seen, records, owners = set(), {}, []
     with ExitStack() as held:
         def acquire(row, parent=None, reference=None):
-            identity = row.get('runtimeSessionId') or row.get('nativeIdentity') or row['id']
+            from .conversation_participants import native_execution_id
+            identity = native_execution_id(row) or row['id']
             if identity in seen:
                 raise ValueError('Saved child ownership contains a cycle; the pause was kept.')
             seen.add(identity)
@@ -121,6 +122,10 @@ def repair_paused(home, identity):
             original = copy.deepcopy(saved(session))
             if not restore_suspension(session, home):
                 raise ValueError('The saved pause does not match this conversation; nothing was changed.')
+            from .conversation_participants import is_mixed_conversation, mixed_room_status
+            if is_mixed_conversation(session):
+                # Repair runs strictly on a stopped host (no live external turns/dispatch).
+                session['status'] = mixed_room_status(session, external_active=False, external_pending=False)
             changed = saved(session) != original
             count = sum(before != (row.get('status') if isinstance(row, dict) else None)
                         for before, row in zip(before_workers, session.get('workers', [])))

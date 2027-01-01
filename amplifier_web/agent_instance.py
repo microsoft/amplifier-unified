@@ -298,13 +298,13 @@ class InstanceProfile:
 
     @staticmethod
     def _continuation_summary(session):
-        from .execution import _native_status
+        from .conversation_participants import native_participant_status
         rev = session.get('interruptionRevision', 0)
         if type(rev) is not int or rev < 0:
             rev = 0
         active = session.get('collaborationGeneration') or {}
         active_gen_id = active.get('id') if isinstance(active, dict) and not active.get('terminal') else None
-        native_status = _native_status(session)
+        native_status = native_participant_status(session)
         marker = session.get('executionSuspension')
         valid_marker = None
         if (isinstance(marker, dict)
@@ -402,12 +402,11 @@ class InstanceProfile:
             result = await self.owner.service.dispatch('task.get', {'sessionId': identity},
                 origin='acp', caller_session_id=identity, include_state=False)
             session, _ = self.bound(identity, binding)
-            from .conversation_participants import native_execution_id
-            from .execution_owner import _native_status
+            from .conversation_participants import native_execution_id, native_participant_status
             from .message_delivery import execution_boundary
             return {'agentId': self.selected['id'], 'source': copy.deepcopy(binding['source']),
                     'executionSessionId': native_execution_id(session) or session['id'],
-                    'work': result['result'], 'executionStatus': _native_status(self.owner.service, session),
+                    'work': result['result'], 'executionStatus': native_participant_status(session),
                     'continuation': self._continuation_summary(session),
                     'expectedExecution': execution_boundary(session)}
         if operation in {'pauseExecution', 'resumeExecution', 'continuationReceipt'}:

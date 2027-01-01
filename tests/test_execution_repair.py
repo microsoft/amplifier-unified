@@ -276,3 +276,88 @@ cli.main()
     assert json.loads(result.stdout)['workersReconciled'] == 2
     assert [row['status'] for row in next(row for row in load(paused)['sessions']
             if row['id'] == 'native')['workers']] == ['paused', 'paused']
+
+
+def test_repair_paused_supports_mixed_room_with_participant_only_execution_id(paused):
+    from amplifier_web.conversation_participants import make_external_participant, make_native_participant
+    from amplifier_web.history_directory import HistoryDirectory
+
+    exec_id = 'mixed-exec-only'
+    record = execution_suspension.read(paused.home, 'native')
+    mixed_record = {**record, 'sessionId': exec_id, 'envelope': {**record['envelope'], 'session_id': exec_id}}
+    execution_suspension.save(paused.home, exec_id, mixed_record, lambda: None)
+
+    state = load(paused)
+    base = next(row for row in state['sessions'] if row['id'] == 'native')
+    mixed = {
+        **copy.deepcopy(base),
+        'id': 'mixed-chat',
+        'status': 'working',
+        'participants': [
+            make_native_participant(execution_session_id=exec_id, status='working'),
+            make_external_participant('soren', 'Soren', status='idle', shared=True),
+        ],
+        'externalAgent': {
+            'label': 'Amplifier, Soren',
+            'status': 'idle',
+            'participation': 'shared',
+            'participants': [{'id': 'soren', 'label': 'Soren', 'status': 'idle'}],
+            'capabilities': {'text': True, 'stop': True, 'nativeControls': True},
+        },
+    }
+    state['sessions'].append(mixed)
+    with sqlite3.connect(paused.home / 'app.sqlite3') as db:
+        result = session_projection.persist(paused.home, state, {}, db=db, pending_execution={})
+        refs = {row['id']: row for row in result['sessions']}
+        state_records.save(db, state, refs, {'mixed-chat'})
+        HistoryDirectory(None, db=db, snapshot=True).sync([mixed], state)
+        db.commit()
+
+    # A live ownership lease held on the participant-only executionSessionId MUST refuse repair
+    # without modifying the saved projection; releasing that lease allows repair to succeed.
+    from amplifier_foundation.session import SessionBusyError, SharedSessionStore
+    live_store = SharedSessionStore.from_identity(
+        {'version': 1, 'workspace': str(paused.locations['workspace']), 'sessionId': exec_id},
+        root=paused.locations['ownership'],
+    )
+    live_lease = live_store.acquire(app='live-owner-probe')
+    try:
+        with pytest.raises(SessionBusyError):
+            execution_repair.repair_paused(paused.home, 'mixed-chat')
+        still_unrepaired = next(row for row in load(paused)['sessions'] if row['id'] == 'mixed-chat')
+        assert still_unrepaired['status'] == 'working'
+        assert [row['status'] for row in still_unrepaired['workers']] == ['running', 'running']
+    finally:
+        live_lease.release()
+
+    repaired = execution_repair.repair_paused(paused.home, 'mixed-chat')
+    assert repaired['ok'] is True and repaired['changed'] is True and repaired['workersReconciled'] == 2
+    saved_mixed = next(row for row in load(paused)['sessions'] if row['id'] == 'mixed-chat')
+    assert saved_mixed['status'] == 'paused'
+    assert saved_mixed['participants'][0]['status'] == 'paused'
+    assert [row['status'] for row in saved_mixed['workers']] == ['paused', 'paused']
+
+    # Consumer adoption's reduced _snapshot() rows must also preserve the participant-only
+    # native execution ID so _retained_store() refuses a live lease on exec_id.
+    execution_repair.repair_paused(paused.home, 'native')
+    (paused.home / 'config').mkdir(parents=True, exist_ok=True)
+    (paused.home / 'config' / 'server.yaml').write_text('host: 127.0.0.1\n', encoding='utf-8')
+    with sqlite3.connect(paused.home / 'app.sqlite3') as db:
+        db.execute("DELETE FROM state_records WHERE kind='global' AND id='updates'")
+        db.commit()
+    from amplifier_web import consumer_adoption
+    snapshot = consumer_adoption._snapshot(paused.home, locations=paused.locations)
+    snap_mixed = next(row for row in snapshot['sessions'] if row['id'] == 'mixed-chat')
+    assert snap_mixed['nativeExecutionId'] == exec_id
+    live_lease = live_store.acquire(app='live-owner-adoption-probe')
+    try:
+        with pytest.raises(SessionBusyError):
+            consumer_adoption._retained_store(snap_mixed, paused.locations).acquire(
+                app='amplifier-unified-setup'
+            )
+    finally:
+        live_lease.release()
+    adoption_lease = consumer_adoption._retained_store(snap_mixed, paused.locations).acquire(
+        app='amplifier-unified-setup'
+    )
+    adoption_lease.release()

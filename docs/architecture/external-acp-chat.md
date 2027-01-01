@@ -68,7 +68,15 @@ first message. The draft stays private and creates no conversation or connection
 until submission. The same `session.create` action accepts an explicit existing
 `workspace` and `externalAgentId`, or a unique `externalAgentIds` list for a group;
 it does not allocate a managed or new folder for an external chat. The two
-selection forms cannot be combined. **Add agent** includes another configured
+selection forms cannot be combined. Setting `includeLocalAgent: true` alongside
+`externalAgentId` or `externalAgentIds` creates a **mixed room** pairing local
+native Amplifier (`participants[]` entry `id: "local"`, with a decoupled
+`runtimeSessionId` and optional explicit `executionSessionId`) with one or more
+external ACP peers in one conversation. Mixed rooms support targeted (`recipientAgentId`: `"local"` or an external
+participant ID) and broadcast routing, bounded `<peer_messages_json>` peer deltas
+for local Amplifier, native pause/resume alongside concurrent external turns,
+and optional `conversation.stop(..., participantId="local")` for local-only
+cancellation without interrupting concurrent external peers. **Add agent** includes another configured
 participant before creation. Selecting several agents creates a shared room;
 messages are posted to the conversation without choosing a recipient. Selecting
 one agent retains the existing direct chat experience. Earlier saved directed

@@ -12,18 +12,15 @@ import json
 import uuid
 from pathlib import Path
 
-from .conversation_participants import LOCAL_PARTICIPANT_ID, is_mixed_conversation
+from .conversation_participants import (
+    LOCAL_PARTICIPANT_ID,
+    is_mixed_conversation,
+    native_participant_status,
+)
 from .participant_capabilities import capabilities_for
 from .runtime_event_batches import EventSink, MAX_EVENTS
 from .runtime_protocol import MAX_MESSAGE_BYTES
 from .errors import AppError
-
-
-def _native_status(service, session):
-    fn = getattr(service, "_native_status", None)
-    if callable(fn):
-        return fn(session)
-    return session.get("status", "idle")
 
 
 class Projection:
@@ -423,7 +420,7 @@ class ExecutionOwner:
         elif kind == "runtime.error":
             current = self.service._session(identity, hydrate=False)
             if (row["stop"] is not None and not row["stopped"].done()
-                    and _native_status(self.service, current) == "error"
+                    and native_participant_status(current) == "error"
                     and (current.get("lastInterruption") or {}).get("commandId") == row["stop"]):
                 # A rejected/stale event must not settle this wait. Completion
                 # still wins in the canonical waiter before this result is used.
@@ -432,7 +429,7 @@ class ExecutionOwner:
         elif kind == "runtime.status" and payload.get("status") == "stopped":
             current = self.service._session(identity, hydrate=False)
             if (row["stop"] is not None and not row["stopped"].done()
-                    and _native_status(self.service, current) == "stopped"):
+                    and native_participant_status(current) == "stopped"):
                 if (current.get("lastInterruption") or {}).get("commandId") == row["stop"]:
                     row["stopped"].set_result(None)
                 else:

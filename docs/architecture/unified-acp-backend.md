@@ -355,9 +355,21 @@ For negotiated `session/new` and exact `session/resume`, that metadata contains
 Use the conversation owner's configured public origin for `sourceId` where
 available and retain the exact pair. Local UUID-qualified room references are
 correlation only; they cannot distinguish copies/imports on different hosts.
-The response repeats the binding and current `expectedInterruptionRevision`.
+`session/new` also accepts optional `_meta["com.microsoft.amplifier.session"]`
+with boolean `agentCreated` and/or a fresh canonical lowercase UUID
+`executionSessionId` (decoupling the native Foundation execution session ID from
+the public conversation ID); `session/resume` rejects
+`_meta["com.microsoft.amplifier.session"]`.
+The response repeats the binding, `executionSessionId`, and current
+`expectedInterruptionRevision`.
 The existing host creation receipt recovers the same root after a lost reply;
 no private child is promoted into a public instance.
+Attachment (`session/resume`) is capability-gated on native-runtime
+conversations so external-only chats are refused before ephemeral MCP binding.
+On a mixed room (local native Amplifier plus external ACP peers), ACP
+`session/prompt` targets `recipientAgentId="local"` and ACP `session/cancel`
+dispatches `conversation.stop(..., participantId="local")` so concurrent
+external turns and room-wide `interruptionRevision` remain untouched.
 
 Prompt metadata adds `input` with immutable original `id`, integer `revision`,
 `actor`, `audience` (string array) and `replyTo`, plus the observed
@@ -385,9 +397,22 @@ The optional `_amplifier/instance` request contains exact `sessionId`, `binding`
   a current task whose native creation generation proves that original input.
   `work:null` does not prove no historical or later-amended work exists.
 - `read`: returns the source execution's existing bounded `task.get` result,
-  native status and `expectedExecution` (latest saved input ID and Stop
-  revision). This conservative fence includes unsettled delivery, not proof of
-  native incorporation. Task detail/history references retain their existing owners.
+  `executionSessionId`, native `executionStatus`, `continuation` (live
+  `supported`, stale-filtered `state`/`epoch`, active or between-turn
+  `generationId`, and `interruptionRevision`), and `expectedExecution` (latest
+  saved input ID and Stop revision). This conservative fence includes unsettled
+  delivery, not proof of native incorporation. Task detail/history references
+  retain their existing owners.
+- `pauseExecution` / `resumeExecution` / `continuationReceipt` (advertised under
+  `continuationControls`): expose durable native execution checkpointing over
+  the existing `conversation.pause` and `conversation.resume` owners using
+  deterministic `continuation`-namespaced command IDs. `pauseExecution` requires
+  `commandId`, `generationId`, and `interruptionRevision`; `resumeExecution`
+  requires `commandId`, `epoch`, and `interruptionRevision` and respects update
+  idle-wait holds (`origin="acp"`). `continuationReceipt` requires `commandId`
+  and passively observes retained pause/resume receipts without replaying work.
+  All three recheck the server-held source binding and authority under lock,
+  including on duplicate command retries.
 - `update` / `pause`: additionally require stable `commandId`, exact `taskId`,
   `expectedRevision`, and `changes`. Update supports the existing objective,
   correction, constraints and turn-limit fields. Native task CAS and persistence
