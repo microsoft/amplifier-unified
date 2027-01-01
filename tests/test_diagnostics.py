@@ -639,3 +639,237 @@ async def test_diagnostics_read_handles_missing_and_corrupt_event_capture_preser
     for key in ('capture-missing', 'capture-corrupt'):
         assert by_id[key] == {'unavailable': True, 'reason': 'capture_unavailable'}
         assert 'pruned-events.jsonl' not in json.dumps(by_id[key])
+
+
+async def test_diagnostics_idle_loop_reuses_summary_and_handles_all_invalidations(service, monkeypatch):
+    from amplifier_web import diagnostics as diag_mod
+    collector = service.diagnostics
+    monkeypatch.delenv('TEST_DIAG_CACHE_KEY', raising=False)
+
+    # First idle flush + cached publish populates the summary cache once.
+    calls = 0
+    original_summary = collector._summary
+    def counting_summary():
+        nonlocal calls
+        calls += 1
+        return original_summary()
+    monkeypatch.setattr(collector, '_summary', counting_summary)
+
+    await collector.flush()
+    assert collector._persist([], collector.config) is False
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 1
+
+    # Repeated idle flushes + background loop publishes must not reopen SQLite for _summary().
+    for _ in range(3):
+        await collector.flush(run_retention=False)
+        await collector.publish(background=True, _use_cache=True)
+    assert calls == 1
+
+    # Recording + flushing a new event marks summary dirty and refreshes once,
+    # even while Diagnostics panel is closed; subsequent idle ticks stay cached.
+    collector.record('updates', {'event': 'update:idle-test', 'data': {'phase': 'probe'}})
+    await collector.flush(run_retention=False)
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 2
+    assert service.state['diagnostics']['local']['records'] == 0  # panel still closed
+    await collector.flush(run_retention=False)
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == 2
+
+    # Opening Diagnostics publishes the already-cached updated record count without another DB read,
+    # and state['diagnostics'] must not alias the cached summary object.
+    record = service.clients.attach('diag-cache-client')
+    record['view'].update(panel='settings', settingsExpanded=['diagnostics'])
+    with service.clients.bind('diag-cache-client'):
+        queue = service.subscribe()
+    try:
+        await collector.publish(background=True, _use_cache=True)
+        assert calls == 2
+        assert service.state['diagnostics']['local']['records'] == 1
+        assert service.state['diagnostics']['local'] is not collector._cached_summary['local']
+    finally:
+        service.unsubscribe(queue)
+
+    # Delivery receipt updates invalidate the cached summary.
+    await configure(service, destination(enabled=True, apiKeyEnv='TEST_DIAG_CACHE_KEY'))
+    collector.record('updates', {'event': 'update:receipt-test', 'data': {'phase': 'probe'}})
+    await collector.flush()
+    await collector.publish(background=True, _use_cache=True)
+    before_receipt = calls
+    with collector._db() as db:
+        pending_row = dict(db.execute("SELECT * FROM deliveries WHERE status='pending' LIMIT 1").fetchone())
+    collector._receipt(pending_row, error={'type': 'connection_error'}, receipt=None)
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == before_receipt + 1
+
+    # Storage failure and subsequent recovery both invalidate the cached summary.
+    before_err = calls
+    collector._storage_failed()
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == before_err + 1
+    assert service.state['diagnostics']['local']['storageError'] is True
+    collector.storage_ready = True
+    await collector.flush()
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == before_err + 2
+    assert service.state['diagnostics']['local']['storageError'] is False
+
+    # Dropped-counter changes, static credential env changes, and 60s periodic TTL all invalidate.
+    before_drop = calls
+    collector.dropped += 1
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == before_drop + 1
+
+    before_env = calls
+    monkeypatch.setenv('TEST_DIAG_CACHE_KEY', 'present-secret')
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == before_env + 1
+    assert service.state['diagnostics']['destinations'][0]['credentialAvailable'] is True
+
+    before_ttl = calls
+    collector._cached_summary_at -= diag_mod.IDLE_MAINTENANCE_INTERVAL + 1.0
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == before_ttl + 1
+
+    # Double-cancelled flush still marks summary dirty once the worker thread commits.
+    started = threading.Event()
+    release = threading.Event()
+    committed = threading.Event()
+    original_persist = collector._persist
+    def blocking_persist(items, cfg, *, run_retention=True):
+        started.set()
+        assert release.wait(5)
+        try:
+            return original_persist(items, cfg, run_retention=run_retention)
+        finally:
+            committed.set()
+    monkeypatch.setattr(collector, '_persist', blocking_persist)
+    collector.record('updates', {'event': 'update:double-cancel', 'data': {'phase': 'probe'}})
+    flush_task = asyncio.create_task(collector.flush())
+    assert await asyncio.to_thread(started.wait, 5)
+    flush_task.cancel()
+    await asyncio.sleep(0)
+    flush_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await flush_task
+    before_cancel_commit = calls
+    release.set()
+    assert await asyncio.to_thread(committed.wait, 5)
+    monkeypatch.setattr(collector, '_persist', original_persist)
+    await collector.publish(background=True, _use_cache=True)
+    assert calls == before_cancel_commit + 1
+
+    # Direct publish() without _use_cache always reads fresh.
+    before_direct = calls
+    await collector.publish()
+    assert calls == before_direct + 1
+
+
+async def test_managed_deletion_invalidates_cached_diagnostics_summary_when_app_stream_off_or_disabled(service):
+    from amplifier_web import managed_deletion
+    await service.dispatch('session.create', {})
+    session = service._session()
+    sid = session['id']
+    collector = service.diagnostics
+    # Exclude 'app' stream so session:deleteCleanupCompleted is not captured;
+    # keep 'sessions' + destination enabled so failed delivery counts stay live.
+    await configure(service, destination(enabled=True, streams=['sessions']), streams=['sessions'])
+    collector.record('sessions', {'event': 'session:started', 'data': {'sessionId': sid}},
+                     session_id=sid, workspace=session['workspace'])
+    await collector.flush()
+    with collector._db() as db:
+        db.execute("UPDATE deliveries SET status='failed', error=? WHERE status='pending'",
+                   (json.dumps({'type': 'connection_error'}),))
+
+    record = service.clients.attach('diag-del-client')
+    record['view'].update(panel='settings', settingsExpanded=['diagnostics'])
+    with service.clients.bind('diag-del-client'):
+        queue = service.subscribe()
+    try:
+        await collector.publish(background=True, _use_cache=True)
+        assert service.state['diagnostics']['local']['records'] >= 1
+        assert service.state['diagnostics']['destinations'][0]['counts'].get('failed', 0) >= 1
+
+        await service.dispatch('session.delete', {'id': sid})
+        await managed_deletion.wait_pending_purges(service, timeout=10.0)
+
+        # Next idle background loop tick must observe the invalidated summary and publish 0.
+        await collector.flush(run_retention=False)
+        await collector.publish(background=True, _use_cache=True)
+        assert service.state['diagnostics']['local']['records'] == 0
+        assert service.state['diagnostics']['destinations'][0]['counts'] == {}
+        assert service.state['diagnostics']['destinations'][0]['error'] is None
+
+        # Also verify capture disabled completely: record created before disable is cleared on delete.
+        await service.dispatch('session.create', {})
+        sid2 = service._session()['id']
+        collector.record('sessions', {'event': 'session:started', 'data': {'sessionId': sid2}},
+                         session_id=sid2, workspace=service._session()['workspace'])
+        await collector.flush()
+        await configure(service, enabled=False)
+        await collector.publish(background=True, _use_cache=True)
+        assert service.state['diagnostics']['local']['records'] >= 1
+
+        await service.dispatch('session.delete', {'id': sid2})
+        await managed_deletion.wait_pending_purges(service, timeout=10.0)
+        await collector.flush(run_retention=False)
+        await collector.publish(background=True, _use_cache=True)
+        assert service.state['diagnostics']['local']['records'] == 0
+    finally:
+        service.unsubscribe(queue)
+
+
+async def test_retention_atomic_excess_trim_and_idle_loop_skip(service):
+    import time
+    from contextlib import contextmanager
+    collector = service.diagnostics
+    now = time.time()
+    cutoff = now - 30 * 86400
+    rows = [(seq * 3, f'rec-{seq}', now - (50 - seq)) for seq in range(1, 21)]
+    # Mix an age-expired row with the highest seq to confirm union semantics match exactly.
+    rows.append((999, 'newest-seq-but-expired', cutoff - 10))
+    with collector._db() as db:
+        db.executemany(
+            'INSERT INTO records(seq,id,at,data) VALUES(?,?,?,?)',
+            [(seq, identity, at, '{}') for seq, identity, at in rows],
+        )
+    cfg = {**copy.deepcopy(DEFAULT), 'retentionDays': 30, 'maxRecords': 5}
+    assert collector._persist([], cfg) is True
+    with collector._db() as db:
+        remaining = [r[0] for r in db.execute('SELECT id FROM records ORDER BY seq ASC')]
+    # 21 rows total, maxRecords=5 -> excess=16 (rec-1..rec-16) UNION newest-seq-but-expired
+    # leaves rec-17..rec-20 (identical to WHERE at<cutoff OR seq<=s_16).
+    assert remaining == ['rec-17', 'rec-18', 'rec-19', 'rec-20']
+
+    # Idle loop flush (run_retention=False) with unchanged retention config skips the records scan.
+    traced = []
+    original_db = collector._db
+    @contextmanager
+    def tracing_db():
+        with original_db() as db:
+            db.set_trace_callback(traced.append)
+            try:
+                yield db
+            finally:
+                db.set_trace_callback(None)
+    collector._db = tracing_db
+    try:
+        assert collector._persist([], cfg, run_retention=False) is False
+        assert not any('FROM records' in sql for sql in traced)
+        traced.clear()
+        # Explicit retention run uses atomic ascending excess trim, never descending OFFSET.
+        assert collector._persist([], cfg, run_retention=True) is False
+        retention_sql = [sql for sql in traced if 'FROM records' in sql and 'ORDER BY seq ASC' in sql]
+        assert len(retention_sql) == 1
+        assert not any('ORDER BY seq DESC' in sql and 'OFFSET' in sql for sql in traced)
+    finally:
+        collector._db = original_db
+    # Guard the actual production SQLite query plan (especially SQLite 3.53+,
+    # where UNION degraded to scanning sqlite_autoindex_records_1).
+    with collector._db() as db:
+        plan_lines = [
+            row[3] for row in db.execute('EXPLAIN QUERY PLAN ' + retention_sql[0]).fetchall()
+        ]
+    assert any('record_at' in line for line in plan_lines)
+    assert not any('sqlite_autoindex_records_1' in line for line in plan_lines)
