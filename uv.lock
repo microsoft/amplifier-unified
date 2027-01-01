@@ -655,7 +655,7 @@ provides-extras = ["tui", "decisions-openai", "decisions-azure", "decisions-jev"
 artifacts = [
     { name = "openpyxl", specifier = ">=3.1,<4" },
     { name = "pillow", specifier = ">=13,<14" },
-    { name = "pypdf", specifier = ">=6,<8" },
+    { name = "pypdf", specifier = ">=7.2.0,<8" },
     { name = "python-docx", specifier = ">=1.1,<2" },
     { name = "python-pptx", specifier = ">=1,<2" },
     { name = "reportlab", specifier = ">=4,<5" },

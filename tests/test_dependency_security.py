@@ -23,6 +23,7 @@ from amplifier_web import runtime_environment as environments
 
 ROOT = Path(__file__).resolve().parents[1]
 FLOORS = {"pillow": ("12.3.0", "13.0.0", "14"), "filelock": ("4.2.1", "4.3.3", "5")}
+ARTIFACT_FLOORS = {"pypdf": ("6.21.4", "7.1.1", "7.2.0", "8")}
 
 
 def requirements(values):
@@ -33,6 +34,7 @@ def test_host_worker_and_retained_locks_exclude_vulnerable_versions():
     host = tomllib.loads((ROOT / "pyproject.toml").read_text())
     worker = tomllib.loads(environments.manifest_path().read_text())
     host_requirements = requirements(host["project"]["dependencies"])
+    host_artifacts = requirements(host["dependency-groups"]["artifacts"])
     worker_requirements = requirements(worker["project"]["dependencies"])
     # Host extras inherit the mandatory Pillow requirement. Direct requirements
     # in an extra or the artifact group further constrain the same installation.
@@ -54,6 +56,17 @@ def test_host_worker_and_retained_locks_exclude_vulnerable_versions():
             locked = next(row for row in tomllib.loads(path.read_text())["package"] if row["name"] == name)
             assert Version(locked["version"]) >= Version(fixed)
             assert locked["version"] in host_requirements[name].specifier
+    for name, (old, prior, fixed, next_major) in ARTIFACT_FLOORS.items():
+        for selected in (host_artifacts, worker_requirements):
+            spec = selected[name].specifier
+            assert old not in spec
+            assert prior not in spec
+            assert fixed in spec
+            assert next_major not in spec
+        locked = next(row for row in tomllib.loads((ROOT / "uv.lock").read_text())["package"] if row["name"] == name)
+        assert Version(locked["version"]) >= Version(fixed)
+        assert locked["version"] in host_artifacts[name].specifier
+        assert locked["version"] in worker_requirements[name].specifier
 
 
 ARTIFACT_SMOKE = r'''
