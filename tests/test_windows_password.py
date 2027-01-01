@@ -123,6 +123,59 @@ def test_first_use_save_and_not_now_are_owner_only_and_remembered(host):
     assert signed_in(open_ticket(host, local_ticket(host)))
 
 
+@pytest.mark.parametrize('origins', [[], [LOCAL], ['https://localhost:8941'], ['https://[::1]:8941'],
+                                     ['http://plain.example:8941', LOCAL]])
+def test_loopback_only_install_signs_in_without_password_trap(host, origins):
+    import json
+    from test_browser_code import BEARER, issue_body
+    root = host['service'].data_dir
+    host['server_config'] = {**host['server_config'], 'public_origins': origins}
+    entry.save_sign_in_settings(root, dismissed=False)
+    # First launcher redemption goes straight to "/" (or requested next) instead of /connect/sign-in?first=1.
+    result = open_ticket(host, local_ticket(host))
+    assert signed_in(result)
+    assert not auth.session_is_remote(result.cookies[auth.SESSION_COOKIE].value)
+    assert deployment.load_server_config(root)['sign_in_setup_dismissed'] is False
+    # Custom next destination is also preserved without a first-run password hijack.
+    issued = call(host, entry.ISSUE_PATH, headers=BEARER, body=issue_body(host, next='/?chat=loopback'))
+    assert issued.status == 200
+    custom = open_ticket(host, json.loads(issued.body)['ticket'])
+    assert custom.status == 303 and custom.headers['Location'] == '/?chat=loopback'
+    assert auth.SESSION_COOKIE in custom.cookies
+    # Direct local /login with no password leads with the launcher step and avoids circular password instructions.
+    for address in (LOCAL, 'https://localhost:8941', 'https://[::1]:8941'):
+        page = call(host, '/login', method='GET', at=address, origin=None)
+        assert page.status == 200
+        text = page.text
+        assert 'type="password"' not in text and 'autocomplete="username"' not in text
+        assert 'src="/browser-entry.js"' in text and 'name="ticket"' in text
+        assert 'This opens Amplifier without typing a password.' in text
+        assert entry._LOCAL_ONLY_WITHOUT_PASSWORD in text
+        assert 'amplifier browsers password' not in text and 'Sign-in from other devices' not in text
+        assert text.index('This opens Amplifier without typing a password.') < text.index('id="password-help"')
+    # Unreadable or unavailable password state still reports its real state, never "No Amplifier password is set."
+    host['browser_key'] = None
+    off_page = call(host, '/login', method='GET', at=LOCAL, origin=None).text
+    assert entry._NO_SIGN_IN in off_page and entry._LOCAL_ONLY_WITHOUT_PASSWORD not in off_page
+    # Explicitly setting a password on a loopback-only install still works at the local address.
+    host['browser_key'] = entry.SavedKey()
+    entry.set_password(root, PASSWORD)
+    with_pw = call(host, '/login', method='GET', at=LOCAL, origin=None).text
+    assert 'autocomplete="username"' in with_pw and 'autocomplete="current-password"' in with_pw
+    pw_result = with_key(host, PASSWORD, username=getpass.getuser(), at=LOCAL)
+    assert signed_in(pw_result)
+    assert auth.session_is_remote(pw_result.cookies[auth.SESSION_COOKIE].value)
+    # Adding a remote origin later restores the first-run remote password setup prompt when no password is set.
+    entry.remove_key(root)
+    host['server_config'] = {**host['server_config'], 'public_origins': [LOCAL, REMOTE]}
+    remote_first = open_ticket(host, local_ticket(host))
+    assert remote_first.status == 303 and remote_first.headers['Location'] == entry.PASSWORD_PATH + '?first=1'
+    local_with_remote = call(host, '/login', method='GET', at=LOCAL, origin=None).text
+    assert entry._WITHOUT_PASSWORD in local_with_remote
+    assert (local_with_remote.index('This opens Amplifier without typing a password.')
+            < local_with_remote.index('id="password-help"'))
+
+
 def test_existing_password_uses_windows_account_name_without_changing_record(host):
     root = host['service'].data_dir
     entry.set_password(root, PASSWORD)

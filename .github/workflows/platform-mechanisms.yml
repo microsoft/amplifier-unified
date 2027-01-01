@@ -458,7 +458,7 @@ jobs:
         run: |
           .\.native-test-venv\Scripts\python.exe -B -m pytest -q -ra -s -p no:cacheprovider tests/test_windows_password.py | Tee-Object -Variable report
           if ($LASTEXITCODE -ne 0) { throw 'Windows local password sign-in failed.' }
-          if (-not ($report -match '^16 passed') -or ($report -match 'skipped')) { throw 'All password sign-in cases, including native HTTPS, must run.' }
+          if (-not ($report -match '^21 passed') -or ($report -match 'skipped')) { throw 'All password sign-in cases, including native HTTPS, must run.' }
       # Which replaced roots count, and their removal: the real crypt32 calls
       # on a private throwaway store (no trust change, no Windows question).
       # A skipped native case would hide the answer; on this lane it fails.

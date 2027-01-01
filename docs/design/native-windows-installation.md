@@ -68,7 +68,10 @@ session stays marked remote even at a local address. Only the launcher session
 can change it on `/connect/sign-in`; the owner's CLI can also change it with
 `browsers password`. No Windows account password or Hello PIN is checked.
 
-With no password, the launcher sends the owner to that page first. Save sets
+With no password and a configured remote address in `public_origins`, the
+launcher sends the owner to that page first. Loopback-only installs open the
+requested destination directly without prompting for a password, and the local
+sign-in page leads with the launcher step when no password is set. Save sets
 the username and password. Not now saves `sign_in_setup_dismissed` in the same
 server settings. The page stays on Devices & apps. Existing passwords need no
 change and suppress this prompt. POSIX pages and PAM handlers are unchanged.

@@ -719,10 +719,12 @@ With a LAN address, run the command of step 3 of
 
 ### Sign in with a password
 
-Choose an Amplifier username and password on the PC. The first time the launcher
-opens a browser with no password set, Amplifier asks you to choose them.
-**Not now** saves that choice. You can still set them later on **Devices & apps**.
-This does not turn on access from other devices.
+Choose an Amplifier username and password on the PC. When remote access is
+configured and no password is set, the first time the launcher opens a browser,
+Amplifier asks you to choose them. Loopback-only installs open Amplifier
+directly without prompting. **Not now** saves that choice. You can still set
+them later on **Devices & apps**. This does not turn on access from other
+devices.
 
 You can also set or change them from a command on the PC. No running host is
 needed. Use the same data folder as the host.
