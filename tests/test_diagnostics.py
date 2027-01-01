@@ -855,8 +855,11 @@ async def test_retention_atomic_excess_trim_and_idle_loop_skip(service):
                 db.set_trace_callback(None)
     collector._db = tracing_db
     try:
+        # Force SQLite open while testing the in-DB idle retention skip itself.
+        with collector._summary_lock:
+            collector._db_identity = None
         assert collector._persist([], cfg, run_retention=False) is False
-        assert not any('FROM records' in sql for sql in traced)
+        assert traced and not any('FROM records' in sql for sql in traced)
         traced.clear()
         # Explicit retention run uses atomic ascending excess trim, never descending OFFSET.
         assert collector._persist([], cfg, run_retention=True) is False
@@ -876,7 +879,7 @@ async def test_retention_atomic_excess_trim_and_idle_loop_skip(service):
 
 
 async def test_idle_persist_skips_opening_sqlite_when_captures_unchanged_and_reopens_on_change(service, monkeypatch):
-    from contextlib import contextmanager
+    from contextlib import closing, contextmanager
     from datetime import datetime, timezone
     from amplifier_web.session_files import capture_dir
     await service.dispatch('session.create', {})
@@ -950,7 +953,55 @@ async def test_idle_persist_skips_opening_sqlite_when_captures_unchanged_and_reo
     await collector.flush(run_retention=True)
     assert opens == before_periodic + 1
 
-    # Deleting events.sqlite3 externally is detected on the very next idle flush via inode/existence check.
+    # Retention config or destination revision changes bypass the idle open-skip.
+    before_ret = opens
+    collector._persist([], {**collector.config, 'maxRecords': 500}, run_retention=False)
+    assert opens == before_ret + 1
+    before_rev = opens
+    collector._persist([], {**collector.config, 'destinations': [destination(enabled=True)]}, run_retention=False)
+    assert opens == before_rev + 1
+    # Restore original config and warm steady state again.
+    await collector.flush(run_retention=True)
+    await collector.flush(run_retention=False)
+    steady = opens
+    await collector.flush(run_retention=False)
+    assert opens == steady
+
+    # Replacing events.sqlite3 with a fresh empty DB while a session is temporarily
+    # omitted must clear stale cached capture offsets so restoring the session indexes it.
+    replacement = collector.path.with_name('replacement.sqlite3')
+    with closing(sqlite3.connect(replacement)) as fresh:
+        fresh.executescript('''
+            PRAGMA journal_mode=WAL;
+            CREATE TABLE records(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,at REAL,stream TEXT,session TEXT,workspace TEXT,event TEXT,data TEXT);
+            CREATE INDEX record_session ON records(session,seq);
+            CREATE INDEX record_at ON records(at);
+            CREATE TABLE deliveries(record_id TEXT,destination TEXT,revision TEXT,payload TEXT,status TEXT,attempts INTEGER DEFAULT 0,next_at REAL DEFAULT 0,error TEXT,updated REAL,PRIMARY KEY(record_id,destination));
+            CREATE INDEX delivery_ready ON deliveries(destination,status,next_at);
+            CREATE TABLE counters(name TEXT PRIMARY KEY,value INTEGER);
+            CREATE TABLE captures(path TEXT PRIMARY KEY,offset INTEGER,inode INTEGER);
+        ''')
+    replacement.replace(collector.path)
+    saved_sessions = list(service.state['sessions'])
+    service.state['sessions'] = []
+    await collector.flush(run_retention=False)
+    service.state['sessions'] = saved_sessions
+    await collector.flush(run_retention=False)
+    with original_db() as db:
+        assert db.execute('SELECT count(*) FROM captures').fetchone()[0] == 1
+        assert db.execute('SELECT count(*) FROM records').fetchone()[0] >= 1
+
+    # Re-warm steady state, then corrupt events.sqlite3 in-place (preserving inode).
+    await collector.flush(run_retention=False)
+    await collector.flush(run_retention=False)
+    with collector.path.open('r+b') as stream:
+        stream.write(b'not-a-valid-sqlite-database' * 16)
+    await collector.flush(run_retention=False)
+    assert collector.storage_error is True
+
+    # Deleting events.sqlite3 externally is also caught immediately on idle flush.
+    collector.storage_ready = True
+    collector.storage_error = False
     collector.path.unlink()
     await collector.flush(run_retention=False)
     assert collector.storage_error is True

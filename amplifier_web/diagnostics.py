@@ -198,9 +198,18 @@ class Diagnostics:
     def _file_identity(self):
         try:
             info=self.path.stat()
-            return (info.st_dev,info.st_ino) if stat.S_ISREG(info.st_mode) else None
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            base=(info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
         except OSError:
             return None
+        wal_path=self.path.with_name(self.path.name+'-wal')
+        try:
+            wal=wal_path.stat()
+            wal_stamp=(wal.st_dev,wal.st_ino,wal.st_size,wal.st_mtime_ns,wal.st_ctime_ns) if stat.S_ISREG(wal.st_mode) else None
+        except OSError:
+            wal_stamp=None
+        return (base,wal_stamp)
 
     def invalidate_summary(self):
         self.capture_metadata_cache.clear_indexed()
@@ -337,6 +346,8 @@ class Diagnostics:
             if captures_unchanged(scopes, metadata_cache=self.capture_metadata_cache):
                 return False
         before_identity=self._file_identity()
+        if db_identity is not None and before_identity!=db_identity:
+            self.capture_metadata_cache.clear_indexed()
         with self._db() as db:
             for identity,now,stream,session,workspace,event,data,routes in items:
                 from .session_files import append_event
@@ -401,8 +412,11 @@ class Diagnostics:
                     db.execute("UPDATE deliveries SET status='cancelled',payload='{}' WHERE destination=? AND revision=? AND status IN ('pending','failed')",tuple(row))
             changed=db.total_changes>0
         after_identity=self._file_identity()
+        concurrent_change=(not changed) and (before_identity is None or before_identity!=after_identity)
+        if concurrent_change:
+            self.capture_metadata_cache.clear_indexed()
         with self._summary_lock:
-            self._db_identity=after_identity if (before_identity is not None and before_identity==after_identity) else None
+            self._db_identity=None if concurrent_change else after_identity
             self._last_revisions=revisions
         if changed:
             self._mark_summary_dirty()
