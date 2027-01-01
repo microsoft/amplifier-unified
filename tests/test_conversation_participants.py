@@ -854,7 +854,6 @@ async def test_live_service_transports_and_mixed_and_explicit_external_guards(tm
 
 
 def test_native_participant_status_canonical_helper():
-    from amplifier_web.cold_display import ColdRecord
     from amplifier_web.conversation_participants import (
         make_external_participant,
         make_native_participant,

@@ -143,6 +143,7 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
                 or (updates.get("drain") or {}).get("phase") in {"waiting", "draining", "replacing", "releasing"}
                 or updates.get("phase") in {"checking", "staging", "installing", "restarting"}):
             raise ValueError("An existing update still owns this installation.")
+        from .conversation_participants import native_execution_id
         rows = []
         for row in sessions:
             held = _configuration_owner(row)
@@ -158,10 +159,13 @@ def _snapshot(home, *, locations, database_reader=None, file_reader=None, lease_
                                  f" Conversation {row['id']}: {reason}.")
             task = row.get("task") or {}
             queue = row.get("queuedMessages") or {}
+            native_id = native_execution_id(row)
+            legacy_id = row.get("runtimeSessionId") or row.get("nativeIdentity") or row["id"]
             rows.append({**{key: row.get(key) for key in (
                 "id", "workspace", "workingDirectory", "runtimeSessionId", "nativeIdentity",
                 "interruptionRevision", "executionRevision", "configurationRevision",
                 "configurationPendingRevision", "nextMessageRevision", "nextMessage", "lastInputId")},
+                **({"nativeExecutionId": native_id} if native_id and native_id != legacy_id else {}),
                 **({"configurationHoldSha256": _hash(json.dumps({key: value for key, value in row.items()
                     if key.startswith("configuration") or key == "pendingConfiguration"},
                     sort_keys=True, separators=(",", ":")).encode())} if held else {}),
@@ -205,7 +209,7 @@ def _retained_store(row, locations):
     try:
         os.environ["AMPLIFIER_HOME"] = str(locations["shared"])
         return SharedSessionStore.from_identity({"version": 1, "workspace": row["workspace"],
-            "sessionId": native_execution_id(row) or row["id"]},
+            "sessionId": row.get("nativeExecutionId") or native_execution_id(row) or row["id"]},
             root=locations["ownership"])
     finally:
         if previous is None:
