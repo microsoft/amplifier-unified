@@ -158,7 +158,7 @@ ACTION_DEFINITIONS = {
     "conversation.pause": ("Pause this exact active run at its native boundary. The request does not claim completion; repeat the same command ID to inspect its outcome without sending it again.", schema({"sessionId": {**string(200), "minLength": 1}, "generationId": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "generationId", "interruptionRevision"])),
     "conversation.resume": ("Resume the exact saved pause in this conversation. Preserve its original turn and input; Cancel or changed ownership refuses admission. A Full-access agent may resume another Full-access chat, except another manager's commissioned worker. Repeat the same command ID to observe an uncertain request without replay.", schema({"sessionId": {**string(200), "minLength": 1}, "epoch": {**string(128), "minLength": 1}, "interruptionRevision": {"type": "integer", "minimum": 0}}, ["sessionId", "epoch", "interruptionRevision"])),
     "conversation.retry": ("Explicitly resend an unconfirmed latest message, preserving its input identity and attachments. Unknown delivery requires confirmUncertain after the user accepts that prior effects might repeat. Never call as a passive check.", schema({"sessionId": string(200), "inputId": string(200), "confirmUncertain": {"type": "boolean"}}, ["sessionId", "inputId"])),
-    "conversation.stop": ("Stop session execution. Optional expectedExecution fences the original Stop intent against newer input or another interruption.", schema({"sessionId": string(200), "expectedExecution": schema({
+    "conversation.stop": ("Stop session execution. Optional expectedExecution fences the original Stop intent against newer input or another interruption.", schema({"sessionId": string(200), "participantId": {"enum": ["local"]}, "expectedExecution": schema({
         "interruptionRevision": {"type": "integer", "minimum": 0},
         "inputId": {"type": ["string", "null"], "maxLength": 200}}, ["interruptionRevision", "inputId"])}, [])),
     "worker.spawn": ("Start a worker lane for heavier work", schema({"sessionId": string(200), "instruction": string(100000), "bundle": string(2000)}, ["instruction"])),
@@ -4715,21 +4715,35 @@ class AppService:
                     from .cold_display import cold_snapshot
                     pending.append((self._retry_message, (cold_snapshot(session), message['text'], args['inputId'], before)))
             elif action == "conversation.stop":
+                from .conversation_participants import LOCAL_PARTICIPANT_ID, is_mixed_conversation
                 from .message_delivery import execution_boundary
                 session = self._session(args.get("sessionId"), hydrate=False)
                 boundary = execution_boundary(session)
                 if "expectedExecution" in args and args["expectedExecution"] != boundary:
                     raise AppError('New input or another interruption superseded this Stop intent. Nothing was stopped.', 409)
-                session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
-                boundary['interruptionRevision'] = session['interruptionRevision']
-                session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
-                from .message_queue import hold as hold_message_queue
-                hold_message_queue(session)
-                self.adapter_for(session).prepare_stop(session)
-                from .input_status import interrupt as interrupt_input_status
-                interrupt_input_status(session)
-                pending.append((self._stop, (session["id"], boundary,
-                                             self._capture_stop_guard(session, boundary))))
+                if args.get("participantId") == LOCAL_PARTICIPANT_ID and not capabilities_for(session).native_runtime:
+                    raise AppError('This conversation has no local Amplifier participant to stop.', 409)
+                if args.get("participantId") == LOCAL_PARTICIPANT_ID and is_mixed_conversation(session):
+                    # Local-participant cancel in a mixed room stops ONLY native Amplifier
+                    # without advancing room-wide interruptionRevision or cancelling concurrent
+                    # external peers.
+                    session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
+                    self._set_native_status(session, "stopping")
+                    from .input_status import interrupt as interrupt_input_status
+                    interrupt_input_status(session)
+                    pending.append((self._stop_local, (session["id"], boundary,
+                                                       self._capture_stop_guard(session, boundary))))
+                else:
+                    session["interruptionRevision"] = session.get("interruptionRevision", 0) + 1
+                    boundary['interruptionRevision'] = session['interruptionRevision']
+                    session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
+                    from .message_queue import hold as hold_message_queue
+                    hold_message_queue(session)
+                    self.adapter_for(session).prepare_stop(session)
+                    from .input_status import interrupt as interrupt_input_status
+                    interrupt_input_status(session)
+                    pending.append((self._stop, (session["id"], boundary,
+                                                 self._capture_stop_guard(session, boundary))))
             elif action == "worker.spawn":
                 try:
                     session = self._session(args.get("sessionId"), hydrate=True)
@@ -5710,7 +5724,7 @@ class AppService:
             if isinstance(exc, RuntimeHostClosingError):
                 return  # Expected host retirement is not a failed conversation.
             sid = args[0].get("id") if args and isinstance(args[0], dict) else args[0] if args else None
-            if fn == self._stop:
+            if fn in {self._stop, self._stop_local}:
                 from .worker_diagnostics import diagnostic_reference
                 await self._observe_stop('runtime.error', {'sessionId': sid, 'event': 'stop.failed',
                     'stopBoundary': args[1], 'errorType': type(exc).__name__, 'error': str(exc),
@@ -6501,6 +6515,11 @@ class AppService:
                 await self.external_conversations.stop(sid, interruption_revision=rev)
             return
         return await self.adapter_for(self._session(sid, hydrate=False)).stop(sid, boundary=boundary, current=current)
+
+    async def _stop_local(self, sid, boundary=None, current=None):
+        if current is not None and not current():
+            return
+        return await self._stop_native(sid, boundary=boundary, current=current)
 
     async def _stop_native(self, sid, boundary=None, current=None):
         # The Stop revision is already durable. Release invalidated inbox slots

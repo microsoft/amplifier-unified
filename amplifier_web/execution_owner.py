@@ -283,8 +283,16 @@ class ExecutionOwner:
             return
         command = str(uuid.uuid4())
         row["stop"] = command
+        stop_args = {"sessionId": identity}
+        lookup = getattr(self.service, "_session", None)
+        if callable(lookup):
+            try:
+                if is_mixed_conversation(lookup(identity, hydrate=False)):
+                    stop_args["participantId"] = LOCAL_PARTICIPANT_ID
+            except AppError:
+                pass
         try:
-            await self.service.dispatch("conversation.stop", {"sessionId": identity},
+            await self.service.dispatch("conversation.stop", stop_args,
                 origin=self.origin, command_id=command, include_state=False,
                 **({'admission_check': lambda: self.attachment_guard(identity)}
                    if self.attachment_guard is not None else {}))
