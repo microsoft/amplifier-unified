@@ -12,6 +12,7 @@ DEFAULT_RETENTION = {
     "max_background_starts": 2,
 }
 OPTIONAL_RETENTION = frozenset({"max_warm_rss_mb"})
+SIDE_IDLE_SECONDS = 300  # Side chats retire even when general idle retirement is off.
 MAX_WARM_RSS_MB_LIMIT = 16 * 1024 * 1024  # 16 TiB in MB; prevents float*1048576 -> inf OverflowError.
 try:
     _PAGE_SIZE = os.sysconf("SC_PAGE_SIZE") if hasattr(os, "sysconf") else 4096
@@ -115,6 +116,27 @@ class WorkerRetention:
                 and not row.get("closing") and not row.get("yielding")
                 and not row.get("inflight") and not row.get("bridge_tasks"))
 
+    @staticmethod
+    def is_side(row):
+        return bool((row.get('start_session') or {}).get('sideChat'))
+
+    def _candidates(self):
+        """Eligible idle workers: side chats first, then oldest idle."""
+        return sorted(((sid, row) for sid, row in self.manager.workers.items() if self.eligible(row)),
+                      key=lambda pair: (not self.is_side(pair[1]), pair[1]['idle_at']))
+
+    def _timed_out(self, row, now):
+        timeout = self.settings['idle_timeout_hours'] * 3600
+        if self.is_side(row):
+            timeout = min(timeout, SIDE_IDLE_SECONDS)
+        return now - row['idle_at'] >= timeout
+
+    def _over_limit(self, rank, count, row, sides):
+        """A side chat never pushes a main worker over the warm limit."""
+        if not self.is_side(row):
+            rank, count = rank - sides, count - sides
+        return rank < max(0, count - self.settings['max_warm_workers'])
+
     def _rss_limit_bytes(self):
         limit_mb = self.settings.get("max_warm_rss_mb")
         if limit_mb is None:
@@ -141,8 +163,7 @@ class WorkerRetention:
             return set()
         if now is None:
             now = self.clock()
-        excess = max(0, len(candidates) - self.settings['max_warm_workers'])
-        timeout_s = self.settings['idle_timeout_hours'] * 3600
+        sides = sum(self.is_side(row) for _, row in candidates)
         measured = []
         remaining = 0
         for rank, (sid, row) in enumerate(candidates):
@@ -153,8 +174,8 @@ class WorkerRetention:
             already_due = (
                 not protected
                 and (bool(row.get('update_pending'))
-                     or now - row['idle_at'] >= timeout_s
-                     or rank < excess)
+                     or self._timed_out(row, now)
+                     or self._over_limit(rank, len(candidates), row, sides))
             )
             if already_due:
                 continue  # Already retiring; do not count its RSS against surviving workers.
@@ -179,25 +200,23 @@ class WorkerRetention:
             return False
         if now is None:
             now = self.clock()
+        sides = sum(self.is_side(value) for value in self.manager.workers.values() if self.eligible(value))
         if rank is None or rss_due is None:
-            candidates = sorted(((key, value) for key, value in self.manager.workers.items()
-                                 if self.eligible(value)), key=lambda pair: pair[1]['idle_at'])
+            candidates = self._candidates()
             if rank is None:
                 rank = next(index for index, (key, value) in enumerate(candidates)
                             if key == sid and value is row)
                 count = len(candidates)
             if rss_due is None:
                 rss_due = self._rss_pressure_ids(candidates, now=now)
-        excess = max(0, count - self.settings['max_warm_workers'])
         return (bool(row.get('update_pending'))
-                or now - row['idle_at'] >= self.settings['idle_timeout_hours'] * 3600
-                or rank < excess
+                or self._timed_out(row, now)
+                or self._over_limit(rank, count, row, sides)
                 or sid in rss_due)
 
     async def sweep(self):
         async with self.sweep_lock:
-            candidates = sorted(((sid, row) for sid, row in self.manager.workers.items()
-                                 if self.eligible(row)), key=lambda pair: pair[1]["idle_at"])
+            candidates = self._candidates()
             now = self.clock()
             rss_due = self._rss_pressure_ids(candidates, now=now)
             for rank, (sid, row) in enumerate(candidates):
