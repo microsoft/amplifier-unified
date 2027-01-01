@@ -128,6 +128,22 @@ def _pause_owned_workers(session, owner, identities=None):
             worker['status'] = 'paused'
 
 
+def _native_status(session):
+    from .conversation_participants import is_mixed_conversation, native_participant
+    if is_mixed_conversation(session):
+        native = native_participant(session)
+        return native['status'] if native is not None else 'idle'
+    return session.get('status', 'idle')
+
+
+def _set_native_status(session, status):
+    from .conversation_participants import is_mixed_conversation, set_native_participant_status
+    if is_mixed_conversation(session):
+        set_native_participant_status(session, status)
+    else:
+        session['status'] = status
+
+
 def suspension_event(session, payload, *, current_owner=None):
     """Project the native suspension boundary without inventing turn completion."""
     stages = {'session.pause_requested': 'pausing', 'session.suspended': 'paused',
@@ -136,7 +152,7 @@ def suspension_event(session, payload, *, current_owner=None):
     owner, epoch = payload.get('runtimeOwnerId'), payload.get('epoch')
     if (stage is None or not owner or not epoch
             or payload.get('interruptionRevision', 0) != session.get('interruptionRevision', 0)
-            or session.get('status') in {'stopped', 'stopping'}):
+            or _native_status(session) in {'stopped', 'stopping'}):
         return False
     prior = session.get('executionSuspension') or {}
     if (stage == 'resuming' and prior.get('state') == 'working'
@@ -165,7 +181,7 @@ def suspension_event(session, payload, *, current_owner=None):
                            and turn.get('endedAt') and turn.get('phase') == 'completed'
                            for turn in tree.get('turns', [])):
                     return False
-        session['status'] = stage
+        _set_native_status(session, stage)
         session['executionSuspension'] = {'state': stage, 'epoch': epoch,
             'runtimeOwnerId': owner, 'interruptionRevision': session.get('interruptionRevision', 0)}
         if stage == 'paused':
@@ -182,7 +198,7 @@ def suspension_event(session, payload, *, current_owner=None):
     elif (prior.get('epoch') != epoch or prior.get('generationId') != turn['generationId']
           or owner not in {turn.get('runtimeOwnerId'), current_owner}):
         return False
-    session['status'] = stage
+    _set_native_status(session, stage)
     if turn:
         turn['phase'] = 'paused' if stage != 'working' else 'running'
         if stage == 'working' and payload.get('runtimeOwnerId'):
@@ -200,8 +216,9 @@ def restore_suspension(session, home):
     marker = session.get('executionSuspension') or {}
     if marker.get('state') not in {'pausing', 'paused', 'resuming'}:
         return False
+    from .conversation_participants import native_execution_id
     from .execution_suspension import read, generation_id
-    identity = session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id']
+    identity = native_execution_id(session) or session['id']
     try:
         record = read(home, identity)
     except (ValueError, OSError):
@@ -210,7 +227,7 @@ def restore_suspension(session, home):
             or record['epoch'] != marker.get('epoch')
             or record['interruptionRevision'] != session.get('interruptionRevision', 0)
             or generation_id(record) != marker.get('generationId')
-            or session.get('status') in {'stopped', 'stopping'}):
+            or _native_status(session) in {'stopped', 'stopping'}):
         return False
     if generation_id(record) is not None:
         tree = current_execution(session)
@@ -218,7 +235,7 @@ def restore_suspension(session, home):
         if not turn or turn.get('generationId') != marker['generationId'] or turn.get('endedAt'):
             return False
         turn['phase'] = 'paused'
-    session['status'] = 'paused'
+    _set_native_status(session, 'paused')
     session['executionSuspension'] = {**marker, 'state': 'paused'}
     # Older hosts saved job.paused as running, especially after the parent turn
     # finished. Recover the projection from this exact saved continuation only.

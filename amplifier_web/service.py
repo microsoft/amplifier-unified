@@ -817,16 +817,19 @@ class AppService:
                 session["bundleChange"] = {"phase":"error", "error":"The app restarted during a bundle change. Load the conversation and preview again; work was not replayed."}
             session.pop("bundlePreview", None)
             restore_voice_usage(session)
+            from .conversation_participants import is_mixed_conversation
             from .execution import restore_suspension
             native_paused = restore_suspension(session, self.data_dir)
             if native_paused:
                 paused_on_restore.add(session['id'])
+                if is_mixed_conversation(session):
+                    self.external_conversations.shared._status(session)
             if not native_paused:
                 interrupt_unfinished(session)
                 from .execution import interrupt_unfinished_workers
                 interrupt_unfinished_workers(session)
-            if not native_paused and session["status"] in {"working", "starting", "ready", "stopping", "paused", "pausing", "resuming"}:
-                session["status"] = "interrupted"
+            if not native_paused and self._native_status(session) in {"working", "starting", "ready", "stopping", "paused", "pausing", "resuming"}:
+                self._set_native_status(session, "interrupted")
                 session["activity"] = {"phase": "interrupted", "label": "Previous work was interrupted; it has not been replayed.", "activeTools": [], "updatedAt": time.time()}
             for worker in session.get("workers", []):
                 if not native_paused and (worker.get("status") in {"working", "running", "starting", "queued", "pending", "stopping", "paused"} or worker.get("persistent") and worker.get("status") == "idle"):
@@ -2086,16 +2089,19 @@ class AppService:
                 self.adapter_for(session).restore(session)
                 settle_stream(session)
                 restore_voice_usage(session)
+                from .conversation_participants import is_mixed_conversation
                 from .execution import restore_suspension
                 native_paused = restore_suspension(session, self.data_dir)
+                if native_paused and is_mixed_conversation(session):
+                    self.external_conversations.shared._status(session)
                 if not native_paused:
                     interrupt_unfinished(session)
                     from .execution import interrupt_unfinished_workers
                     interrupt_unfinished_workers(session)
                 from .management import Management
                 session['configurationBusy'] = Management.unresolved_configuration(session)
-                if not native_paused and session.get('status') in {'working', 'starting', 'ready', 'stopping', 'paused', 'pausing', 'resuming'}:
-                    session['status'] = 'interrupted'
+                if not native_paused and self._native_status(session) in {'working', 'starting', 'ready', 'stopping', 'paused', 'pausing', 'resuming'}:
+                    self._set_native_status(session, 'interrupted')
                     session['activity'] = {'phase': 'interrupted', 'label': 'Previous work was interrupted; it has not been replayed.',
                                            'activeTools': [], 'updatedAt': time.time()}
                 if session.get('naming', {}).get('status') == 'working':
@@ -4735,8 +4741,11 @@ class AppService:
                 if args.get("participantId") == LOCAL_PARTICIPANT_ID and is_mixed_conversation(session):
                     # Local-participant cancel in a mixed room stops ONLY native Amplifier
                     # without advancing room-wide interruptionRevision or cancelling concurrent
-                    # external peers.
+                    # external peers. Clear any saved pause marker at admission so a failed
+                    # Stop or restart cannot resume the cancelled native run.
                     session["lastInterruption"] = {"commandId": command_id, "at": time.time(), "origin": origin}
+                    session.pop("executionSuspension", None)
+                    session["executionSuspensionSupported"] = False
                     self._set_native_status(session, "stopping")
                     from .input_status import interrupt as interrupt_input_status
                     interrupt_input_status(session)
@@ -6924,15 +6933,19 @@ class AppService:
             elif kind == 'runtime.delivery' and 'peerAdmission' not in payload:
                 self._delivery(session, payload['inputId'], 'failed' if payload.get('delivery') == 'failed' else 'accepted')
             elif kind == 'runtime.suspension':
+                from .conversation_participants import is_mixed_conversation
                 from .execution import suspension_event
                 current = getattr(self.runtime, 'workers', {}).get(session['id'], {})
-                suspension_event(session, payload, current_owner=current.get('runtimeOwnerId'))
+                if suspension_event(session, payload, current_owner=current.get('runtimeOwnerId')) and is_mixed_conversation(session):
+                    self.external_conversations.shared._status(session)
             elif kind == 'runtime.ended' and payload.get('status') == 'paused':
                 # This is a confirmed saved native release, not loss of a turn.
                 # Keep accepted inputs, steering, children and their attribution.
                 ended_foreground = False
+                from .conversation_participants import is_mixed_conversation
                 from .execution import suspension_event
-                suspension_event(session, {**payload, 'event': 'session.suspended'})
+                if suspension_event(session, {**payload, 'event': 'session.suspended'}) and is_mixed_conversation(session):
+                    self.external_conversations.shared._status(session)
             elif kind == "runtime.ended":
                 # A turn may finish before naming does; only the runtime host
                 # can confirm that no independent call can still be running.

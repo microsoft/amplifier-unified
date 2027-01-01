@@ -100,6 +100,7 @@ class InstanceProfile:
         return {'version': 1, 'agentId': current['id'], 'label': current['label'],
             'method': '_' + METHOD, 'interactions': ['text'],
             'inputInspection': True, 'workControls': ['read', 'update', 'pause', 'stop', 'workReceipt'],
+            'continuationControls': ['pauseExecution', 'resumeExecution', 'continuationReceipt'],
             'limits': {'sourceAuthorization': 'trusted-owner-attachment-not-multi-tenant-auth',
                        'executionMapping': 'one-default-root-per-source-pair',
                        'actor': 'source-attribution-not-a-grant',
@@ -295,6 +296,101 @@ class InstanceProfile:
         result['workAvailability'] = work['result'].get('status', 'unknown')
         return result
 
+    @staticmethod
+    def _continuation_summary(session):
+        from .execution import _native_status
+        rev = session.get('interruptionRevision', 0)
+        if type(rev) is not int or rev < 0:
+            rev = 0
+        active = session.get('collaborationGeneration') or {}
+        active_gen_id = active.get('id') if isinstance(active, dict) and not active.get('terminal') else None
+        native_status = _native_status(session)
+        marker = session.get('executionSuspension')
+        valid_marker = None
+        if (isinstance(marker, dict)
+                and native_status not in {'stopped', 'stopping', 'interrupted', 'error'}
+                and marker.get('state') in {'pausing', 'paused', 'resuming'}
+                and isinstance(marker.get('epoch'), str) and marker['epoch'].strip()
+                and type(marker.get('interruptionRevision')) is int
+                and marker['interruptionRevision'] == rev):
+            marker_gen = marker.get('generationId')
+            if marker_gen is None:
+                if active_gen_id is None:
+                    valid_marker = marker
+            elif active_gen_id == marker_gen:
+                valid_marker = marker
+        if valid_marker is not None:
+            return {
+                'supported': session.get('executionSuspensionSupported') is True,
+                'state': valid_marker['state'],
+                'epoch': valid_marker['epoch'],
+                'generationId': valid_marker.get('generationId'),
+                'interruptionRevision': rev,
+            }
+        return {
+            'supported': session.get('executionSuspensionSupported') is True,
+            'state': None,
+            'epoch': None,
+            'generationId': active_gen_id,
+            'interruptionRevision': rev,
+        }
+
+    async def _continuation_control(self, identity, binding, operation, params):
+        if operation == 'continuationReceipt':
+            if set(params) != {'sessionId', 'binding', 'operation', 'commandId'}:
+                raise ValueError('Continuation receipt inspection requires sessionId, binding, operation and commandId.')
+            if not _text(params['commandId']):
+                raise ValueError('An exact original commandId is required.')
+            command = _identity('continuation', self.bindings[identity], params['commandId'])
+            from .conversation_execution import _authority, _observe, _save_receipt
+            async with self.owner.service.lock:
+                session, _ = self.bound(identity, binding)
+                _authority(self.owner.service, 'conversation.pause', session, 'acp', identity)
+                row = self.owner.service.db.execute('SELECT receipt FROM commands WHERE id=?', (command,)).fetchone()
+                if not row:
+                    return {'recorded': False, 'receipt': None}
+                saved = json.loads(row[0])
+                if (saved.get('commandAction') not in {'conversation.pause', 'conversation.resume'}
+                        or saved.get('result', {}).get('sessionId') != identity):
+                    raise ValueError('The original continuation command binding cannot be verified.')
+                observed = _observe(self.owner.service, saved)
+                if observed != saved:
+                    _save_receipt(self.owner.service, command, observed)
+                return {'recorded': True, 'receipt': observed}
+
+        if operation == 'pauseExecution':
+            required = {'sessionId', 'binding', 'operation', 'commandId', 'generationId', 'interruptionRevision'}
+            if set(params) != required:
+                raise ValueError('Pause requires sessionId, binding, operation, commandId, generationId and interruptionRevision.')
+            if (not _text(params['commandId']) or not _text(params['generationId'])
+                    or type(params['interruptionRevision']) is not int or params['interruptionRevision'] < 0):
+                raise ValueError('Exact commandId, generationId and non-negative integer interruptionRevision are required.')
+            action = 'conversation.pause'
+            payload = {
+                'sessionId': identity,
+                'generationId': params['generationId'],
+                'interruptionRevision': params['interruptionRevision'],
+            }
+        else:
+            required = {'sessionId', 'binding', 'operation', 'commandId', 'epoch', 'interruptionRevision'}
+            if set(params) != required:
+                raise ValueError('Resume requires sessionId, binding, operation, commandId, epoch and interruptionRevision.')
+            if (not _text(params['commandId']) or not _text(params['epoch'])
+                    or type(params['interruptionRevision']) is not int or params['interruptionRevision'] < 0):
+                raise ValueError('Exact commandId, epoch and non-negative integer interruptionRevision are required.')
+            action = 'conversation.resume'
+            payload = {
+                'sessionId': identity,
+                'epoch': params['epoch'],
+                'interruptionRevision': params['interruptionRevision'],
+            }
+        command = _identity('continuation', self.bindings[identity], params['commandId'])
+        return await self.owner.service.dispatch(
+            action, payload, origin='acp', command_id=command,
+            caller_session_id=identity, include_state=False,
+            admission_check=lambda: self.bound(identity, binding),
+        )
+
     async def control(self, params):
         if not isinstance(params, dict) or not {'sessionId', 'binding', 'operation'} <= params.keys():
             raise ValueError('An exact attached session, binding and operation are required.')
@@ -312,7 +408,10 @@ class InstanceProfile:
             return {'agentId': self.selected['id'], 'source': copy.deepcopy(binding['source']),
                     'executionSessionId': native_execution_id(session) or session['id'],
                     'work': result['result'], 'executionStatus': _native_status(self.owner.service, session),
+                    'continuation': self._continuation_summary(session),
                     'expectedExecution': execution_boundary(session)}
+        if operation in {'pauseExecution', 'resumeExecution', 'continuationReceipt'}:
+            return await self._continuation_control(identity, binding, operation, params)
         if operation == 'workReceipt' and set(params) == {'sessionId', 'binding', 'operation', 'commandId'}:
             if not _text(params['commandId']):
                 raise ValueError('An exact original commandId is required.')

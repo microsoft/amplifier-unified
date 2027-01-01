@@ -72,7 +72,7 @@ def wait_admission(service, action, args, origin, caller=None, command_id=None):
             raise AppError(str(exc), 409) from None
     if action == 'coordination.send' and args.get('mode') in {'notify', 'steer'}:
         return  # Existing peer authority still validates the anchored recipient.
-    if origin not in {'ui', 'user', 'scheduler'} and caller:
+    if origin not in {'ui', 'user', 'scheduler', 'acp'} and caller:
         from .update_blockers import _conversation_working
         session = service._session(caller, hydrate=False)
         if _conversation_working(session, service.runtime):

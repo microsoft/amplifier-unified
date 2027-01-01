@@ -423,6 +423,10 @@ def mixed_room_status(session, *, external_active: bool, external_pending: bool)
         return 'stopping'
     if native_status in _NATIVE_BUSY_STATUSES or external_active or external_pending:
         return 'working'
+    if native_status in {'pausing', 'resuming'}:
+        return native_status
+    if native_status == 'paused':
+        return 'paused'
     external_rows = [row for row in participants if row['kind'] == EXTERNAL_PARTICIPANT_KIND]
     if native_status == 'error' or (external_rows and all(row.get('status') == 'error' for row in external_rows)):
         return 'error'
