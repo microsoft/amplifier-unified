@@ -845,3 +845,277 @@ async def test_a_side_answer_that_does_not_stop_keeps_both_chats(app, monkeypatc
         await asyncio.wait_for(command(app, 'web', 'session.delete', {'id': main}), 30)
     assert {main, side} <= {item['id'] for item in app.state['sessions']}
     assert native_dir(app._session(side)['workspace'], side).exists()
+
+
+# Fail closed, private reads, frozen prefix, completed answers and confirmed removal.
+
+def references(app):
+    return list((app.data_dir / 'sessions').glob('*/side-chat-reference.md'))
+
+
+def native_sessions(app, main):
+    folder = native_dir(app._session(main)['workspace'], 'x').parent
+    # Foundation's empty hidden lock files are not session history.
+    return {item.name for item in folder.iterdir() if not item.name.startswith('.')} if folder.exists() else set()
+
+
+async def test_a_runtime_with_no_callable_start_sends_nothing(app):
+    main = await chat(app)
+    app.runtime.start = None  # It cannot confirm a tool-free worker.
+    with pytest.raises(AppError) as refused:
+        await ask(app, main)
+    assert refused.value.code == 'read_only_unavailable' and refused.value.status == 409
+    assert app.side_chats.link(main) is None and len(app.state['sessions']) == 1 and not references(app)
+    assert [sid for sid, *_ in app.runtime.sent] == [main]
+    del app.runtime.start
+    await ask(app, main)
+    sent = len(app.runtime.sent)
+    app.runtime.start = None
+    with pytest.raises(AppError) as refused:
+        await ask(app, main, 'Follow-up')
+    assert refused.value.code == 'read_only_unavailable' and len(app.runtime.sent) == sent
+
+
+async def test_generic_state_reads_omit_and_refuse_a_side_chat(app):
+    main = await chat(app)
+
+    async def get(path):
+        return await app._app_bridge('get_state', {'path': path} if path is not None else {}, main)
+
+    before = await get('/sessions')
+    controls_before = await get('/runtimeControl')
+    await ask(app, main, 'SIDE-QUESTION')
+    side = app.side_chats.link(main)
+    app.state.setdefault('runtimeControl', {})[side] = {'private': 'SIDE-CONTROL'}
+    after = await get('/sessions')
+    assert after['total'] == before['total'] == 1 and len(after['items']) == 1
+    root = next(item for item in (await get(''))['items'] if item['key'] == 'sessions')
+    assert root['value']['size'] == 1
+    controls = await get('/runtimeControl')
+    assert controls['total'] == controls_before['total']
+    for value in (after, controls, await get(None), await get('/sessions/0')):
+        assert side not in json.dumps(value) and 'SIDE-' not in json.dumps(value)
+    with pytest.raises(ValueError, match='does not exist'):
+        await get('/sessions/1')
+    for path in (f'/sessions/{side}', f'/sessions/{side}/messages', f'/runtimeControl/{side}'):
+        with pytest.raises(AppError) as refused:
+            await get(path)
+        assert refused.value.code == 'side_chat_scope', path
+    redacted = side_chat.redact({'sessions': list(app.state['sessions']),
+                                 'runtimeControl': {side: {}, main: {}}})
+    assert [row['id'] for row in redacted['sessions']] == [main] and list(redacted['runtimeControl']) == [main]
+
+
+async def test_unbound_snapshots_never_carry_a_running_side_chat(app):
+    main = await chat(app)
+    app.runtime.hold = {'side'}
+    await ask(app, main, 'SIDE-QUESTION')
+    side = app.side_chats.link(main)
+    assert app._session(side)['status'] == 'working' and app.clients.current.get() is None
+    frame = app.browser_state()
+    assert side not in [row['id'] for row in frame['sessions']]
+    assert side not in frame.get('runtimeControl', {})
+    assert 'SIDE-QUESTION' not in json.dumps(frame['sessions'], default=str)
+
+
+def saved_transcript(app, main, *extra, before_answer=None):
+    """Save the main chat natively, then append (or splice in) raw lines."""
+    from amplifier_web.host.storage import SessionStore
+    row = app._session(main)
+    SessionStore.for_app(app.data_dir, row['workspace']).save(
+        main, [{'role': message['role'], 'content': message['text']} for message in row['messages']],
+        {'session_id': main})
+    path = native_dir(row['workspace'], main) / 'transcript.jsonl'
+    lines = path.read_text().splitlines()
+    if before_answer:
+        lines.insert(1, before_answer)
+    path.write_text('\n'.join([*lines, *extra]))
+
+
+async def test_damage_and_rows_after_the_boundary_never_fail_the_copy(app):
+    main = await chat(app)
+    saved_transcript(app, main, json.dumps({'role': 'assistant', 'content': 'AFTER-BOUNDARY'}),
+                     '{"role": "assistant", "content": "half-writ')
+    capture = (await ask(app, main))['capture']
+    copied = reference(app, main)
+    assert 'Why did we choose SQLite?' in copied and 'Test transport result' in copied
+    assert 'AFTER-BOUNDARY' not in copied and 'half-writ' not in copied
+    assert capture['throughMessageId'] == app._session(main)['messages'][-1]['id']
+
+
+async def test_damage_within_the_captured_prefix_is_refused(app):
+    main = await chat(app)
+    saved_transcript(app, main, before_answer='{not json')
+    with pytest.raises(AppError) as refused:
+        await ask(app, main)
+    assert refused.value.code == 'source_changing' and app.side_chats.link(main) is None
+
+
+@pytest.mark.parametrize('change', ['terminal-missing', 'content-differs'])
+async def test_the_copy_requires_the_terminal_row_and_the_captured_content(app, monkeypatch, change):
+    from amplifier_web import conversation_export
+    main = await chat(app)
+    saved_transcript(app, main)
+    real = conversation_export.messages
+
+    def altered(*args, **kwargs):
+        rows = real(*args, **kwargs)
+        if change == 'terminal-missing':  # An earlier captured row still matches.
+            return rows[:-1]
+        return [{**rows[0], 'text': 'Saved differently'}, *rows[1:]]
+    monkeypatch.setattr(conversation_export, 'messages', altered)
+    with pytest.raises(AppError) as refused:
+        await ask(app, main)
+    assert refused.value.code == 'source_changing' and app.side_chats.link(main) is None and not references(app)
+
+
+async def test_draft_revision_survives_a_revert_and_belongs_to_agents(app):
+    main = await chat(app)
+    await ask(app, main)
+    answer = (await read(app, main))['messages'][-1]['id']
+    queue = app.subscribe()
+    app.queue_clients[queue] = 'web'
+    base = {'sessionId': main, 'messageId': answer, 'clientId': 'web'}
+
+    async def write(text):
+        await command(app, 'web', 'view.update', {'patch': {'draft': text}})
+        return (await read(app, main, clientId='web'))['expectedDraftRevision']
+
+    observed = await write('Original')
+    assert await write('Original') == observed  # Nothing changed.
+    assert await write('Original edited') > observed
+    reverted = await write('Original')
+    assert reverted > observed
+    with pytest.raises(AppError) as stale:
+        await agent(app, main, 'sideChat.addToDraft', {**base, 'expectedDraftRevision': observed})
+    assert stale.value.code == 'draft_changed'
+    with pytest.raises(AppError, match='supplies expectedDraft'):
+        await command(app, 'web', 'sideChat.addToDraft', {**base, 'expectedDraftRevision': reverted})
+    assert app.clients.records['web']['drafts'][main] == 'Original'
+    added = await agent(app, main, 'sideChat.addToDraft', {**base, 'expectedDraftRevision': reverted})
+    assert added['result']['draftRevision'] > reverted
+    app.unsubscribe(queue)
+
+
+async def test_an_interrupted_answer_is_marked_partial_and_cannot_be_added(app):
+    main = await chat(app)
+    app.runtime.hold = {'side'}
+    await ask(app, main)
+    side = app.side_chats.link(main)
+    await app.on_runtime_event('assistant.delta', {'sessionId': side, 'text': 'Half an'})
+    await command(app, 'web', 'sideChat.stop', {'sessionId': main})
+    for _ in range(100):
+        page = await read(app, main)
+        if not page['answering'] and page['messages'][-1]['role'] == 'assistant':
+            break
+        await asyncio.sleep(.02)
+    last = page['messages'][-1]
+    assert last['text'].startswith('[Interrupted response]')
+    assert (last['complete'], last['partial']) == (False, True)
+    assert (page['messages'][0]['complete'], page['messages'][0]['partial']) == (True, False)
+    with pytest.raises(AppError) as refused:
+        await command(app, 'web', 'sideChat.addToDraft',
+                      {'sessionId': main, 'messageId': last['id'], 'clientId': 'web', 'expectedDraft': ''})
+    assert refused.value.code == 'side_chat_incomplete'
+    assert not app.clients.records['web'].get('drafts', {}).get(main)
+
+
+@pytest.mark.parametrize('flag,listed,partial', [
+    ({'partial': True}, True, True), ({'source': 'interrupted-stream'}, True, True),
+    ({'streaming': True}, True, False), ({'ephemeral': True}, False, False), ({'thinking': True}, False, False)])
+async def test_only_a_completed_answer_can_be_added(app, flag, listed, partial):
+    main = await chat(app)
+    await ask(app, main)
+    answer = side_of(app, main)['messages'][-1]
+    answer.update(flag)
+    rows = {row['id']: row for row in (await read(app, main))['messages']}
+    assert (answer['id'] in rows) == listed
+    if listed:
+        assert (rows[answer['id']]['complete'], rows[answer['id']]['partial']) == (False, partial)
+    with pytest.raises(AppError) as refused:
+        await command(app, 'web', 'sideChat.addToDraft',
+                      {'sessionId': main, 'messageId': answer['id'], 'clientId': 'web', 'expectedDraft': ''})
+    assert refused.value.code == 'side_chat_incomplete'
+
+
+async def test_discard_ends_the_worker_before_stamping_its_history(app, monkeypatch):
+    main = await chat(app)
+    await ask(app, main)
+    side = app.side_chats.link(main)
+    transcript = native_dir(app._session(side)['workspace'], side) / 'transcript.jsonl'
+    real, wrote = app.runtime.stop, []
+
+    async def shutdown_writes(sid, *, reason='stopped'):
+        if sid == side and not wrote:  # A worker saves once as it exits.
+            wrote.append(sid)
+            with transcript.open('a') as stream:
+                stream.write(json.dumps({'role': 'assistant', 'content': 'saved on shutdown'}) + '\n')
+        await real(sid, reason=reason)
+    monkeypatch.setattr(app.runtime, 'stop', shutdown_writes)
+    _, done = await discard(app, main)
+    assert wrote and done['discarded'] and not transcript.parent.exists()
+
+
+async def test_discard_never_claims_success_while_history_remains(app, monkeypatch):
+    main = await chat(app)
+    await ask(app, main)
+    saved = Path(side_of(app, main)['sideChat']['referencePath'])
+    token = (await command(app, 'web', 'sideChat.discard', {'sessionId': main}))['result']['confirmationToken']
+
+    def fail(*args, **kwargs):
+        raise OSError('The disk is busy.')
+    monkeypatch.setattr(managed_deletion, '_purge', fail)
+    args = {'sessionId': main, 'confirmationToken': token}
+    with pytest.raises(AppError) as pending:
+        await command(app, 'web', 'sideChat.discard', args, command_id='discard-pending')
+    assert pending.value.code == 'side_chat_cleanup_pending' and pending.value.status == 409
+    assert saved.exists() and app._session(main)['messages']
+    # No receipt records a success that did not happen.
+    with pytest.raises(AppError) as again:
+        await command(app, 'web', 'sideChat.discard', args, command_id='discard-pending')
+    assert again.value.code == 'side_chat_missing'
+
+
+@pytest.mark.parametrize('failing', ['record', 'publish', 'write'])
+async def test_any_creation_failure_leaves_no_side_files(app, monkeypatch, failing):
+    main = await chat(app)
+    before = native_sessions(app, main)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError('creation failed')
+    with monkeypatch.context() as patch:
+        if failing == 'record':
+            patch.setattr(app.cold_display, 'record', fail)
+        elif failing == 'publish':
+            real, failed = app._publish_changes, []
+
+            def once(*args, **kwargs):
+                if not failed and any(app.side_chats.contains(sid) for sid in kwargs.get('sessions') or ()):
+                    failed.append(1)
+                    fail()
+                return real(*args, **kwargs)
+            patch.setattr(app, '_publish_changes', once)
+        else:
+            from amplifier_web.host.storage import SessionStore
+            patch.setattr(SessionStore, 'save', fail)  # The reference copy is already written.
+        with pytest.raises(Exception, match='creation failed'):
+            await ask(app, main)
+    assert not references(app) and native_sessions(app, main) == before
+    assert app.side_chats.link(main) is None and [row['id'] for row in app.state['sessions']] == [main]
+    assert (await ask(app, main))['created']
+
+
+async def test_a_stale_main_delete_preview_never_stops_a_replacement_side_chat(app):
+    main = await chat(app)
+    await ask(app, main)
+    first = app.side_chats.link(main)
+    token = (await command(app, 'web', 'session.deletePreview', {'id': main}))['result']['confirmationToken']
+    app.runtime.hold = {'side'}
+    await command(app, 'web', 'sideChat.ask', {'sessionId': main, 'text': 'Newer', 'replace': True})
+    second = app.side_chats.link(main)
+    assert second != first
+    app.runtime.stopped.clear()
+    with pytest.raises(AppError, match='changed since this preview'):
+        await command(app, 'web', 'session.delete', {'id': main, 'confirmationToken': token})
+    assert second not in app.runtime.stopped and (await read(app, main))['answering']
+    assert {main, second} <= {row['id'] for row in app.state['sessions']}

@@ -700,7 +700,7 @@ def _paths(app, marker, sessions, ids):
 
 def _scrub_local(record, ids, artifacts):
     result = copy.deepcopy(record)
-    for key in ('drafts', 'attachments', 'canvasTabs'):
+    for key in ('drafts', 'draftRevisions', 'attachments', 'canvasTabs'):
         value = result.get(key)
         if isinstance(value, dict):
             result[key] = {k: v for k, v in value.items() if k not in ids}
@@ -2662,6 +2662,9 @@ async def dispatch(app, action, args, origin, include_state, history=None):
         if history is None:
             async with app.lock:
                 _, marker, _, _ = _scope(app, sid)
+            # A stale preview must never interrupt a replacement side chat.
+            if saved_preview is not None and marker.get('sideChats', []) != saved_preview.get('sideChats', []):
+                raise ValueError('The chat changed since this preview. Review it again before deleting.')
             for identity in marker.get('sideChats', ()):
                 from .side_chat import settle
                 if not await settle(app, identity):

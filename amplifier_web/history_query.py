@@ -9,6 +9,7 @@ from collections import Counter
 
 from jsonschema import validate
 from .owned_history import includes, selected as selected_scope, require, metadata
+from .side_chat import NOT_SIDE_SQL
 
 
 SCHEMA = {"type": "object", "properties": {
@@ -153,7 +154,7 @@ async def query_history(service, args, caller_id):
         directory = getattr(service, 'directory', None)
         if directory is not None:
             # include_internal never reveals a side chat.
-            clauses, parameters = ["IFNULL(purpose,'')!='side-chat'"], []
+            clauses, parameters = [NOT_SIDE_SQL], []
             if scope != 'all':
                 clauses.append('workspace IS ?')
                 parameters.append(caller.get('workspace'))

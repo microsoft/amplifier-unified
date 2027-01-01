@@ -16,6 +16,7 @@ from contextvars import ContextVar
 from datetime import datetime, UTC
 import hashlib
 import json
+import logging
 from pathlib import Path
 import shutil
 import time
@@ -25,7 +26,10 @@ from .action_schema import schema, string
 from .errors import AppError
 from .side_chat_capture import BUSY, LIMIT, capture, main_edited
 
+LOG = logging.getLogger(__name__)
 PURPOSE = 'side-chat'
+# Directory SQL: generic listings, counts and reads never include a side chat.
+NOT_SIDE_SQL = "IFNULL(purpose,'')!='side-chat'"
 TITLE = 'Side chat'
 POLICY = 'tool-free'
 QUESTION_LIMIT = 32000
@@ -68,21 +72,13 @@ def public_link(value):
     return {**summary_link(value), **({'capture': value['capture']} if 'capture' in value else {})}
 
 
-def stub(row):
-    """What a generic state read may say about a side chat."""
-    return {'id': row['id'], 'title': TITLE, 'sessionKind': 'internal', 'sessionPurpose': PURPOSE,
-            'workspace': row.get('workspace'), 'workspaceId': row.get('workspaceId'),
-            'status': row.get('status'), 'messages': [], 'workers': [], 'approvals': [],
-            'private': 'Side chat content is not part of app state.'}
-
-
 def redact(state):
-    """Replace side rows in an agent-facing snapshot, keeping list positions."""
+    """Omit side rows from an agent-facing snapshot."""
     rows = state.get('sessions', [])
     hidden = {row['id'] for row in rows if is_side(row)}
     if not hidden:
         return state
-    return {**state, 'sessions': [stub(row) if is_side(row) else row for row in rows],
+    return {**state, 'sessions': [row for row in rows if not is_side(row)],
             'runtimeControl': {key: value for key, value in state.get('runtimeControl', {}).items()
                                if key not in hidden}}
 
@@ -344,7 +340,8 @@ def definitions():
         'sideChat.read': (
             'Read the side chat of main chat sessionId: status, capture facts, usage and a bounded page of '
             'messages. Reading brings side text into your context. clientId of a connected client showing the '
-            'main chat also returns expectedDraftRevision (a counter, never draft text).',
+            'main chat also returns expectedDraftRevision (a counter, never draft text). partial marks an '
+            'interrupted answer, which cannot be added to a draft.',
             schema({**sid, 'offset': {'type': 'integer', 'minimum': 0},
                     'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}, 'clientId': string(200)},
                    ['sessionId'])),
@@ -365,17 +362,18 @@ def definitions():
 
 
 def draft_revision(record, session_id):
-    """A monotonic counter for one client's draft, without exposing its text."""
-    text = record.get('drafts', {}).get(session_id or '', '')
-    digest = hashlib.sha256(text.encode()).hexdigest()
-    revisions = record.setdefault('draftRevisions', {})
-    saved = revisions.get(session_id or '')
-    if not saved:
-        saved = [1, digest]
-    elif saved[1] != digest:
-        saved = [saved[0] + 1, digest]
-    revisions[session_id or ''] = saved
-    return saved[0]
+    """One client's monotonic draft counter, without exposing its text."""
+    return record.get('draftRevisions', {}).get(session_id or '', 1)
+
+
+def _partial(row):
+    return bool(row.get('partial') or row.get('source') == 'interrupted-stream')
+
+
+def _incomplete(row):
+    """An assistant row that never became a finished answer."""
+    return _partial(row) or bool(row.get('ephemeral') or row.get('thinking') or row.get('streaming')
+                                 or (row.get('metadata') or {}).get('ephemeral'))
 
 
 def _receipt(service, command_id, fingerprint):
@@ -450,32 +448,51 @@ async def _create(service, main, args, command_id):
             'session_visibility': 'internal', 'session_purpose': PURPOSE, 'side_chat_source': native_source,
             'application_host': 'Amplifier Web', 'created': datetime.now(UTC).isoformat()})
 
-    await asyncio.to_thread(persist_native)
-    async with service.lock:
-        try:
+    writer = record = None
+    try:
+        writer = asyncio.ensure_future(asyncio.to_thread(persist_native))
+        await asyncio.shield(writer)
+        async with service.lock:
             service._session(main['id'], hydrate=False)  # Not deleted meanwhile.
-        except AppError:
-            await asyncio.to_thread(shutil.rmtree, reference.parent, True)
-            await asyncio.to_thread(shutil.rmtree, SessionStore.for_app(service.data_dir, workspace).directory(identity), True)
-            raise
-        record = service.cold_display.record({
-            'id': identity, 'title': TITLE, 'titleSource': 'manual', 'autoName': False, 'bundle': bundle,
-            'workspace': workspace, 'status': 'idle', 'createdAt': now, 'recentActivityAt': now,
-            'messages': [], 'workers': [], 'approvals': [], 'historyManaged': False,
-            '_collaborationHostInstanceId': service.instance_id, 'sessionKind': 'internal',
-            'sessionPurpose': PURPOSE, 'parentId': None, 'selection': selection, 'interruptionRevision': 0,
-            **({'workspaceId': main['workspaceId']} if main.get('workspaceId') else {}), 'sideChat': link})
-        service.state['sessions'].insert(0, record)
-        service.side_chats.remember(record)
-        service._publish_changes(sessions={identity})
+            record = service.cold_display.record({
+                'id': identity, 'title': TITLE, 'titleSource': 'manual', 'autoName': False, 'bundle': bundle,
+                'workspace': workspace, 'status': 'idle', 'createdAt': now, 'recentActivityAt': now,
+                'messages': [], 'workers': [], 'approvals': [], 'historyManaged': False,
+                '_collaborationHostInstanceId': service.instance_id, 'sessionKind': 'internal',
+                'sessionPurpose': PURPOSE, 'parentId': None, 'selection': selection, 'interruptionRevision': 0,
+                **({'workspaceId': main['workspaceId']} if main.get('workspaceId') else {}), 'sideChat': link})
+            service.state['sessions'].insert(0, record)
+            service.side_chats.remember(record)
+            service._publish_changes(sessions={identity})
+    except BaseException:
+        if writer is not None:
+            await asyncio.wait({writer})  # Never remove files under a running writer.
+        _remove_unpublished(service, identity, record, reference.parent,
+                            SessionStore.for_app(service.data_dir, workspace).directory(identity))
+        raise
     return record
+
+
+def _remove_unpublished(service, identity, record, *folders):
+    """A side chat that failed during creation leaves no record and no files."""
+    if record is not None:
+        try:
+            service.state['sessions'] = [row for row in service.state['sessions'] if row['id'] != identity]
+            service.side_chats.forget(identity)
+            service._publish_changes(sessions={identity})
+        except Exception:
+            LOG.warning('Could not publish removal of an unfinished side chat', exc_info=True)
+    for folder in folders:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 async def _start(service, identity):
     """Start or confirm the tool-free worker before a question is accepted."""
     start = getattr(service.runtime, 'start', None)
     if not callable(start):
-        return
+        # Without a confirmed tool-free worker nothing may be sent.
+        from .side_chat_profile import ReadOnlyUnavailable
+        raise AppError(str(ReadOnlyUnavailable()) + ' Your question was kept.', 409, code=ReadOnlyUnavailable.code)
     async with service.lock:
         row = service._session(identity, hydrate=True)
         snapshot = service.adapter_for(row).dispatch_snapshot(row)
@@ -486,12 +503,37 @@ async def _start(service, identity):
         raise AppError(str(exc) + ' Your question was kept.', 409, code=code) from exc
 
 
+async def _stop_worker(service, identity):
+    """End the side worker so its shutdown writes happen before any deletion stamp."""
+    warmup = service.warmup.pending.get(identity)
+    if warmup:
+        warmup.cancel()
+        await asyncio.gather(warmup, return_exceptions=True)
+    if service.runtime:
+        try:
+            await service.runtime.stop(identity)
+        except Exception as exc:
+            raise AppError('The side chat did not stop. Nothing was deleted.', 409,
+                           code='side_chat_busy') from exc
+
+
 async def _delete(service, identity):
-    """History-only deletion through the maintained deletion owner."""
+    """History-only deletion through the maintained deletion owner.
+
+    Returns only once the side history is confirmed removed.
+    """
     from .managed_deletion import dispatch
+    await _stop_worker(service, identity)
     preview = await dispatch(service, 'session.deletePreview', {'id': identity}, 'user', False)
-    await dispatch(service, 'session.delete', {'id': identity,
-        'confirmationToken': preview['result']['confirmationToken']}, 'user', False)
+    result = (await dispatch(service, 'session.delete', {'id': identity,
+        'confirmationToken': preview['result']['confirmationToken']}, 'user', False))['result']
+    purge = (getattr(service, 'deletion_purge_tasks', None) or {}).get(identity)
+    if purge is not None:
+        await asyncio.wait({purge})  # Never cancels the purge.
+    saved = service.db.execute('SELECT phase FROM managed_deletions WHERE id=?', (identity,)).fetchone()
+    if result.get('cleanupPending') or not saved or saved[0] != 'done':
+        raise AppError('The side chat was removed, but its saved history is not fully deleted yet. '
+                       'File cleanup is still pending.', 409, code='side_chat_cleanup_pending')
     service.side_chats.forget(identity)
 
 
@@ -567,7 +609,10 @@ async def ask(service, main, args, command_id):
                     accepted = any(item.get('inputId') == input_id
                                    for item in service._session(identity, hydrate=True).get('messages', []))
                 if created and not accepted:
-                    await _delete(service, identity)
+                    try:
+                        await _delete(service, identity)
+                    except Exception:  # Keep the original failure; the next question retries cleanup.
+                        LOG.warning('Could not delete an unused side chat', exc_info=True)
                 raise
         async with service.lock:
             row = service._session(row['id'], hydrate=True)
@@ -587,7 +632,8 @@ def read(service, main, args, origin):
     offset, limit = args.get('offset', 0), args.get('limit', 50)
     page = [{'id': item['id'], 'role': item['role'], 'text': item.get('text', ''),
              'createdAt': item.get('createdAt'),
-             'complete': not (answering and item['role'] == 'assistant' and index > turn),
+             'complete': item['role'] != 'assistant' or not (_incomplete(item) or answering and index > turn),
+             'partial': item['role'] == 'assistant' and _partial(item),
              **({'inputId': item['inputId']} if item.get('inputId') else {}),
              **({'delivery': item['delivery'].get('status')} if item.get('delivery') else {})}
             for index, item in enumerate(visible)][offset:offset + limit]
@@ -630,6 +676,9 @@ def add_to_draft(service, main, args, origin):
     answer = messages[index]
     if _busy(row) and not any(item.get('role') == 'user' for item in messages[index + 1:]):
         raise AppError('Wait for the side answer to finish.', 409, code='side_chat_busy')
+    if _incomplete(answer):
+        raise AppError('This answer is incomplete. Choose a completed side chat answer.', 409,
+                       code='side_chat_incomplete')
     text = answer.get('text', '')
     if 'selection' in args:
         from .message_interactions import _selection_spans
@@ -644,6 +693,8 @@ def add_to_draft(service, main, args, origin):
     if 'expectedDraft' in args and origin not in {'ui', 'user'}:
         # A text precondition would let a caller test guesses about a private draft.
         raise refuse('Agents use expectedDraftRevision from sideChat.read.')
+    if 'expectedDraftRevision' in args and origin in {'ui', 'user'}:
+        raise AppError('The app supplies expectedDraft, not expectedDraftRevision.')
     if origin in {'ui', 'user'} and service.clients.current.get() not in {None, args['clientId']}:
         raise refuse('Add to the draft of this client.')
     target = _client(service, main['id'], args['clientId'], origin)

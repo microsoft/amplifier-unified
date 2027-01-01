@@ -9,6 +9,7 @@ import hashlib
 import json
 
 from .performance_diagnostics import measured
+from .side_chat import NOT_SIDE_SQL, is_side, refuse
 
 
 def _metadata(directory, keys):
@@ -25,10 +26,10 @@ def _metadata(directory, keys):
 
 
 def _ranked(directory, *, limit=50, offset=0):
-    sql, bound = directory.effective(fields=('id', 'ordinal'))
+    sql, bound = directory.effective(fields=('id', 'ordinal', 'purpose'))
     # Every caller requests a contiguous ordinal range. Select that range
     # directly; assigning a window rank to the entire catalog is redundant.
-    rows = directory.db.execute(sql + ' SELECT id,ordinal FROM directory_rows '
+    rows = directory.db.execute(sql + ' SELECT id,ordinal FROM directory_rows WHERE ' + NOT_SIDE_SQL + ' '
         'ORDER BY ordinal,id LIMIT ? OFFSET ?', (*bound, limit, offset)).fetchall()
     metadata = _metadata(directory, [(row[0], row[1]) for row in rows])
     return [(offset + index, metadata[(identity, ordinal)])
@@ -38,12 +39,14 @@ def _ranked(directory, *, limit=50, offset=0):
 def _overview_rows(directory, selected):
     children, total = [], 0
     if selected is not None:
-        sql, bound = directory.effective(exact_parent=selected, fields=('id', 'ordinal'))
-        selected_rows = directory.db.execute(sql + ' SELECT id,ordinal,count(*) OVER() FROM directory_rows ORDER BY ordinal,id LIMIT 20', bound).fetchall()
+        sql, bound = directory.effective(exact_parent=selected, fields=('id', 'ordinal', 'purpose'))
+        selected_rows = directory.db.execute(sql + ' SELECT id,ordinal,count(*) OVER() FROM directory_rows WHERE '
+                                             + NOT_SIDE_SQL + ' ORDER BY ordinal,id LIMIT 20', bound).fetchall()
         total = selected_rows[0][2] if selected_rows else 0
         children = [(identity, ordinal) for identity, ordinal, _ in selected_rows]
-    sql, bound = directory.effective(fields=('id', 'ordinal', 'session_kind'))
-    sql += ", ranked AS (SELECT id,ordinal,session_kind,ROW_NUMBER() OVER(ORDER BY ordinal,id)-1 AS position FROM directory_rows)"
+    sql, bound = directory.effective(fields=('id', 'ordinal', 'session_kind', 'purpose'))
+    sql += (", ranked AS (SELECT id,ordinal,session_kind,ROW_NUMBER() OVER(ORDER BY ordinal,id)-1 AS position "
+            "FROM directory_rows WHERE " + NOT_SIDE_SQL + ")")
     rows = directory.db.execute(sql + """
         SELECT 0,id,ordinal,position FROM (SELECT * FROM ranked WHERE session_kind='root' ORDER BY position LIMIT 50)
         UNION ALL
@@ -59,9 +62,9 @@ def _overview_rows(directory, selected):
 
 
 def _count(directory, where='1', params=()):
-    sql, bound = directory.effective(fields=('id',) if where == '1' else None)
-    return directory.db.execute(sql + ' SELECT count(*) FROM directory_rows WHERE ' + where,
-                                (*bound, *params)).fetchone()[0]
+    sql, bound = directory.effective(fields=('id', 'purpose') if where == '1' else None)
+    return directory.db.execute(sql + ' SELECT count(*) FROM directory_rows WHERE ' + NOT_SIDE_SQL
+                                + ' AND (' + where + ')', (*bound, *params)).fetchone()[0]
 
 
 def _owner(directory, metadata, state, session_id=None):
@@ -81,9 +84,8 @@ def _owner(directory, metadata, state, session_id=None):
             hydrate(service.data_dir, context, directory.db)
             row = context['sessions'][0]
             row.update(metadata)
-    from .side_chat import is_side, stub
     if is_side(row):
-        return stub(row)
+        raise refuse()
     from .chat_agents import summaries
     row['agentSummary'] = summaries(state, [row], directory=directory)[row['id']][0]
     if session_id is not None:
@@ -145,6 +147,8 @@ def _sessions(directory, state, args, resolve, reference_key, session_id):
         end = offset + len(items)
         return {'path': path, 'revision': state.get('revision'), 'offset': offset, 'type': 'array',
                 'items': items, 'total': total, 'nextOffset': end if end < total else None}
+    if directory.service.side_chats.contains(tokens[1]):
+        raise refuse()
     try:
         position = int(tokens[1])
     except ValueError:
@@ -169,19 +173,22 @@ def _runtime(directory, state, args, resolve, reference_key, session_id):
     from .cold_display import ColdRecord, detached
     controls = directory.service._state.get('runtimeControl', {})
     path = args['path']
+    links = directory.service.side_chats
+    links.load()
     if path == '/runtimeControl':
         offset, limit = _limits(args)
-        sql = "WITH owners AS (SELECT id FROM state_records WHERE kind='runtime' AND value!='null' UNION SELECT value FROM json_each(?))"
-        params = (json.dumps(list(controls)),)
+        sql = ("WITH owners AS (SELECT id FROM (SELECT id FROM state_records WHERE kind='runtime' AND value!='null' "
+               "UNION SELECT value FROM json_each(?)) WHERE id NOT IN (SELECT value FROM json_each(?)))")
+        params = (json.dumps(list(controls)), json.dumps(sorted(links.identities)))
         total = directory.db.execute(sql + ' SELECT count(*) FROM owners', params).fetchone()[0]
         ids = [row[0] for row in directory.db.execute(sql + ' SELECT id FROM owners ORDER BY id LIMIT ? OFFSET ?', (*params, limit, offset))]
     else:
         offset = 0
         ids = [path.split('/')[2].replace('~1', '/').replace('~0', '~')]
+        if links.contains(ids[0]):
+            raise refuse()
     values = {}
     for identity in ids:
-        if directory.service.side_chats.contains(identity):
-            continue
         if identity in controls:
             values[identity] = detached(controls[identity])
         else:

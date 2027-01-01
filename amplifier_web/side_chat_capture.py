@@ -1,8 +1,8 @@
 """The frozen copy of a main chat that a side chat answers from.
 
 Only the prefix up to the boundary recorded under the app lock is validated:
-later appends never fail the copy, while an edit or removal of a captured row
-is retried and then refused.
+later appends and damage after the boundary never fail the copy, while an edit,
+removal or unreadable saved line within it is retried and then refused.
 """
 from __future__ import annotations
 
@@ -50,37 +50,72 @@ def _snapshot(service, main_id):
     return {**scalars, 'messages': [copy.deepcopy(row) for row in main.get('messages', [])]}, rows
 
 
+def _constant(_):
+    raise ValueError('Non-finite JSON number')
+
+
 def _saved_history(service, session):
-    """Read saved history without rejecting appends made after the boundary."""
-    from amplifier_foundation.session.history import SessionHistoryStore
+    """Saved rows up to the first unreadable line, and whether one was found.
+
+    Damage is never repaired or replaced with an older backup: the caller must
+    prove that the whole captured prefix lies before it.
+    """
     from .automatic_history import directory
     from .session_files import sessions_dir
     identity = session.get('nativeIdentity') or session.get('runtimeSessionId') or session['id']
     root = (directory(session) if session.get('nativeProject') else
             sessions_dir(session['workspace']) / identity if session.get('workspace') else None)
     if root is None or not (root / 'transcript.jsonl').exists():
-        return None
-    history = SessionHistoryStore(root, session_id=identity).load(include_events=False)
-    if any(item.source.startswith('transcript') and item.code != 'changed_during_read'
-           for item in history.diagnostics):
-        raise ValueError('The saved transcript needs recovery.')
-    return history.messages
+        return None, False
+    rows = []
+    with (root / 'transcript.jsonl').open('rb') as stream:
+        for raw in stream:
+            if not raw.strip():
+                continue
+            try:
+                row = json.loads(raw, parse_constant=_constant)
+            except (ValueError, RecursionError):
+                return rows, True
+            if not isinstance(row, dict) or not isinstance(row.get('role'), str) or not row['role']:
+                return rows, True
+            rows.append(row)
+    return rows, False
 
 
 def _read_prefix(service, snapshot, boundary):
-    """Canonical rows up to the boundary. Later rows are ignored, never a failure."""
+    """Canonical rows ending at the terminal captured row, holding the captured content."""
     from .conversation_export import messages
-    saved = _saved_history(service, snapshot)
+    if boundary:
+        # Trim first: rows after the boundary can neither fail nor join the copy.
+        resident = snapshot['messages']
+        end = next(index for index in range(len(resident) - 1, -1, -1)
+                   if resident[index].get('id') == boundary[-1]['id'])
+        snapshot = {**snapshot, 'messages': resident[:end + 1]}
+    saved, damaged = _saved_history(service, snapshot)
     rows = messages(service.data_dir, snapshot, saved=saved) if saved is not None else snapshot['messages']
     rows = [row for row in rows if eligible(row)]
     if not boundary:
+        if damaged:
+            raise ValueError('The saved transcript needs recovery.')
         # A native view whose body is not loaded has no resident rows to bound.
         return rows if not snapshot['messages'] else []
-    wanted = set().union(*(_identities(row) for row in boundary))
-    last = next((index for index in range(len(rows) - 1, -1, -1) if _identities(rows[index]) & wanted), None)
+    terminal = _identities(boundary[-1])
+    last = next((index for index in range(len(rows) - 1, -1, -1) if _identities(rows[index]) & terminal), None)
     if last is None:
         raise ValueError('The captured messages are no longer in saved history.')
-    return rows[:last + 1]
+    rows = rows[:last + 1]
+    if damaged and type(rows[-1].get('nativeIndex')) is not int:
+        raise ValueError('The saved transcript needs recovery.')  # Damage is not proven to be later.
+    found = {identity: row for row in rows for identity in _identities(row)}
+    held = []
+    for captured in boundary:
+        row = next((found[identity] for identity in _identities(captured) if identity in found), None)
+        if row is None:
+            raise ValueError('The captured messages are no longer in saved history.')
+        held.append({'id': captured['id'], 'role': row.get('role'), 'text': row.get('text')})
+    if digest(held) != digest(boundary):
+        raise ValueError('Saved history differs from the captured messages.')
+    return rows
 
 
 def _turn_start(snapshot, rows):
