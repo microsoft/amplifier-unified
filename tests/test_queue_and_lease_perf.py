@@ -457,11 +457,90 @@ async def test_client_views_canvas_resolve_and_storage_cleanup_skip_noop_sqlite_
     assert service.db.total_changes == changes_before
     assert 'client-perf-1' not in service.clients.dirty
 
-    # 4. storage_cleanup.store() skips identical rewrites (total_changes == 0)
-    # and persists genuine updates.
+    # 4. storage_cleanup.store() skips identical rewrites (total_changes == 0),
+    # leaves no open transaction, allows immediate concurrent writes, and persists updates.
     storage_cleanup.store(service, 'storage-cleanup-test-key', {'phase': 'ok', 'count': 1})
     changes_after_first = service.db.total_changes
     storage_cleanup.store(service, 'storage-cleanup-test-key', {'phase': 'ok', 'count': 1})
     assert service.db.total_changes == changes_after_first
+    assert service.db.in_transaction is False
+    with closing(sqlite3.connect(service.data_dir / 'app.sqlite3', timeout=1)) as peer:
+        peer.execute("INSERT INTO commands VALUES('peer-check', 'fp', '{}')")
+        peer.commit()
     storage_cleanup.store(service, 'storage-cleanup-test-key', {'phase': 'ok', 'count': 2})
     assert service.db.total_changes == changes_after_first + 1
+    assert service.db.in_transaction is False
+
+
+async def test_concurrent_peer_writes_during_idle_detection_never_poison_idle_cache(service, monkeypatch):
+    # 1. Schedules: peer commits a due schedule between store.list() and final stamp capture.
+    now = [100.0]
+    service.schedules.clock = lambda: now[0]
+    orig_list = service.schedules.store.list
+    injected_sched = [False]
+
+    def list_with_peer_write():
+        rows = orig_list()
+        if not injected_sched[0]:
+            injected_sched[0] = True
+            peer = ScheduleStore(service.data_dir / 'schedules.sqlite3', owner='peer-sched')
+            try:
+                peer.put({
+                    'id': 'sched-race', 'sessionId': 'sess-1', 'status': 'active',
+                    'nextDue': 90.0, 'revision': 1,
+                })
+            finally:
+                peer.close()
+        return rows
+
+    monkeypatch.setattr(service.schedules.store, 'list', list_with_peer_write)
+    await service.schedules.tick()
+    assert injected_sched[0] is True
+    assert service.schedules._can_skip_idle_tick() is False
+
+    # 2. Observations: peer commits an active watch between exists() checks and final stamp capture.
+    orig_exists = service.observations.store.exists
+    injected_obs = [False]
+
+    def exists_with_peer_write(kind, **filters):
+        res = orig_exists(kind, **filters)
+        if kind == 'watch' and not injected_obs[0]:
+            injected_obs[0] = True
+            peer = ObservationStore(service.data_dir / 'observations.sqlite3')
+            try:
+                with peer.transaction():
+                    peer.put('watch', {
+                        'id': 'w-race', 'sessionId': 's-1', 'status': 'active', 'revision': 1,
+                    })
+            finally:
+                peer.close()
+        return res
+
+    monkeypatch.setattr(service.observations.store, 'exists', exists_with_peer_write)
+    await service.observations.tick()
+    assert injected_obs[0] is True
+    assert service.observations._can_skip_idle_wake() is False
+
+    # 3. ExternalReturns: peer commits a pending return between min(due_at) read and final stamp capture.
+    service.external_returns.clock = lambda: 1000.0
+    orig_db_stamp = service.external_returns._db_stamp
+    stamp_calls = [0]
+
+    def stamp_with_peer_write():
+        stamp_calls[0] += 1
+        if stamp_calls[0] == 2:
+            with closing(sqlite3.connect(service.data_dir / 'app.sqlite3', timeout=2)) as peer:
+                peer.execute(
+                    """INSERT INTO external_requested_returns
+                       (id, session_id, participant_id, participant_label, request_id, fingerprint,
+                        purpose, due_at, created_at, updated_at, interruption_revision, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    ('ret-race', 'sess-1', 'p-1', 'Peer', 'req-race', 'fp-race', 'check', 900.0, 900.0, 900.0, 0, 'pending'),
+                )
+                peer.commit()
+        return orig_db_stamp()
+
+    monkeypatch.setattr(service.external_returns, '_db_stamp', stamp_with_peer_write)
+    await service.external_returns.tick()
+    assert stamp_calls[0] == 2
+    assert service.external_returns._can_skip_idle_tick() is False

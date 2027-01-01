@@ -80,7 +80,9 @@ class Schedules:
         stamp = self._db_stamp()
         return stamp is not None and stamp == self._idle_stamp
 
-    def _record_idle_state(self, rows):
+    def _record_idle_state(self, rows, before_stamp):
+        if before_stamp is None:
+            return
         db = self.store.db
         has_active_runs = (
             db.execute(
@@ -98,9 +100,12 @@ class Schedules:
             self._next_due = None
             self._has_active_runs = True
             return
+        after_stamp = self._db_stamp()
+        if after_stamp != before_stamp:
+            return
         self._next_due = min((row['nextDue'] for row in active_rows), default=None)
         self._has_active_runs = False
-        self._idle_stamp = self._db_stamp()
+        self._idle_stamp = after_stamp
 
     async def loop(self):
         while not self.app.closed:
@@ -446,11 +451,12 @@ class Schedules:
                     self.changed()
         from .updates import new_work_paused
         if new_work_paused(self.app.state): return
+        before_stamp = self._db_stamp()
         rows = self.store.list()
         due = [row for row in rows if row['status'] == 'active'
                and row.get('nextDue') is not None and row['nextDue'] <= now]
         if not due:
-            self._record_idle_state(rows)
+            self._record_idle_state(rows, before_stamp)
             return
         if not acquired_fresh and not self.store.renew(now):
             return

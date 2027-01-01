@@ -53,14 +53,13 @@ def record(app, key, default=None):
 
 def store(app, key, value):
     encoded = json.dumps({'commandAction': key, 'result': value})
-    cur = app.db.execute(
-        'INSERT INTO commands VALUES(?,?,?) '
-        'ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint, receipt=excluded.receipt '
-        'WHERE commands.fingerprint != excluded.fingerprint OR commands.receipt != excluded.receipt',
-        (key, key, encoded),
-    )
-    if cur.rowcount:
-        app.db.commit()
+    existing = app.db.execute(
+        'SELECT fingerprint, receipt FROM commands WHERE id=?', (key,),
+    ).fetchone()
+    if existing is not None and existing[0] == key and existing[1] == encoded:
+        return
+    app.db.execute('INSERT OR REPLACE INTO commands VALUES(?,?,?)', (key, key, encoded))
+    app.db.commit()
 
 
 def policy(app):

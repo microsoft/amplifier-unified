@@ -559,6 +559,7 @@ class ExternalReturns:
                     or update_held(self.service)):
                 return []
             now = float(self.clock())
+            before_stamp = self._db_stamp()
             due_rows = [
                 _row_dict(raw)
                 for raw in self.service.db.execute(
@@ -571,8 +572,10 @@ class ExternalReturns:
                 min_due = self.service.db.execute(
                     "SELECT min(due_at) FROM external_requested_returns WHERE status='pending'"
                 ).fetchone()[0]
-                self._next_due_at = float(min_due) if min_due is not None else None
-                self._idle_stamp = self._db_stamp()
+                after_stamp = self._db_stamp()
+                if before_stamp is not None and after_stamp == before_stamp:
+                    self._next_due_at = float(min_due) if min_due is not None else None
+                    self._idle_stamp = after_stamp
                 return []
             claimed_sessions: set[str] = set()
             for row in due_rows:

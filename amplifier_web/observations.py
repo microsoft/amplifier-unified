@@ -270,10 +270,14 @@ class Observations:
             if reason: self.store.review(watch['id'], reason, self.clock())
             self.store.commit(run, outcome, self.clock())
         await self.handoffs()
-        if (not self.store.exists('watch', status='active')
+        before_stamp = self._db_stamp()
+        if (before_stamp is not None
+                and not self.store.exists('watch', status='active')
                 and not self.store.exists('outbox', phases=('pending', 'waiting_worker', 'submitting'))
                 and not self.store.exists('run', phases=('reading',))):
-            self._idle_stamp = self._db_stamp()
+            after_stamp = self._db_stamp()
+            if after_stamp == before_stamp:
+                self._idle_stamp = after_stamp
 
     async def read(self, watch, occurrence, guard):
         descriptor = self.store.get('observer', watch['observerId'])
