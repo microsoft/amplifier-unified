@@ -377,20 +377,33 @@ async def test_mixed_room_stop_failure_and_superseding_send(isolated_env, tmp_pa
         runtime.hold_event.set()
         await asyncio.wait_for(send_task, timeout=10)
 
-        # 2. Deterministic superseded Stop: hold native Stop after interruptionRevision advances,
-        #    send a fresh @soren turn with a pending approval, release Stop -> native settles to 'stopped',
-        #    newer @soren turn completes and its pending approval is NOT expired by the older Stop.
+        # 2. Deterministic Stop boundary tests:
+        #    (a) Approval scoping: gate external_conversations.stop BEFORE approvals.expire(),
+        #        insert an older approval (rev_before) + newer approval (rev_before + 1), release ->
+        #        older MUST expire and newer MUST remain pending.
+        #    (b) Native Stop guard: use a runtime that does NOT emit 'idle' on release, send @soren
+        #        while Stop is in flight -> native MUST settle strictly to 'stopped' (not 'stopping').
         runtime.fail_stop = False
-        stop_entered = asyncio.Event()
-        stop_release = asyncio.Event()
-        orig_stop = runtime.stop
+        stop_gate = asyncio.Event()
+        stop_reached = asyncio.Event()
+        orig_ext_stop = app.external_conversations.stop
+        orig_runtime_send = runtime.send
 
-        async def blocking_stop(target_sid, *, reason='stopped'):
-            stop_entered.set()
-            await stop_release.wait()
-            await orig_stop(target_sid, reason=reason)
+        async def gated_ext_stop(target_sid, *, interruption_revision=None):
+            stop_reached.set()
+            await stop_gate.wait()
+            return await orig_ext_stop(target_sid, interruption_revision=interruption_revision)
 
-        runtime.stop = blocking_stop
+        async def silent_hold_send(target_session, text, input_id, emit):
+            runtime.sent.append((target_session['id'], text, input_id))
+            if runtime.hold_event is not None:
+                if runtime.entered_hold is not None:
+                    runtime.entered_hold.set()
+                await runtime.hold_event.wait()
+            # Intentionally emit nothing on release so ONLY Stop's 'stopped' event settles native!
+
+        app.external_conversations.stop = gated_ext_stop
+        runtime.send = silent_hold_send
         runtime.hold_event = asyncio.Event()
         runtime.entered_hold = asyncio.Event()
         active_local = asyncio.create_task(app.dispatch(
@@ -401,32 +414,69 @@ async def test_mixed_room_stop_failure_and_superseding_send(isolated_env, tmp_pa
         rev_before = session.get('interruptionRevision', 0)
         await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-race-1')
         assert session['interruptionRevision'] == rev_before + 1
-        await asyncio.wait_for(stop_entered.wait(), timeout=5)
+        await asyncio.wait_for(stop_reached.wait(), timeout=5)
 
-        # Admit a newer @soren turn (revision == rev_before + 1) and register a pending approval for it.
+        # Register BOTH an older pending approval (rev_before) and a newer one (rev_before + 1)
+        # BEFORE external_conversations.stop reaches approvals.expire().
+        older_turn = type('T', (), {'revision': rev_before})()
+        newer_turn = type('T', (), {'revision': rev_before + 1})()
+        loop = asyncio.get_running_loop()
+        older_future, newer_future = loop.create_future(), loop.create_future()
+        older_card = {'id': 'external:old-1', 'source': 'external', 'status': 'pending', 'toolCall': {'toolCallId': 'tc-old'}}
+        newer_card = {'id': 'external:new-1', 'source': 'external', 'status': 'pending', 'toolCall': {'toolCallId': 'tc-new'}}
+        app.external_conversations.approvals.pending['external:old-1'] = (
+            sid, 'soren', older_turn, None, older_future, older_card,
+        )
+        app.external_conversations.approvals.pending['external:new-1'] = (
+            sid, 'soren', newer_turn, None, newer_future, newer_card,
+        )
+        # Admit a newer @soren turn while Stop is still gated.
         await app.dispatch(
             'conversation.send', {'sessionId': sid, 'text': 'Fresh after stop', 'recipientAgentId': 'soren'},
             command_id='msg-ext-after-stop',
         )
-        newer_turn = type('T', (), {'revision': session['interruptionRevision']})()
-        newer_future = asyncio.get_running_loop().create_future()
-        newer_card = {'id': 'external:new-1', 'source': 'external', 'status': 'pending', 'toolCall': {'toolCallId': 'tc-new'}}
-        app.external_conversations.approvals.pending['external:new-1'] = (
-            sid, 'soren', newer_turn, None, newer_future, newer_card,
-        )
-        # Release the older Stop: native must settle to 'stopped' (not stay 'stopping'),
-        # newer approval must stay 'pending', and Soren must answer the newer input.
-        stop_release.set()
+        # Release the gated Stop and silent native send.
+        stop_gate.set()
         runtime.hold_event.set()
         await asyncio.wait_for(active_local, timeout=10)
-        await until(lambda: not app.external_conversations.shared.turns and participants_for(session)[0]['status'] != 'stopping')
-        assert participants_for(session)[0]['status'] in {'stopped', 'idle'}
+        await until(lambda: not app.external_conversations.shared.turns and participants_for(session)[0]['status'] == 'stopped')
+        assert participants_for(session)[0]['status'] == 'stopped'
+        assert older_card['status'] == 'expired'
         assert newer_card['status'] == 'pending' and not newer_future.done()
+        app.external_conversations.approvals.pending.pop('external:old-1', None)
         app.external_conversations.approvals.pending.pop('external:new-1', None)
         delivery = await app.dispatch('conversation.delivery', {'sessionId': sid, 'inputId': 'msg-ext-after-stop'})
         assert delivery['result']['participants'][0]['state'] == 'accepted'
         assert any(
             m.get('agentId') == 'soren' and 'Fresh after stop' in m.get('text', '')
+            for m in session['messages']
+        )
+
+        # (c) Superseded Stop (broadcast arrives before gated _stop runs) MUST still cancel older external turns
+        #     without cancelling the newer broadcast turn.
+        app.external_conversations.stop = orig_ext_stop
+        runtime.send = orig_runtime_send
+        runtime.hold_event = None
+        stop_fn_gate = asyncio.Event()
+        stop_fn_reached = asyncio.Event()
+        orig_app_stop = app._stop
+
+        async def gated_app_stop(target_sid, boundary=None, current=None):
+            stop_fn_reached.set()
+            await stop_fn_gate.wait()
+            return await orig_app_stop(target_sid, boundary=boundary, current=current)
+
+        app._stop = gated_app_stop
+        await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'wait-for-stop'}, command_id='msg-sup-old')
+        await until(lambda: bool(session.get('externalStreams')))
+        await app.dispatch('conversation.stop', {'sessionId': sid}, command_id='stop-sup-1')
+        await asyncio.wait_for(stop_fn_reached.wait(), timeout=5)
+        # Supersede Stop with a fresh broadcast before _stop runs.
+        await app.dispatch('conversation.send', {'sessionId': sid, 'text': 'Superseding broadcast'}, command_id='msg-sup-new')
+        stop_fn_gate.set()
+        await until(lambda: not app.external_conversations.shared.turns and session['status'] == 'idle')
+        assert any(
+            m.get('agentId') == 'soren' and 'Superseding broadcast' in m.get('text', '')
             for m in session['messages']
         )
     finally:
@@ -605,6 +655,10 @@ async def test_mixed_room_broadcast_unknown_pending_and_late_reconciliation(isol
         assert reconciled['result']['nativeDelivery']['delivery'] == 'accepted'
         msg_reconciled = next(m for m in session['messages'] if m.get('inputId') == 'msg-bcast-unknown')
         assert msg_reconciled['nativeDelivery']['status'] == 'accepted'
+        saved_row = app.db.execute('SELECT receipt FROM commands WHERE id=?', ('msg-bcast-unknown',)).fetchone()
+        saved_receipt = json.loads(saved_row[0])
+        assert saved_receipt['delivery'] == 'accepted'
+        assert saved_receipt['nativeDelivery'] == {'status': 'accepted'}
 
         # 2. RuntimeOperationPending on broadcast is propagated (not swallowed).
         runtime.fail_with = RuntimeOperationPending('ack timed out')
@@ -615,6 +669,30 @@ async def test_mixed_room_broadcast_unknown_pending_and_late_reconciliation(isol
                 command_id='msg-bcast-pending',
             )
         await until(lambda: not app.external_conversations.shared.turns)
+
+        # 3. Queued broadcast where native returns queueDeferred does NOT delete the room message or replay external peers.
+        from amplifier_web.queued_delivery import deliver as deliver_queued, materialize as materialize_queued
+        runtime.fail_with = None
+
+        async def defer_native_send(target_session, text, input_id, emit):
+            return {'accepted': False, 'queueDeferred': True, 'effect': 'none'}
+
+        runtime.send = defer_native_send
+        item = {'id': 'q-bcast-def', 'text': 'Queued broadcast deferred', 'attachments': []}
+        async with app.lock:
+            snap, prev = materialize_queued(app, session, item, {})
+        await deliver_queued(app, snap, item, {}, prev)
+        await until(lambda: not app.external_conversations.shared.turns)
+        # Public message remains intact and Soren answered cleanly without crashing or re-queuing.
+        assert any(m.get('inputId') == 'q-bcast-def' for m in session['messages'])
+        assert not any(q.get('id') == 'q-bcast-def' for q in session.get('queuedMessages', {}).get('items', []))
+        assert any(m.get('agentId') == 'soren' and 'Queued broadcast deferred' in m.get('text', '') for m in session['messages'])
+
+        # 4. MixedRoomAdapter.restore() marks an in-flight native participant 'interrupted' (matching native restore).
+        session['participants'][0]['status'] = 'working'
+        adapter_for(app, session).restore(session)
+        assert participants_for(session)[0]['status'] == 'interrupted'
+        assert session['status'] == 'interrupted'
     finally:
         await app.close()
 
@@ -730,6 +808,31 @@ def test_mixed_room_helpers_unit_status_and_prompt_bounds():
     assert '<' not in raw_json  # '<' escaped as \u003c so </peer_messages_json> cannot be forged
     # Strict small budget that cannot fit any entry returns original text unchanged.
     assert mixed_native_prompt(session, 'Next question', 'in-next', max_chars=20) == 'Next question'
+
+    # Unconfirmed native deliveries ('failed', 'unknown', 'sending', missing) MUST NOT advance
+    # last_native_seq; ONLY 'accepted' advances it.
+    for unconfirmed in ({'status': 'failed'}, {'status': 'unknown'}, {'status': 'sending'}, None):
+        probe_session = {
+            'id': 'conv-anchor',
+            'participants': session['participants'],
+            'messages': [
+                {'id': 'e0', 'role': 'assistant', 'source': 'external', 'agentId': 'soren', 'agentLabel': 'Soren', 'roomSequence': 1, 'text': 'Earlier Soren'},
+                {'id': 'u1', 'role': 'user', 'inputId': 'in-u1', 'roomSequence': 2, 'text': 'Unconfirmed', **({'delivery': unconfirmed} if unconfirmed else {})},
+                {'id': 'u2', 'role': 'user', 'inputId': 'in-u2', 'roomSequence': 3, 'text': 'Now'},
+            ],
+        }
+        p_out = mixed_native_prompt(probe_session, 'Now', 'in-u2', max_chars=2000)
+        assert 'Earlier Soren' in p_out
+    accepted_session = {
+        'id': 'conv-anchor-ok',
+        'participants': session['participants'],
+        'messages': [
+            {'id': 'e0', 'role': 'assistant', 'source': 'external', 'agentId': 'soren', 'agentLabel': 'Soren', 'roomSequence': 1, 'text': 'Earlier Soren'},
+            {'id': 'u1', 'role': 'user', 'inputId': 'in-u1', 'roomSequence': 2, 'delivery': {'status': 'accepted'}, 'text': 'Confirmed'},
+            {'id': 'u2', 'role': 'user', 'inputId': 'in-u2', 'roomSequence': 3, 'text': 'Now'},
+        ],
+    }
+    assert mixed_native_prompt(accepted_session, 'Now', 'in-u2', max_chars=2000) == 'Now'
 
     # Race order: user(1), soren(2), local(3), user(4) -> soren(2) MUST still be included!
     race_session = {

@@ -474,7 +474,7 @@ def mixed_native_prompt(session, text: str, input_id: str, *, max_chars: int = 8
         if (
             row.get('role') == 'user'
             and row.get('recipientAgentId') in {None, LOCAL_PARTICIPANT_ID}
-            and (row.get('delivery') or {}).get('status') != 'failed'
+            and (row.get('delivery') or {}).get('status') == 'accepted'
         ):
             last_native_seq = max(last_native_seq, seq)
     candidates = [

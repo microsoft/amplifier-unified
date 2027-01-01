@@ -399,7 +399,9 @@ class MixedRoomAdapter(NativeLoopAdapter):
                 # Derive status from authoritative native delivery evidence: only
                 # 'failed' when non-delivery was established by _send_native().
                 recorded = (msg.get('delivery') or {}).get('status') if isinstance(msg, dict) else None
-                if recorded in {'failed', 'unknown', 'accepted'}:
+                if recorded == 'accepted':
+                    outcome = {'status': 'accepted'}
+                elif recorded in {'failed', 'unknown'}:
                     outcome['status'] = recorded
                 if msg is not None:
                     msg['nativeDelivery'] = outcome

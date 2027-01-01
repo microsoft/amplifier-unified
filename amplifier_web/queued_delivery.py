@@ -117,9 +117,12 @@ def materialize(service, session, item, captured, *, manual=False):
 async def deliver(service, session, item, captured, previous):
     """A positive no-effect idle refusal may return to waiting; ambiguity cannot."""
     result = await service._send(session, item['text'], item['id'], previous, True)
-    native_res = result.get('nativeDelivery') if isinstance(result, dict) and isinstance(result.get('nativeDelivery'), dict) else None
-    deferred_result = native_res if (native_res and native_res.get('queueDeferred')) else result
-    if isinstance(deferred_result, dict) and deferred_result.get('queueDeferred') and deferred_result.get('effect') == 'none':
+    # Only roll back and re-queue when the ENTIRE send had no effect (pure native
+    # or @local-only). On a mixed broadcast ('nativeDelivery' present), external
+    # delivery already ran concurrently; deleting the public message would break
+    # in-flight external peers or replay the broadcast to them on re-drain.
+    if (isinstance(result, dict) and 'nativeDelivery' not in result
+            and result.get('queueDeferred') and result.get('effect') == 'none'):
         from .message_queue import restore_after_no_effect
         async with service.lock:
             current = service._session(session['id'], hydrate=False)
