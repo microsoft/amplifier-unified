@@ -8444,7 +8444,7 @@ class AppService:
                             raise AppError("The Amplifier turn ended without a completed response.")
                     if session["status"] == "read-only":
                         raise AppError("This conversation is in use elsewhere. Choose Continue here to resume.", 409, code="session_busy")
-                    if session["status"] in {"error", "stopped", "interrupted"}:
+                    if self._native_status(session) in {"error", "stopped", "interrupted"}:
                         raise AppError(session.get("error", "Execution ended before the response completed."))
                     await queue.get()
         finally:
