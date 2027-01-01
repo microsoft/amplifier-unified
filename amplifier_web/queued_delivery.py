@@ -84,12 +84,18 @@ def materialize(service, session, item, captured, *, manual=False):
         delivery={'status': 'sending'}, interruptionRevision=session.get('interruptionRevision', 0),
         **({'queuedTurnOnly': True} if not manual else {}))
     promote_human_post(session, message, post)
-    if not manual:
-        from .execution import ensure_turn
-        ensure_turn(session, identity, item['text'])
-    service._activity(session, 'processing', 'Preparing your message',
-                      reset=session['status'] not in {'working', 'starting'})
-    session['status'] = 'working'
+    adapter = service.adapter_for(session)
+    if adapter.shared:
+        mention = item.get('recipientAgentId')
+        adapter.prepare_send(session, message, {'recipientAgentId': mention} if mention else {})
+        adapter.admit_send(session, message, item['text'], identity)
+    else:
+        if not manual:
+            from .execution import ensure_turn
+            ensure_turn(session, identity, item['text'])
+        service._activity(session, 'processing', 'Preparing your message',
+                          reset=session['status'] not in {'working', 'starting'})
+        session['status'] = 'working'
     snapshot = copy.deepcopy(session)
     # The native owner admits manual Send now into active work with its mounted
     # settings. If idle, ordinary preparation uses this input's queued choices;
@@ -111,7 +117,12 @@ def materialize(service, session, item, captured, *, manual=False):
 async def deliver(service, session, item, captured, previous):
     """A positive no-effect idle refusal may return to waiting; ambiguity cannot."""
     result = await service._send(session, item['text'], item['id'], previous, True)
-    if isinstance(result, dict) and result.get('queueDeferred') and result.get('effect') == 'none':
+    # Only roll back and re-queue when the ENTIRE send had no effect (pure native
+    # or @local-only). On a mixed broadcast ('nativeDelivery' present), external
+    # delivery already ran concurrently; deleting the public message would break
+    # in-flight external peers or replay the broadcast to them on re-drain.
+    if (isinstance(result, dict) and 'nativeDelivery' not in result
+            and result.get('queueDeferred') and result.get('effect') == 'none'):
         from .message_queue import restore_after_no_effect
         async with service.lock:
             current = service._session(session['id'], hydrate=False)

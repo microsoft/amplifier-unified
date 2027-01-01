@@ -131,6 +131,12 @@ def enqueue(service, session, args, input_id, origin):
         item['replyTo'] = quote
     if 'via' in args:
         captured['queueVia'] = args['via']
+    if args.get('recipientAgentId') is not None:
+        from .conversation_participants import is_mixed_conversation, participant_by_id
+        if is_mixed_conversation(session):
+            if participant_by_id(session, args['recipientAgentId']) is None:
+                raise AppError('Choose an agent in this conversation for the mention.', 409)
+            item['recipientAgentId'] = args['recipientAgentId']
     # All validation and copying precede mutation. This stores no transcript or
     # native input; the ordinary service commit saves queue and drafts together.
     _commit(session, queue, [*queue['items'], item], {**private, input_id: captured})
@@ -241,7 +247,7 @@ def dispatch(service, session, action, args):
             raise AppError('Your draft has other content. Finish or clear it before editing this waiting message.',
                            409, code='draft_not_empty')
         draft = {'text': item['text'], 'attachmentIds': [row['id'] for row in item['attachments']]}
-        for key in ('document', 'replyTo'):
+        for key in ('document', 'replyTo', 'recipientAgentId'):
             if key in item:
                 draft[key] = copy.deepcopy(item[key])
         # Save the transfer itself, not just its HTTP response: closing the page

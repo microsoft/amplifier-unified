@@ -561,7 +561,7 @@ def prepare(service, args, origin, caller_session_id, *, prepared_identity=None,
     )
     exec_id = args.get('executionSessionId')
     if exec_id is not None:
-        if args.get('externalAgentId') or args.get('externalAgentIds'):
+        if (args.get('externalAgentId') or args.get('externalAgentIds')) and not args.get('includeLocalAgent'):
             raise ValueError('External chats bind their remote execution session automatically.')
         _require_fresh_identity(
             service,

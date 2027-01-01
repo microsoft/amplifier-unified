@@ -72,7 +72,8 @@ class SharedConversations:
     def message(session, identity):
         return next((row for row in reversed(session['messages']) if row['id'] == identity), None)
 
-    def capture(self, session, message, mention=None):
+    def capture(self, session, message, mention=None, *, skip_external=False):
+        from .conversation_participants import LOCAL_PARTICIPANT_ID, is_mixed_conversation
         if 'roomSequence' in message:
             return
         room = self.room(session)
@@ -80,22 +81,27 @@ class SharedConversations:
         message['roomSequence'] = room['sequence']
         if mention:
             message['mentionedAgentIds'] = [mention]
-        if message['role'] == 'user':
+        native_targeted = is_mixed_conversation(session) and mention in {None, LOCAL_PARTICIPANT_ID}
+        if message['role'] == 'user' and not native_targeted:
+            # On mixed rooms where native Amplifier will run, keep message['delivery']
+            # owned by the native delivery state machine ('sending' -> 'accepted'/'failed'/'unknown')
+            # instead of pre-marking it accepted before native admission is confirmed.
             message['delivery'] = {'status': 'accepted', 'scope': 'conversation'}
-        for participant in session['externalAgent']['participants']:
-            identity = participant['id']
-            if identity == message.get('agentId'):
-                continue
-            turn = self.turns.get((session['id'], identity))
-            state = 'observing' if message.get('agentId') and turn else 'pending'
-            room['deliveries'].append({
-                'id': str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session['id']}:{message['id']}:{identity}")),
-                'sourceMessageId': message['id'], 'inputId': message.get('inputId', message['id']),
-                'sequence': message['roomSequence'], 'agentId': identity, 'state': state,
-                'interruptionRevision': session.get('interruptionRevision', 0),
-            })
-            if state == 'observing':
-                self.service._task(self._aware(session['id'], turn, room['deliveries'][-1]['id']))
+        if not skip_external:
+            for participant in session['externalAgent']['participants']:
+                identity = participant['id']
+                if identity == message.get('agentId'):
+                    continue
+                turn = self.turns.get((session['id'], identity))
+                state = 'observing' if message.get('agentId') and turn else 'pending'
+                room['deliveries'].append({
+                    'id': str(uuid.uuid5(uuid.NAMESPACE_URL, f"{session['id']}:{message['id']}:{identity}")),
+                    'sourceMessageId': message['id'], 'inputId': message.get('inputId', message['id']),
+                    'sequence': message['roomSequence'], 'agentId': identity, 'state': state,
+                    'interruptionRevision': session.get('interruptionRevision', 0),
+                })
+                if state == 'observing':
+                    self.service._task(self._aware(session['id'], turn, room['deliveries'][-1]['id']))
         # Keep unresolved work and a bounded diagnostic tail. Source messages
         # remain canonical even after completed delivery details age out.
         completed = [row for row in room['deliveries'] if row['state'] not in {'pending', 'observing', 'evaluating', 'sending', 'unknown'}]
@@ -105,25 +111,36 @@ class SharedConversations:
         session['externalAgent']['pendingCount'] = sum(row['state'] in {'pending', 'observing'} for row in room['deliveries'])
 
     def guard(self, session, args):
+        from .conversation_participants import participant_by_id
         mention = args.get('recipientAgentId')
-        if mention and not any(row['id'] == mention for row in session['externalAgent']['participants']):
+        if mention and participant_by_id(session, mention) is None:
             raise AppError('Choose an agent in this conversation for the mention.', 409)
         if self.closing or self.owner.closing:
             raise AppError('The conversation host is closing. Nothing was accepted.', 409)
 
     def _status(self, session):
+        from .conversation_participants import (
+            is_mixed_conversation,
+            mixed_room_status,
+            sync_mixed_participant_bindings,
+        )
         active = any(sid == session['id'] for sid, _ in self.turns)
         pending = any(row['state'] in {'pending', 'observing'} for row in self.room(session)['deliveries'])
         session['externalAgent']['pendingCount'] = sum(row['state'] in {'pending', 'observing'} for row in self.room(session)['deliveries'])
         external = session['externalAgent']
-        status = 'working' if active or pending else 'idle'
+        ext_status = 'working' if active or pending else 'idle'
         participants = external['participants']
-        if status == 'idle' and participants and all(row.get('status') == 'error' for row in participants):
-            status = 'error'
+        if ext_status == 'idle' and participants and all(row.get('status') == 'error' for row in participants):
+            ext_status = 'error'
             external['error'] = 'All participants reported delivery failures. Check the agent connections and room context address.'
         else:
             external.pop('error', None)
-        session['status'] = external['status'] = status
+        external['status'] = ext_status
+        sync_mixed_participant_bindings(session)
+        if is_mixed_conversation(session):
+            session['status'] = mixed_room_status(session, external_active=active, external_pending=pending)
+        else:
+            session['status'] = ext_status
 
     def _record(self, session, delivery, state):
         delivery['state'] = state
@@ -181,12 +198,16 @@ class SharedConversations:
             settle_activity(session)
 
     async def send(self, session, input_id, preserve_draft=False):
+        from .conversation_participants import LOCAL_PARTICIPANT_ID, is_mixed_conversation
         async with self.service.lock:
             current = self.service._session(session['id'])
             message = next(row for row in current['messages'] if row.get('inputId') == input_id and row['role'] == 'user')
-            # Public acceptance and participation have separate receipts.
-            self.service._delivery(current, input_id, 'accepted')
-            message['delivery']['scope'] = 'conversation'
+            native_targeted = is_mixed_conversation(current) and message.get('recipientAgentId') in {None, LOCAL_PARTICIPANT_ID}
+            if not native_targeted:
+                # Public acceptance and participation have separate receipts.
+                self.service._delivery(current, input_id, 'accepted')
+                if isinstance(message.get('delivery'), dict):
+                    message['delivery']['scope'] = 'conversation'
             self.service._clear_sent_draft(current, message, message['text'], preserve_draft)
             self._schedule(current)
             self.service._publish_changes(sessions={current['id']}, globals={'view'})
@@ -207,6 +228,21 @@ class SharedConversations:
     def _delivery(self, session, turn):
         return next(row for row in self.room(session)['deliveries'] if row['id'] == turn.delivery_id)
 
+    @staticmethod
+    def _source_proof(message):
+        """Immutable source identity/content snapshot, independent of mutable delivery receipts."""
+        if not isinstance(message, dict):
+            return None
+        return {
+            'id': message.get('id'),
+            'role': message.get('role'),
+            'text': message.get('text'),
+            'roomSequence': message.get('roomSequence'),
+            'recipientAgentId': message.get('recipientAgentId'),
+            'mentionedAgentIds': copy.deepcopy(message.get('mentionedAgentIds')),
+            'attachments': copy.deepcopy(message.get('attachments')),
+        }
+
     def _valid(self, session, turn):
         return (not turn.stop and self.turns.get((session['id'], turn.agent_id)) is turn
                 and session.get('interruptionRevision', 0) == turn.revision)
@@ -224,10 +260,11 @@ class SharedConversations:
         return identity or 'source:' + origin, known
 
     def _context(self, session, delivery):
+        from .conversation_participants import participants_for
         source = self.message(session, delivery['sourceMessageId'])
         rows, remaining, truncated = [], 24000, []
         actors = {row['id']: {'id': row['id'], 'name': row['label'], 'is_agent': True}
-                  for row in session['externalAgent']['participants']}
+                  for row in participants_for(session)}
         recent = session['messages'][-32:]
         candidates = [source, *(row for row in reversed(recent)
                                 if row.get('roomSequence') and not row.get('partial') and row['id'] != source['id'])]
@@ -333,9 +370,11 @@ class SharedConversations:
                     return  # This source is still known-unsubmitted and pending.
                 source = self.message(session, delivery['sourceMessageId'])
                 context, coverage = self._context(session, delivery)
-                source_proof = copy.deepcopy(source)
+                source_proof = self._source_proof(source)
                 self._record(session, delivery, 'evaluating')
                 self.participant(session, turn.agent_id)['status'] = 'listening'
+                from .conversation_participants import sync_mixed_participant_bindings
+                sync_mixed_participant_bindings(session)
                 turn.attempted = True
                 self.service._publish_changes(sessions={sid})
             offer = await turn.participant.attention(context, int(source['createdAt'] * 1000))
@@ -351,7 +390,7 @@ class SharedConversations:
                 if not self._valid(session, turn):
                     raise asyncio.CancelledError()
                 delivery = self._delivery(session, turn)
-                if self.message(session, delivery['sourceMessageId']) != source_proof:
+                if self._source_proof(self.message(session, delivery['sourceMessageId'])) != source_proof:
                     self._record(session, delivery, 'failed')
                     return
                 self.owner.selected(session, turn.agent_id)  # Recheck the current endpoint after attention awaits.
@@ -359,10 +398,12 @@ class SharedConversations:
                 if not speak:
                     self._record(session, delivery, 'listening')
                     binding['status'] = 'idle'
+                    sync_mixed_participant_bindings(session)
                     self.service._publish_changes(sessions={sid})
                     return
                 self._record(session, delivery, 'sending')
                 binding['status'] = 'working'
+                sync_mixed_participant_bindings(session)
                 turn.speaking = True
                 self.service._publish_changes(sessions={sid})
             prompt = ('Participate in this shared conversation as ' + turn.agent_id + '. '
@@ -529,14 +570,18 @@ class SharedConversations:
             self._schedule(session)
             self.service._publish_changes(sessions={key[0]})
 
-    async def stop(self, sid):
+    async def stop(self, sid, *, interruption_revision=None):
         async with self.service.lock:
             session = self.service._session(sid)
-            turns = [turn for (room, _), turn in self.turns.items() if room == sid]
+            turns = [
+                turn for (room, _), turn in self.turns.items()
+                if room == sid and (interruption_revision is None or turn.revision < interruption_revision)
+            ]
             for turn in turns:
                 turn.stop = True
+            cutoff = interruption_revision if interruption_revision is not None else session.get('interruptionRevision', 0)
             for delivery in self.room(session)['deliveries']:
-                if delivery['state'] in {'pending', 'observing'} and delivery['interruptionRevision'] != session.get('interruptionRevision', 0):
+                if delivery['state'] in {'pending', 'observing'} and delivery['interruptionRevision'] < cutoff:
                     self._record(session, delivery, 'cancelled')
             self.service._publish_changes(sessions={sid})
         await asyncio.gather(*(self._cancel(turn) for turn in turns))
