@@ -918,6 +918,37 @@ async def test_mixed_room_draft_validation_and_access_set_native_propagation(iso
         assert session.get('configurationPending') is True
         assert session.get('configurationPendingRevision', 0) >= 1
         assert sid in refreshes
+
+        # Participant-only native executionSessionId (no runtimeSessionId) must match across
+        # access_mode.execution_id() and conversation.delivery (@local native receipt + probe).
+        from amplifier_web.access_mode import execution_id as access_execution_id
+        exec_id = session['participants'][0]['executionSessionId']
+        session.pop('runtimeSessionId', None)
+        assert access_execution_id(session) == exec_id
+        probed = []
+
+        async def fake_delivery(probe_session, probe_input_id):
+            probed.append((probe_session.get('participants')[0]['executionSessionId'], probe_input_id))
+            return 'accepted'
+
+        runtime.delivery = fake_delivery
+        session['messages'].append({
+            'id': 'u-local-only',
+            'role': 'user',
+            'inputId': 'in-local-delivery',
+            'roomSequence': 1,
+            'recipientAgentId': 'local',
+            'text': 'Ping Amplifier',
+            'delivery': {'status': 'unknown'},
+        })
+        delivery_receipt = await app.dispatch(
+            'conversation.delivery',
+            {'sessionId': sid, 'inputId': 'in-local-delivery'},
+        )
+        assert delivery_receipt['accepted'] is True
+        assert delivery_receipt['result']['delivery'] == 'accepted'
+        assert delivery_receipt['result']['source']['nativeIdentity'] == exec_id
+        assert probed == [(exec_id, 'in-local-delivery')]
     finally:
         await app.close()
 

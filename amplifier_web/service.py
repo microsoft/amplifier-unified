@@ -5812,18 +5812,23 @@ class AppService:
         return await self.adapter_for(self._session(sid, hydrate=False)).check_delivery(sid, input_id)
 
     async def _check_native_delivery(self, sid, input_id):
+        from .conversation_participants import native_execution_id
         from .message_delivery import find_message, receipt_delivery, receipt_mapping
         from .session_files import validate_id
+
+        def native_identity_for(session):
+            return native_execution_id(session) or session['id']
 
         def source_anchor(session):
             workspace = session.get('workspace')
             if not isinstance(workspace, str) or not workspace or not Path(workspace).is_absolute():
                 return None  # Never infer a native source from the process directory.
             try:
-                validate_id(session.get('runtimeSessionId') or session.get('nativeIdentity') or session['id'])
+                exec_id = native_identity_for(session)
+                validate_id(exec_id)
             except (KeyError, ValueError):
                 return None
-            return tuple(session.get(key) for key in ('id', 'workspace', 'runtimeSessionId', 'nativeIdentity'))
+            return (session.get('id'), workspace, exec_id)
 
         def saved_evidence(session):
             question = self.questions.for_input(sid, input_id)
@@ -5862,8 +5867,7 @@ class AppService:
         def result(status, session, message=None):
             value = {'sessionId': sid, 'inputId': input_id, 'delivery': status,
                      'source': {'workspace': session.get('workspace') or None,
-                                'nativeIdentity': session.get('runtimeSessionId') or
-                                session.get('nativeIdentity') or session['id']}}
+                                'nativeIdentity': native_identity_for(session)}}
             if message and message.get('steering'):
                 return {**value, 'steering': copy.deepcopy(message['steering']),
                         'message': 'Steering status: ' + message['steering']['disposition'] + '. This correction is bound to its original run and was not sent again.'}
@@ -5882,6 +5886,8 @@ class AppService:
             # The native receipt probe needs identity, not a copy of the entire
             # transcript, execution tree and accumulated tool output.
             session = {key: view.get(key) for key in ('id', 'workspace', 'runtimeSessionId', 'nativeIdentity')}
+            if view.get('participants') is not None:
+                session['participants'] = copy.deepcopy(view['participants'])
             message, status, protected, conflict, _ = saved_evidence(view)
             message = copy.deepcopy(message)
         if protected:
