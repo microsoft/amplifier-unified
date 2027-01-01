@@ -1349,14 +1349,25 @@
           "id": "linked-instances",
           "title": "Linked instances",
           "scope": "Connections between Amplifiers",
-          "readActions": [],
-          "writeActions": [],
+          "readActions": [
+            "remoteInstall.discover",
+            "remoteInstall.probe",
+            "remoteInstall.plan",
+            "remoteInstall.status"
+          ],
+          "writeActions": [
+            "remoteInstall.apply"
+          ],
           "keywords": [
             "another Amplifier",
             "remote computer",
             "linked service",
             "Desktop Companion",
-            "Tempo"
+            "Tempo",
+            "set up another Linux computer",
+            "SSH",
+            "Tailscale",
+            "remote install"
           ],
           "sections": [
             {
@@ -1366,10 +1377,19 @@
                   "label": "Connections between Amplifiers",
                   "keywords": [
                     "link computer",
-                    "remote"
+                    "remote",
+                    "install on Linux",
+                    "SSH"
                   ],
-                  "readActions": [],
-                  "writeActions": []
+                  "readActions": [
+                    "remoteInstall.discover",
+                    "remoteInstall.probe",
+                    "remoteInstall.plan",
+                    "remoteInstall.status"
+                  ],
+                  "writeActions": [
+                    "remoteInstall.apply"
+                  ]
                 }
               ]
             }
