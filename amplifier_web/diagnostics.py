@@ -147,6 +147,7 @@ class Diagnostics:
         self._cached_summary=None;self._cached_summary_generation=None;self._cached_summary_at=0.0
         self._last_retention_at=0.0;self._retention_key=None
         self._last_revisions=None;self._db_identity=None
+        self._delivery_idle={};self._delivery_db_identity=None;self._delivery_generation=0
         self.storage_ready=False
         try:self._initialize_storage()
         except (OSError,sqlite3.Error,ValueError):self.storage_error=True
@@ -193,6 +194,9 @@ class Diagnostics:
         with self._summary_lock:
             self._db_identity=None
             self._last_revisions=None
+            self._delivery_idle.clear()
+            self._delivery_db_identity=None
+            self._delivery_generation+=1
         self._mark_summary_dirty()
 
     def _file_identity(self):
@@ -213,7 +217,14 @@ class Diagnostics:
 
     def invalidate_summary(self):
         self.capture_metadata_cache.clear_indexed()
+        self._clear_delivery_idle()
         self._mark_summary_dirty()
+
+    def _clear_delivery_idle(self):
+        with self._summary_lock:
+            self._delivery_idle.clear()
+            self._delivery_db_identity=None
+            self._delivery_generation+=1
 
     def _mark_summary_dirty(self):
         with self._summary_lock:
@@ -248,6 +259,9 @@ class Diagnostics:
         with self._summary_lock:
             self._db_identity=None
             self._last_revisions=None
+            self._delivery_idle.clear()
+            self._delivery_db_identity=None
+            self._delivery_generation+=1
         self._mark_summary_dirty()
 
     def _unavailable_summary(self):
@@ -423,6 +437,10 @@ class Diagnostics:
         with self._summary_lock:
             self._db_identity=after_identity if stable else None
             self._last_revisions=revisions
+            if items or changed or replaced or before_identity!=after_identity:
+                self._delivery_idle.clear()
+                self._delivery_db_identity=None
+                self._delivery_generation+=1
         if changed:
             self._mark_summary_dirty()
         return changed
@@ -459,10 +477,45 @@ class Diagnostics:
             return {'type':exc.error_type,'statusCode':exc.status_code}
         return {'type':'configuration' if isinstance(exc,ValueError) else 'connection_error'}
 
+    def _delivery_due(self,dest):
+        if not self.storage_ready or not self.config['enabled'] or not dest['enabled']:
+            return False
+        key=(dest['id'],route_revision(dest))
+        with self._summary_lock:
+            entry=self._delivery_idle.get(key)
+            db_id=self._delivery_db_identity
+        if entry is None or db_id is None:
+            return True
+        if self._file_identity()!=db_id:
+            self._clear_delivery_idle()
+            return True
+        wall_next,mono_next=entry
+        if wall_next is None:
+            return False
+        return time.time()>=wall_next or time.monotonic()>=mono_next
+
     def _next(self,dest):
+        with self._summary_lock:
+            gen=self._delivery_generation
+        before_identity=self._file_identity()
+        rev=route_revision(dest)
+        upcoming=None
         with self._db() as db:
-            row=db.execute("SELECT * FROM deliveries WHERE destination=? AND revision=? AND status='pending' AND next_at<=? ORDER BY rowid LIMIT 1",(dest['id'],route_revision(dest),time.time())).fetchone()
-            return dict(row) if row else None
+            now=time.time();mono_now=time.monotonic()
+            row=db.execute("SELECT * FROM deliveries WHERE destination=? AND revision=? AND status='pending' AND next_at<=? ORDER BY rowid LIMIT 1",(dest['id'],rev,now)).fetchone()
+            if row:
+                return dict(row)
+            upcoming=db.execute("SELECT next_at FROM deliveries WHERE destination=? AND status='pending' AND revision=? ORDER BY next_at ASC LIMIT 1",(dest['id'],rev)).fetchone()
+        after_identity=self._file_identity()
+        if before_identity is not None and after_identity==before_identity:
+            entry=(None,None) if upcoming is None else (float(upcoming[0]),mono_now+max(0.0,float(upcoming[0])-now))
+            with self._summary_lock:
+                if self._delivery_generation==gen:
+                    if self._delivery_db_identity is not None and self._delivery_db_identity!=after_identity:
+                        self._delivery_idle.clear()
+                    self._delivery_db_identity=after_identity
+                    self._delivery_idle[(dest['id'],rev)]=entry
+        return None
 
     def _receipt(self,row,error=None,receipt=None):
         attempts=row['attempts']+1;status='duplicate' if (receipt or {}).get('status')=='duplicate' else 'accepted'
@@ -470,6 +523,7 @@ class Diagnostics:
         if error: status='pending' if retry and attempts<8 else 'failed'
         with self._db() as db:
             db.execute("UPDATE deliveries SET status=?,attempts=?,next_at=?,error=?,updated=?,payload=CASE WHEN ? IN ('accepted','duplicate') THEN '{}' ELSE payload END WHERE record_id=? AND destination=? AND status='pending' AND revision=?",(status,attempts,time.time()+min(300,2**attempts),json.dumps(error) if error else None,time.time(),status,row['record_id'],row['destination'],row['revision']))
+        self._clear_delivery_idle()
         self._mark_summary_dirty()
 
     def _authorized(self,dest,generation):
@@ -529,8 +583,18 @@ class Diagnostics:
         # Capture timestamps and record counts are useful in Diagnostics, but
         # must not drive whole-app saves and stream events while it is closed.
         # Errors, dropped records and destination delivery health still do.
-        return {**summary, 'local': {key: value for key, value in summary.get('local', {}).items()
-                                    if key not in {'records', 'oldest', 'newest'}}}
+        destinations = []
+        for row in summary.get('destinations', []):
+            counts = {k: v for k, v in (row.get('counts') or {}).items()
+                      if k not in {'accepted', 'duplicate'}}
+            last = row.get('last')
+            if isinstance(last, dict) and last.get('status') in {'accepted', 'duplicate'}:
+                last = {k: v for k, v in last.items() if k != 'updated'}
+            destinations.append({**row, 'counts': counts, 'last': last})
+        return {**summary,
+                'local': {key: value for key, value in summary.get('local', {}).items()
+                          if key not in {'records', 'oldest', 'newest'}},
+                'destinations': destinations}
 
     async def publish(self, *, background=False, _use_cache=False):
         if _use_cache and self._can_reuse_cached_summary():
@@ -563,7 +627,7 @@ class Diagnostics:
                     await self.flush(run_retention=retention_due)
                     for dest in self.config['destinations']:
                         previous=self.delivery_tasks.get(dest['id'])
-                        if self.storage_ready and dest['enabled'] and (previous is None or previous.done()):
+                        if self._delivery_due(dest) and (previous is None or previous.done()):
                             self.delivery_tasks[dest['id']]=asyncio.create_task(self.deliver(copy.deepcopy(dest)))
                     await self.publish(background=True, _use_cache=True)
                 except Exception:
@@ -600,6 +664,7 @@ class Diagnostics:
         finally:
             self.configuring=False
         self.results={};self.configuration_error=False
+        self._clear_delivery_idle()
         self._mark_summary_dirty()
         return {'status':'saved','message':'Saved. Only new selected events are routed. Pending deliveries for changed destinations are cancelled; accepted or in-flight data cannot be recalled.'}
 
@@ -723,6 +788,7 @@ class Diagnostics:
                 self._storage_failed()
                 raise ValueError('Diagnostics storage is unavailable. No deliveries were queued for retry.') from None
             if changed:
+                self._clear_delivery_idle()
                 self._mark_summary_dirty()
             result={'phase':'ready','message':f'{changed} deliveries queued for retry.'}
         elif action=='diagnostics.environment':

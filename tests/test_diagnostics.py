@@ -1052,3 +1052,134 @@ async def test_idle_persist_skips_opening_sqlite_when_captures_unchanged_and_reo
     collector.path.unlink()
     await collector.flush(run_retention=False)
     assert collector.storage_error is True
+
+
+async def test_idle_delivery_skips_opening_sqlite_and_wakes_on_new_or_due_work(service, monkeypatch):
+    from contextlib import contextmanager
+    import sqlite3
+    import time as time_mod
+    from amplifier_web.diagnostics import route_revision
+
+    collector = service.diagnostics
+    dest = {
+        'id': 'dest-idle',
+        'name': 'Idle Test',
+        'enabled': True,
+        'url': 'https://ci.example.test/ingest',
+        'workspace': 'ws-idle',
+        'streams': ['app'],
+        'workspacePattern': '*',
+        'includePaths': False,
+        'authMode': 'static',
+        'apiKeyEnv': 'AMPLIFIER_TEST_CI_KEY',
+        'authResource': '',
+    }
+    await collector.configure({
+        'enabled': True,
+        'retentionDays': 7,
+        'maxRecords': 5000,
+        'destinations': [dest],
+    })
+
+    rev = route_revision(dest)
+    opens = 0
+    traced_sql = []
+    original_db = collector._db
+
+    @contextmanager
+    def counting_db():
+        nonlocal opens
+        opens += 1
+        with original_db() as db:
+            db.set_trace_callback(traced_sql.append)
+            try:
+                yield db
+            finally:
+                db.set_trace_callback(None)
+
+    monkeypatch.setattr(collector, '_db', counting_db)
+    assert collector._delivery_due(dest) is True
+    assert collector._next(dest) is None
+    assert opens == 1
+
+    # Pin EXPLAIN QUERY PLAN on the exact SQL executed by _next(dest).
+    upcoming_sql = [s for s in traced_sql if 'SELECT next_at FROM deliveries' in s]
+    assert len(upcoming_sql) == 1
+    with original_db() as db:
+        plan = db.execute('EXPLAIN QUERY PLAN ' + upcoming_sql[0]).fetchall()
+    assert 'delivery_ready' in ' '.join(row[3] for row in plan)
+
+    # Repeated idle checks do not mark delivery due or open events.sqlite3.
+    for _ in range(10):
+        assert collector._delivery_due(dest) is False
+    assert opens == 1
+
+    # Persisting a new matching event invalidates _delivery_idle immediately.
+    collector.record('app', {'event': 'app:idle-wake', 'data': {}})
+    await collector.flush(run_retention=False)
+    assert collector._delivery_due(dest) is True
+
+    # Future retry next_at keeps _delivery_due False until wall or monotonic deadline arrives
+    # (including when wall clock steps backward).
+    with original_db() as db:
+        future_at = time_mod.time() + 120.0
+        db.execute(
+            "UPDATE deliveries SET next_at=? WHERE destination=? AND status='pending'",
+            (future_at, dest['id']),
+        )
+    collector._clear_delivery_idle()
+    opens = 0
+    assert collector._next(dest) is None
+    assert opens == 1
+    assert collector._delivery_due(dest) is False
+
+    entry_wall, entry_mono = collector._delivery_idle[(dest['id'], rev)]
+    with monkeypatch.context() as mp:
+        mp.setattr('amplifier_web.diagnostics.time.time', lambda: entry_wall - 600.0)
+        mp.setattr('amplifier_web.diagnostics.time.monotonic', lambda: entry_mono + 1.0)
+        assert collector._delivery_due(dest) is True
+
+    # External SQLite write to events.sqlite3 invalidates _delivery_due via file identity.
+    collector._clear_delivery_idle()
+    assert collector._next(dest) is None
+    assert collector._delivery_due(dest) is False
+    ext = sqlite3.connect(collector.path, timeout=5)
+    try:
+        ext.execute("INSERT INTO counters VALUES('ext_bump', 1) ON CONFLICT(name) DO UPDATE SET value=value+1")
+        ext.commit()
+    finally:
+        ext.close()
+    assert collector._delivery_due(dest) is True
+
+
+async def test_diagnostics_health_suppresses_routine_delivery_counter_saves(service, monkeypatch):
+    collector = service.diagnostics
+    summary = {
+        'config': {},
+        'local': {'records': 1, 'oldest': 1, 'newest': 1, 'dropped': 0, 'storageError': False},
+        'destinations': [{
+            'id': 'dest-idle',
+            'counts': {'accepted': 1},
+            'last': {'status': 'accepted', 'error': None, 'updated': 100.0, 'attempts': 1},
+            'error': None,
+            'credentialAvailable': True,
+        }],
+        'results': {},
+    }
+    monkeypatch.setattr(collector, '_summary', lambda: copy.deepcopy(summary))
+    await collector.publish(background=True)
+    rev_before = service.state['revision']
+    changes_before = service.db.total_changes
+    for step in range(2, 6):
+        summary['destinations'][0]['counts']['accepted'] = step
+        summary['destinations'][0]['counts']['duplicate'] = step - 1
+        summary['destinations'][0]['last']['updated'] = 100.0 + step
+        await collector.publish(background=True)
+    assert service.state['revision'] == rev_before
+    assert service.db.total_changes == changes_before
+
+    # Failure transition still publishes immediately.
+    summary['destinations'][0]['counts']['failed'] = 1
+    summary['destinations'][0]['error'] = {'type': 'connection_error'}
+    await collector.publish(background=True)
+    assert service.state['revision'] == rev_before + 1

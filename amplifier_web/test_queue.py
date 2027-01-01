@@ -11,7 +11,9 @@ import copy
 from contextlib import closing
 import json
 import logging
+from pathlib import Path
 import sqlite3
+import stat
 import time
 import uuid
 
@@ -76,6 +78,19 @@ def definitions(schema, string):
     }
 
 
+def _runners_file_stamp(data_dir):
+    path = Path(data_dir) / 'test-runners.json'
+    try:
+        info = path.stat()
+    except FileNotFoundError:
+        return 'missing'
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or path.is_symlink():
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 class TestQueue:
     __test__ = False
 
@@ -91,6 +106,7 @@ class TestQueue:
         self.active_cursor = 0
         self.job_wakeups = {}
         self.poll_seconds = 5
+        self._idle_stamp = None
         from .test_reservation_maintenance import ReservationMaintenance
         self.reservations = ReservationMaintenance(app)
         app.db.execute("""CREATE INDEX IF NOT EXISTS workspace_test_queue ON commands(
@@ -525,12 +541,35 @@ class TestQueue:
             task.cancel()
         await asyncio.gather(*self.tasks.values(), return_exceptions=True)
 
+    def _idle_witness(self):
+        db = self.app.db
+        if db.in_transaction:
+            return None
+        runners_stamp = _runners_file_stamp(self.app.data_dir)
+        if runners_stamp is None:
+            return None
+        return (
+            db.execute('PRAGMA main.data_version').fetchone()[0],
+            db.total_changes,
+            runners_stamp,
+        )
+
+    def _can_skip_idle_tick(self):
+        if self._idle_stamp is None or self.tasks or self.backoff:
+            return False
+        witness = self._idle_witness()
+        return witness is not None and witness == self._idle_stamp
+
     async def loop(self):
         try:
             while not self.closing:
                 try:
-                    await self.tick()
+                    if self._can_skip_idle_tick():
+                        await self.reservations.tick()
+                    else:
+                        await self.tick()
                 except Exception:
+                    self._idle_stamp = None
                     # A temporary journal/backend failure cannot silently kill
                     # durable waiting work. Exact operation receipts protect
                     # recovery from repeating any admitted effect.
@@ -544,6 +583,7 @@ class TestQueue:
             pass
 
     async def tick(self):
+        self._idle_stamp = None
         await self.reservations.tick()
         for identity, task in list(self.tasks.items()):
             if task.done():
@@ -553,6 +593,8 @@ class TestQueue:
                 self.tasks.pop(identity, None)
         from . import test_runner_enrollment
         test_runner_enrollment.schedule(self)
+        was_start = self.active_cursor == 0 and self.notification_cursor == 0
+        before_witness = self._idle_witness() if was_start else None
         async with self.app.lock:
             notifications = self.app.db.execute("""SELECT rowid,receipt FROM commands
                     WHERE json_extract(receipt,'$.commandAction')='workspace.tests.submit'
@@ -588,7 +630,18 @@ class TestQueue:
         routing = RoutingPass(preparing, unadmitted)
         capacities = {}
         runner_observations = {}
-        for receipt in self.active_page():
+        active_rows = self.active_page()
+        if (was_start and before_witness is not None and not active_rows and not notifications
+                and not starting and not self.tasks and not self.backoff):
+            try:
+                has_enrollments = bool(registered_runners.store(self.app).get('enrollments'))
+            except (OSError, ValueError):
+                has_enrollments = True
+            if not has_enrollments:
+                after_witness = self._idle_witness()
+                if after_witness == before_witness:
+                    self._idle_stamp = after_witness
+        for receipt in active_rows:
             identity = receipt['requestId']
             task = self.tasks.get(identity)
             if task and not task.done():

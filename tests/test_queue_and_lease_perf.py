@@ -226,3 +226,242 @@ def test_observation_store_acquire_throttles_idle_writes_and_claim_refreshes_ful
     finally:
         store_a.close()
         store_b.close()
+
+
+async def test_idle_schedules_and_observations_loops_zero_sqlite_writes_and_wake_on_new_work(service, monkeypatch):
+    now = [100.0]
+    service.schedules.clock = lambda: now[0]
+    service.observations.clock = lambda: now[0]
+    sched_store = service.schedules.store
+    obs_store = service.observations.store
+
+    # Warm initial idle pass acquires leases once and records idle stamps.
+    await service.schedules.tick()
+    await service.observations.tick()
+    assert service.schedules._can_skip_idle_tick() is True
+    assert service.observations._can_skip_idle_wake() is True
+
+    sched_changes = sched_store.db.total_changes
+    obs_changes = obs_store.db.total_changes
+    sched_ticks = 0
+    obs_ticks = 0
+    orig_sched_tick = service.schedules.tick
+    orig_obs_tick = service.observations.tick
+
+    async def spy_sched_tick():
+        nonlocal sched_ticks
+        sched_ticks += 1
+        return await orig_sched_tick()
+
+    async def spy_obs_tick():
+        nonlocal obs_ticks
+        obs_ticks += 1
+        return await orig_obs_tick()
+
+    monkeypatch.setattr(service.schedules, 'tick', spy_sched_tick)
+    monkeypatch.setattr(service.observations, 'tick', spy_obs_tick)
+
+    # Simulate 5 minutes (150 x 2s ticks) well past both 30s and 60s lease TTLs.
+    for step in range(1, 151):
+        now[0] = 100.0 + step * 2.0
+        service.observations.wake()
+        if not service.schedules._can_skip_idle_tick():
+            await service.schedules.tick()
+        if service.observations.pending is not None:
+            await service.observations.pending
+    assert sched_ticks == 0
+    assert obs_ticks == 0
+    assert sched_store.db.total_changes == sched_changes
+    assert obs_store.db.total_changes == obs_changes
+
+    # Adding an active schedule with future nextDue invalidates idle stamp immediately,
+    # caches nextDue without repeating writes while clock < nextDue, and wakes at nextDue.
+    sched_store.put({
+        'id': 'sched-future', 'sessionId': 'sess-1', 'status': 'active',
+        'nextDue': 500.0, 'revision': 1,
+    })
+    assert service.schedules._can_skip_idle_tick() is False
+    await service.schedules.tick()
+    assert sched_ticks == 1
+    assert service.schedules._can_skip_idle_tick() is True
+    changes_before_due = sched_store.db.total_changes
+    now[0] = 499.0
+    assert service.schedules._can_skip_idle_tick() is True
+    assert sched_store.db.total_changes == changes_before_due
+    now[0] = 500.0
+    assert service.schedules._can_skip_idle_tick() is False
+
+    # External connection write to schedules.sqlite3 invalidates via PRAGMA data_version.
+    now[0] = 450.0
+    await service.schedules.tick()
+    assert service.schedules._can_skip_idle_tick() is True
+    peer_sched = ScheduleStore(service.data_dir / 'schedules.sqlite3', owner='peer-host')
+    try:
+        peer_sched.put({
+            'id': 'sched-peer', 'sessionId': 'sess-2', 'status': 'paused',
+            'nextDue': None, 'revision': 1,
+        })
+    finally:
+        peer_sched.close()
+    assert service.schedules._can_skip_idle_tick() is False
+
+    # External connection write to observations.sqlite3 invalidates via PRAGMA data_version.
+    peer_obs = ObservationStore(service.data_dir / 'observations.sqlite3')
+    try:
+        with peer_obs.transaction():
+            peer_obs.put('watch', {
+                'id': 'w-ext', 'sessionId': 's-1', 'status': 'paused', 'revision': 1,
+            })
+    finally:
+        peer_obs.close()
+    assert service.observations._can_skip_idle_wake() is False
+    service.observations.wake()
+    assert service.observations.pending is not None
+    await service.observations.pending
+    assert obs_ticks == 1
+    assert service.observations._can_skip_idle_wake() is True
+
+
+async def test_idle_test_queue_reservation_maintenance_and_external_returns_zero_work(service, monkeypatch):
+    # 1. ExternalReturns skips idle ticks (total_changes == 0) and wakes on DB writes or due_at.
+    now = [1000.0]
+    service.external_returns.clock = lambda: now[0]
+    await service.external_returns.tick()
+    assert service.external_returns._can_skip_idle_tick() is True
+    changes_before = service.db.total_changes
+    for step in range(1, 20):
+        now[0] = 1000.0 + step * 5.0
+        assert service.external_returns._can_skip_idle_tick() is True
+    assert service.db.total_changes == changes_before
+
+    # Insert a future pending requested return; wakes immediately, caches min(due_at), wakes at due_at.
+    service.db.execute(
+        """INSERT INTO external_requested_returns
+           (id, session_id, participant_id, participant_label, request_id, fingerprint,
+            purpose, due_at, created_at, updated_at, interruption_revision, status)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        ('ret-1', 'sess-1', 'p-1', 'Peer', 'req-1', 'fp-1', 'check', 1500.0, 1000.0, 1000.0, 0, 'pending'),
+    )
+    service.db.commit()
+    assert service.external_returns._can_skip_idle_tick() is False
+    await service.external_returns.tick()
+    assert service.external_returns._can_skip_idle_tick() is True
+    now[0] = 1499.0
+    assert service.external_returns._can_skip_idle_tick() is True
+    now[0] = 1500.0
+    assert service.external_returns._can_skip_idle_tick() is False
+
+    # 2. TestQueue skips idle ticks and wakes on commands write or test-runners.json change.
+    await service.test_queue.tick()
+    assert service.test_queue._can_skip_idle_tick() is True
+    changes_tq = service.db.total_changes
+    assert service.test_queue._can_skip_idle_tick() is True
+    assert service.db.total_changes == changes_tq
+
+    # Creating test-runners.json invalidates TestQueue idle stamp.
+    runners_file = service.data_dir / 'test-runners.json'
+    runners_file.write_text(json.dumps({'version': 1, 'runners': [], 'enrollments': []}))
+    runners_file.chmod(0o600)
+    assert service.test_queue._can_skip_idle_tick() is False
+    await service.test_queue.tick()
+    assert service.test_queue._can_skip_idle_tick() is True
+
+    # Non-zero cursor must NOT record an idle stamp (prevents missing rows before cursor).
+    service.test_queue.active_cursor = 5
+    monkeypatch.setattr(service.test_queue, 'active_page', lambda: [])
+    await service.test_queue.tick()
+    assert service.test_queue._can_skip_idle_tick() is False
+    service.test_queue.active_cursor = 0
+
+    # 3. ReservationMaintenance skips missing ledger without creating reservations.sqlite3,
+    # and opens an existing empty ledger read-only once then skips repeat ticks.
+    res_target = service.data_dir / 'workspace-resources' / 'reservations.sqlite3'
+    assert not res_target.exists()
+    maint = service.test_queue.reservations
+    maint.next_due = 0
+    await maint.tick()
+    assert not res_target.exists()
+    assert maint._empty_stamp == 'missing'
+
+    # Create an empty canonical ledger, verify observe_one runs once read-only then skips.
+    with closing(task_resources.connect(service.data_dir)) as db:
+        db.commit()
+    observe_calls = 0
+    orig_observe = maint.observe_one
+
+    def spy_observe(guard):
+        nonlocal observe_calls
+        observe_calls += 1
+        return orig_observe(guard)
+
+    monkeypatch.setattr(maint, 'observe_one', spy_observe)
+    maint.next_due = 0
+    await maint.tick()
+    assert observe_calls == 1
+    assert maint._empty_stamp not in (None, 'missing')
+
+    # Subsequent due ticks must skip spawning observe_one completely while file is unchanged.
+    for _ in range(5):
+        maint.next_due = 0
+        await maint.tick()
+    assert observe_calls == 1
+
+    # Modifying reservations.sqlite3 invalidates _empty_stamp and triggers re-observation.
+    with closing(task_resources.connect(service.data_dir)) as db:
+        db.execute(
+            "INSERT INTO allocations VALUES(?,?,?,?,?)",
+            ('alloc-1', 'sess-1', 'active', json.dumps({'id': 'alloc-1', 'sessionId': 'sess-1', 'status': 'active'}), 'k'),
+        )
+        db.commit()
+    maint.next_due = 0
+    await maint.tick()
+    assert observe_calls == 2
+
+
+async def test_client_views_canvas_resolve_and_storage_cleanup_skip_noop_sqlite_writes(service):
+    from amplifier_web import storage_cleanup
+    from amplifier_web.errors import AppError
+
+    # 1. Attaching a brand-new client initializes attachmentDraftId up front so
+    # browser_state() reads do not mutate the client view (has_unsaved_changes stays False).
+    service.clients.attach('client-perf-1')
+    service._state['clientViewsMigrated'] = True
+    service.clients.save()
+    service.db.commit()
+    assert 'client-perf-1' not in service.clients.dirty
+
+    # Warm one-time shell appearance record, then pin zero SQLite writes on repeated reads/saves.
+    with service.clients.bind('client-perf-1'):
+        state = service.browser_state()
+        assert state['attachmentDraftId']
+        assert service.clients.has_unsaved_changes() is False
+
+    changes_before = service.db.total_changes
+    with service.clients.bind('client-perf-1'):
+        assert service.browser_state()['attachmentDraftId'] == state['attachmentDraftId']
+        assert service.clients.has_unsaved_changes() is False
+
+        # 2. CanvasViews.resolve('primary') 404 without a selected artifact must not
+        # mutate the client view when primaryBinding is already absent/None.
+        with pytest.raises(AppError) as exc_info:
+            service.canvas_views.resolve('primary')
+        assert exc_info.value.status == 404
+        assert service.clients.has_unsaved_changes() is False
+
+    # 3. No-op ClientViews.save() (even when clientViewsMigrated is True and client
+    # is re-attached/false-dirty) must execute ZERO SQLite writes (total_changes == 0).
+    service.clients.attach('client-perf-1')
+    assert 'client-perf-1' in service.clients.dirty
+    service.clients.save()
+    service.db.commit()
+    assert service.db.total_changes == changes_before
+    assert 'client-perf-1' not in service.clients.dirty
+
+    # 4. storage_cleanup.store() skips identical rewrites (total_changes == 0)
+    # and persists genuine updates.
+    storage_cleanup.store(service, 'storage-cleanup-test-key', {'phase': 'ok', 'count': 1})
+    changes_after_first = service.db.total_changes
+    storage_cleanup.store(service, 'storage-cleanup-test-key', {'phase': 'ok', 'count': 1})
+    assert service.db.total_changes == changes_after_first
+    storage_cleanup.store(service, 'storage-cleanup-test-key', {'phase': 'ok', 'count': 2})
+    assert service.db.total_changes == changes_after_first + 1

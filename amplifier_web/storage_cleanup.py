@@ -52,9 +52,15 @@ def record(app, key, default=None):
 
 
 def store(app, key, value):
-    app.db.execute('INSERT OR REPLACE INTO commands VALUES(?,?,?)',
-        (key, key, json.dumps({'commandAction': key, 'result': value})))
-    app.db.commit()
+    encoded = json.dumps({'commandAction': key, 'result': value})
+    cur = app.db.execute(
+        'INSERT INTO commands VALUES(?,?,?) '
+        'ON CONFLICT(id) DO UPDATE SET fingerprint=excluded.fingerprint, receipt=excluded.receipt '
+        'WHERE commands.fingerprint != excluded.fingerprint OR commands.receipt != excluded.receipt',
+        (key, key, encoded),
+    )
+    if cur.rowcount:
+        app.db.commit()
 
 
 def policy(app):

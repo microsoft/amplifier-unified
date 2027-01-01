@@ -166,6 +166,8 @@ class ExternalReturns:
         self._runner: asyncio.Task | None = None
         self._deliveries: set[asyncio.Task] = set()
         self._projected_ids: set[str] | None = None
+        self._idle_stamp: tuple[int, int] | None = None
+        self._next_due_at: float | None = None
         self._initialize_db()
         self._recover_delivering()
         self.sync()
@@ -232,14 +234,32 @@ class ExternalReturns:
             await asyncio.gather(*pending, return_exceptions=True)
             self._deliveries.clear()
 
+    def _db_stamp(self) -> tuple[int, int] | None:
+        db = self.service.db
+        if db.in_transaction:
+            return None
+        return (
+            db.execute('PRAGMA main.data_version').fetchone()[0],
+            db.total_changes,
+        )
+
+    def _can_skip_idle_tick(self) -> bool:
+        if self._idle_stamp is None:
+            return False
+        if self._next_due_at is not None and float(self.clock()) >= self._next_due_at:
+            return False
+        stamp = self._db_stamp()
+        return stamp is not None and stamp == self._idle_stamp
+
     async def _loop(self) -> None:
         while not self.service.closed:
             try:
-                await self.tick()
+                if not self._can_skip_idle_tick():
+                    await self.tick()
             except asyncio.CancelledError:
                 raise
             except Exception:
-                pass
+                self._idle_stamp = None
             await asyncio.sleep(self._interval)
 
     def _rows_for_session(self, session_id: str, *, participant_id: str | None = None) -> list[dict[str, Any]]:
@@ -533,6 +553,8 @@ class ExternalReturns:
 
         tasks: list[asyncio.Task] = []
         async with self.service.lock:
+            self._idle_stamp = None
+            self._next_due_at = None
             if (self.service.closed or self.service.external_conversations.closing
                     or update_held(self.service)):
                 return []
@@ -545,6 +567,13 @@ class ExternalReturns:
                     (now,),
                 ).fetchall()
             ]
+            if not due_rows:
+                min_due = self.service.db.execute(
+                    "SELECT min(due_at) FROM external_requested_returns WHERE status='pending'"
+                ).fetchone()[0]
+                self._next_due_at = float(min_due) if min_due is not None else None
+                self._idle_stamp = self._db_stamp()
+                return []
             claimed_sessions: set[str] = set()
             for row in due_rows:
                 sid = row['session_id']

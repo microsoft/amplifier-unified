@@ -281,14 +281,17 @@ class CanvasViews:
             pref.pop('document', None)
 
     def resolve(self, view_id):
-        record = self.record()
         current = self.service.state.get('canvas', {})
         if view_id == 'primary':
             if not current.get('kind') or current.get('placeholder'):
-                record['primaryBinding'] = None
+                existing = self.service.clients.current_record()
+                if existing is not None and (existing.get('canvasViews') or {}).get('primaryBinding') is not None:
+                    self.record()['primaryBinding'] = None
                 fail('The primary view has no selected artifact.', 404)
+            record = self.record()
             identity = current['id']
         else:
+            record = self.record()
             current = record.get('inline', {}).get(view_id)
             if not current:
                 fail('Unknown canvas view.', 404)

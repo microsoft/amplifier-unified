@@ -47,6 +47,9 @@ class Schedules:
         self.store = ScheduleStore(service.data_dir / 'schedules.sqlite3')
         self.runner = None
         self.attached = False
+        self._idle_stamp = None
+        self._next_due = None
+        self._has_active_runs = False
 
     def start(self):
         if self.runner is None: self.runner = asyncio.create_task(self.loop())
@@ -60,13 +63,54 @@ class Schedules:
             self.runner.cancel()
             await asyncio.gather(self.runner, return_exceptions=True)
 
+    def _db_stamp(self):
+        db = self.store.db
+        if db.in_transaction:
+            return None
+        return (
+            db.execute('PRAGMA data_version').fetchone()[0],
+            db.total_changes,
+        )
+
+    def _can_skip_idle_tick(self):
+        if self._idle_stamp is None or self._has_active_runs:
+            return False
+        if self._next_due is not None and self.clock() >= self._next_due:
+            return False
+        stamp = self._db_stamp()
+        return stamp is not None and stamp == self._idle_stamp
+
+    def _record_idle_state(self, rows):
+        db = self.store.db
+        has_active_runs = (
+            db.execute(
+                "SELECT 1 FROM schedule_runs WHERE phase IN ('creating','claimed','submitting','accepted','running') LIMIT 1"
+            ).fetchone() is not None
+            or db.execute(
+                "SELECT 1 FROM schedule_runs WHERE phase='skipped' "
+                "AND json_extract(value, '$.blockedBeforeStart')=1 "
+                "AND json_extract(value, '$.notificationDecision') IS NULL LIMIT 1"
+            ).fetchone() is not None
+        )
+        active_rows = [row for row in rows if row.get('status') == 'active']
+        if has_active_runs or any(row.get('nextDue') is None for row in active_rows):
+            self._idle_stamp = None
+            self._next_due = None
+            self._has_active_runs = True
+            return
+        self._next_due = min((row['nextDue'] for row in active_rows), default=None)
+        self._has_active_runs = False
+        self._idle_stamp = self._db_stamp()
+
     async def loop(self):
         while not self.app.closed:
             try:
                 self.app.observations.wake()
-                await self.tick()
+                if not self._can_skip_idle_tick():
+                    await self.tick()
             except asyncio.CancelledError: raise
             except Exception as exc:
+                self._idle_stamp = None
                 async with self.app.lock:
                     self.app.state['scheduleError'] = str(exc)[:1000]
                     self.app._publish_changes(globals={'scheduleError'})
@@ -382,6 +426,9 @@ class Schedules:
         return None
 
     async def tick(self):
+        self._idle_stamp = None
+        self._next_due = None
+        self._has_active_runs = False
         now = self.clock()
         # Throttle idle lease-renewal writes to once per half-TTL while clamping
         # backward clock steps (expires > now + LEASE_TTL) and always renewing
@@ -399,9 +446,12 @@ class Schedules:
                     self.changed()
         from .updates import new_work_paused
         if new_work_paused(self.app.state): return
-        due = [row for row in self.store.list() if row['status'] == 'active'
+        rows = self.store.list()
+        due = [row for row in rows if row['status'] == 'active'
                and row.get('nextDue') is not None and row['nextDue'] <= now]
-        if not due: return
+        if not due:
+            self._record_idle_state(rows)
+            return
         if not acquired_fresh and not self.store.renew(now):
             return
         renewal = asyncio.create_task(self._renew_lease())
