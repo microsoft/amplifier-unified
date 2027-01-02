@@ -817,17 +817,23 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
         # The compatible view and immutable resource represent the same value.
         # Encode once in the existing resource format, including exact Unicode.
         text = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        encoded = text.encode()
+        digest = hashlib.sha256(encoded).hexdigest()
         cache_key = str(path)
         prior = references.get(session['id'], {}) if references is not None else {}
-        payload = prior.get('$viewPayload') if cache.get(cache_key) == text else None
+        prior_payload = prior.get('$viewPayload')
+        payload = (
+            prior_payload
+            if isinstance(prior_payload, dict) and prior_payload.get('sha256') == digest
+            else None
+        )
         if payload is None and db is not None:
             from .resource_files import Prepared, put_prepared
             # SQLite's committed pointer owns the exact immutable projection.
             # view.json remains a compatible presentation for native sessions
             # (and db-less callers), never the authority for a newer transaction
             # that failed before its pointer committed.
-            encoded = text.encode()
-            payload = put_prepared(db, Prepared(encoded, hashlib.sha256(encoded).hexdigest(), len(encoded)))
+            payload = put_prepared(db, Prepared(encoded, digest, len(encoded)))
         write_sidecar = db is None or capabilities_for(session).native_history_io
         if cache.get(cache_key) != text:
             if write_sidecar:

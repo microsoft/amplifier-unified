@@ -2,13 +2,14 @@
 
 Supports adding or removing local Amplifier and configured external ACP agents
 within an existing root conversation while preserving attributed history,
-decoupled execution session identities, room sequence ordering, and live
-connection boundaries.
+decoupled execution session identities, private-history disclosure boundaries,
+room sequence monotonicity, and live connection fencing.
 """
 from __future__ import annotations
 
 import asyncio
 import copy
+import logging
 import uuid
 
 from .acp_participant import endpoint
@@ -27,11 +28,14 @@ from .errors import AppError
 from .external_conversation import source_identity
 from .participant_capabilities import EXTERNAL_PARTICIPANT_KIND, NATIVE_PARTICIPANT_KIND
 from .shared_conversation import is_shared
+from .worker_store import ACTIVE_WORKER_STATUSES
+
+logger = logging.getLogger(__name__)
 
 _BLOCKED_OWNERSHIP = frozenset({'blocked', 'yielding', 'yielded', 'yield-failed', 'taking-over'})
 _BUSY_STATUSES = frozenset({'working', 'starting', 'stopping', 'pausing', 'resuming', 'paused'})
 _PENDING_DELIVERY_STATES = frozenset({'pending', 'observing', 'evaluating', 'sending'})
-_ACTIVE_WORKER_STATUSES = frozenset({'starting', 'working', 'running', 'queued', 'pending'})
+_VOICE_INACTIVE = frozenset({None, 'disconnected', 'idle', 'ended', 'error', 'failed'})
 _ROOM_ONLY_EXTERNAL_KEYS = frozenset({'participation', 'participants', 'pendingCount', 'activeInputId', 'activeAgentId'})
 
 
@@ -86,9 +90,39 @@ def _require_editable_root(service, sid, *, require_workspace=False):
 
 def _has_pending_questions(service, sid: str) -> bool:
     questions = getattr(service, 'questions', None)
-    if questions is None or not callable(getattr(questions, 'for_session', None)):
+    if questions is None:
         return False
-    return any(isinstance(q, dict) and q.get('status') == 'pending' for q in questions.for_session(sid))
+    return any(isinstance(q, dict) and q.get('status') == 'pending' for q in questions.store.all(sid))
+
+
+def _has_active_worker(session) -> bool:
+    return any(
+        isinstance(w, dict)
+        and (w.get('status') in ACTIVE_WORKER_STATUSES or (w.get('persistent') and w.get('status') == 'idle'))
+        for w in session.get('workers', [])
+    )
+
+
+def _has_held_update_input(service, session) -> bool:
+    from . import update_drain
+    if update_drain.held(service):
+        return True
+    return any(
+        isinstance(m, dict) and (m.get('delivery') or {}).get('status') == 'held'
+        for m in session.get('messages', [])
+    )
+
+
+def _has_active_voice(service, sid: str) -> bool:
+    voice = service.state.get('voice') or {}
+    return voice.get('sessionId') == sid and voice.get('status') not in _VOICE_INACTIVE
+
+
+def _has_uncertain_retirement(ext, sid: str) -> bool:
+    return any(
+        room == sid and getattr(participant, '_retirement_uncertain', False)
+        for (room, _), participant in ext.participants.items()
+    )
 
 
 def _require_settled(service, session):
@@ -99,18 +133,25 @@ def _require_settled(service, session):
     checks = (
         (session.get('status') in _BUSY_STATUSES,
          'Wait for active work in this conversation to finish before changing participants.'),
-        (bool(session.get('approvals')),
+        (bool(session.get('configurationBusy')) or bool(session.get('pendingConfiguration')),
+         'Wait for configuration changes in this conversation to finish before changing participants.'),
+        (any(isinstance(row, dict) and row.get('status', 'pending') == 'pending' for row in session.get('approvals', [])),
          'Resolve pending approvals before changing participants.'),
         (sid in ext.turns or any(room == sid for room, _ in ext.shared.turns),
          'Wait for external agents to finish before changing participants.'),
-        (any(room == sid for room, _ in ext.editing) or any(room == sid for room, _ in ext.retirements),
+        (any(room == sid for room, _ in ext.editing) or any(room == sid for room, _ in ext.retirements)
+         or _has_uncertain_retirement(ext, sid),
          'Wait for participant updates to finish before changing participants.'),
         (any(row.get('state') in _PENDING_DELIVERY_STATES for row in deliveries),
          'Wait for pending room deliveries to settle before changing participants.'),
         (bool((session.get('queuedMessages') or {}).get('items')),
          'Clear or finish queued follow-up messages before changing participants.'),
-        (any(isinstance(w, dict) and w.get('status') in _ACTIVE_WORKER_STATUSES for w in session.get('workers', [])),
+        (_has_held_update_input(service, session),
+         'Wait for the pending application update to finish before changing participants.'),
+        (_has_active_worker(session),
          'Wait for active workers to finish before changing participants.'),
+        (_has_active_voice(service, sid),
+         'End the active voice call before changing participants.'),
         (runtime is not None and callable(getattr(runtime, 'has_input_admission', None)) and runtime.has_input_admission(sid),
          'Wait for Amplifier to finish its active turn before changing participants.'),
         (_has_pending_questions(service, sid),
@@ -121,23 +162,22 @@ def _require_settled(service, session):
             raise AppError(message, 409)
 
 
-def _backfill_room_sequences(session) -> None:
-    """Assign monotonic roomSequence to existing public messages when first entering shared mode."""
+def _ensure_room_sequence_floor(session) -> None:
+    """Initialize _externalRoom above any existing roomSequence without exposing prior private history.
+
+    Per docs/architecture/delivery-plan.md, native private history is not
+    automatically public conversation content: only messages submitted after
+    joining receive new roomSequence numbers, while any previously assigned
+    roomSequence floor is preserved across Mixed -> Native -> Mixed transitions.
+    """
     room = session.setdefault('_externalRoom', {'sequence': 0, 'deliveries': []})
-    seq = room.get('sequence', 0) if isinstance(room.get('sequence'), int) else 0
+    floor = room.get('sequence', 0) if isinstance(room.get('sequence'), int) else 0
     for message in session.get('messages', []):
-        if not isinstance(message, dict):
-            continue
-        if isinstance(message.get('roomSequence'), int) and message['roomSequence'] > 0:
-            seq = max(seq, message['roomSequence'])
-            continue
-        if (message.get('role') in {'user', 'assistant'}
-                and not message.get('partial')
-                and not message.get('displayOnly')
-                and isinstance(message.get('text'), str)):
-            seq += 1
-            message['roomSequence'] = seq
-    room['sequence'] = seq
+        if isinstance(message, dict):
+            seq = message.get('roomSequence')
+            if isinstance(seq, int) and seq > floor:
+                floor = seq
+    room['sequence'] = floor
 
 
 def _shared_label(session, ext_rows: list[dict]) -> str:
@@ -146,22 +186,30 @@ def _shared_label(session, ext_rows: list[dict]) -> str:
     return ', '.join(labels)
 
 
-def _upgrade_direct_external_to_shared(service, session, to_close: list) -> tuple[list[dict], dict[str, dict]]:
-    """Upgrade a direct single-external chat's storage to shared-room form, closing cached direct ACP."""
+def _prepare_shared_upgrade(service, session) -> tuple[list[dict], dict[str, dict], list[tuple[tuple[str, str], object]]]:
+    """Prepare shared-room storage for a direct or already-shared external chat without mutating live maps."""
     sid = session['id']
     external = session['externalAgent']
     if is_shared(session):
         ext_rows = list(external.get('participants', []))
         sources = dict((session.get('_externalAgentSource') or {}).get('participants', {}))
-        return ext_rows, sources
+        return ext_rows, sources, []
     existing_binding = {k: copy.deepcopy(v) for k, v in external.items() if k not in _ROOM_ONLY_EXTERNAL_KEYS}
     existing_id = existing_binding['id']
     existing_source = copy.deepcopy(session['_externalAgentSource'])
-    live = service.external_conversations.participants.pop((sid, existing_id), None)
-    if live is not None:
-        to_close.append(live)
-    _backfill_room_sequences(session)
-    return [existing_binding], {existing_id: existing_source}
+    live = service.external_conversations.participants.get((sid, existing_id))
+    evictions = [((sid, existing_id), live)] if live is not None else []
+    return [existing_binding], {existing_id: existing_source}, evictions
+
+
+def _commit_evictions(service, evictions: list[tuple[tuple[str, str], object]],
+                      to_close: list[tuple[tuple[str, str], object]]) -> None:
+    ext = service.external_conversations
+    for key, live in evictions:
+        if ext.participants.get(key) is live:
+            ext.participants.pop(key, None)
+            ext.editing.add(key)
+            to_close.append((key, live))
 
 
 def _external_participant_record(binding: dict, *, shared: bool) -> dict:
@@ -198,13 +246,13 @@ def _add_external(service, session, ext_id: str, to_close: list) -> None:
 
     new_row, new_source = _build_external_binding(ep, session['workspace'])
     existing_native = native_participant(session)
+    evictions: list = []
 
     if session.get('externalAgent'):
-        ext_rows, sources = _upgrade_direct_external_to_shared(service, session, to_close)
+        ext_rows, sources, evictions = _prepare_shared_upgrade(service, session)
         ext_rows.append(new_row)
         sources[ep['id']] = new_source
     else:
-        _backfill_room_sequences(session)
         exec_id = native_execution_id(session) or session['id']
         session['runtimeSessionId'] = exec_id
         existing_native = make_native_participant(
@@ -215,7 +263,10 @@ def _add_external(service, session, ext_id: str, to_close: list) -> None:
         ext_rows = [new_row]
         sources = {ep['id']: new_source}
 
+    _ensure_room_sequence_floor(session)
+    _commit_evictions(service, evictions, to_close)
     has_native = existing_native is not None
+    session['historyManaged'] = False
     session['participants'] = ([existing_native] if has_native else []) + [
         _external_participant_record(row, shared=True) for row in ext_rows
     ]
@@ -235,16 +286,24 @@ def _add_external(service, session, ext_id: str, to_close: list) -> None:
 def _add_local(service, session, to_close: list) -> None:
     if native_participant(session) is not None:
         raise AppError('Amplifier is already in this conversation.', 409)
+    if participant_by_id(session, LOCAL_PARTICIPANT_ID) is not None:
+        raise AppError(
+            f"An external participant already uses the reserved '{LOCAL_PARTICIPANT_ID}' ID.", 409,
+        )
     if not session.get('externalAgent'):
         raise AppError('This conversation already uses Amplifier.', 409)
-    ext_rows, sources = _upgrade_direct_external_to_shared(service, session, to_close)
     from .bundle_selection import defaults as bundle_defaults
     selected_bundle = (
         session.get('bundle')
         or bundle_defaults(service.data_dir, session['workspace'], service.state['settings'].get('appBundle'))['effective']
     )
+    ext_rows, sources, evictions = _prepare_shared_upgrade(service, session)
+    _ensure_room_sequence_floor(session)
+    _commit_evictions(service, evictions, to_close)
+
     exec_id = session.pop('_previousNativeExecutionSessionId', None) or str(uuid.uuid4())
     native_entry = make_native_participant(execution_session_id=exec_id, label='Amplifier', status='idle')
+    session['historyManaged'] = False
     session['runtimeSessionId'] = exec_id
     session['bundle'] = selected_bundle
     session.setdefault('agentRoster', [])
@@ -270,6 +329,7 @@ def _remove_local(service, session, current: list[dict], participant_id: str) ->
     if prev_exec:
         session['_previousNativeExecutionSessionId'] = prev_exec
     session.pop('runtimeSessionId', None)
+    session['historyManaged'] = False
     session['participants'] = [row for row in current if row['id'] != participant_id]
     ext_rows = list((session.get('externalAgent') or {}).get('participants', []))
     session['externalAgent'] = {
@@ -287,14 +347,19 @@ def _remove_local(service, session, current: list[dict], participant_id: str) ->
     )
 
 
+def _revoke_external_credentials(service, sid: str, participant_id: str) -> None:
+    for attr in ('room_context', 'external_canvas'):
+        owner = getattr(service, attr, None)
+        if owner is not None and callable(getattr(owner, 'revoke', None)):
+            owner.revoke(sid, participant_id)
+
+
 def _remove_external(service, session, current: list[dict], participant_id: str, to_close: list) -> None:
     sid = session['id']
-    live = service.external_conversations.participants.pop((sid, participant_id), None)
-    if live is not None:
-        to_close.append(live)
-    room_ctx = getattr(service, 'room_context', None)
-    if room_ctx is not None and callable(getattr(room_ctx, 'revoke', None)):
-        room_ctx.revoke(sid, participant_id)
+    live = service.external_conversations.participants.get((sid, participant_id))
+    evictions = [((sid, participant_id), live)] if live is not None else []
+    _commit_evictions(service, evictions, to_close)
+    _revoke_external_credentials(service, sid, participant_id)
     if isinstance(session.get('externalStreams'), dict):
         session['externalStreams'].pop(participant_id, None)
     if isinstance(session.get('_externalAgentPins'), dict):
@@ -307,6 +372,7 @@ def _remove_external(service, session, current: list[dict], participant_id: str,
     ]
     sources = dict((session.get('_externalAgentSource') or {}).get('participants', {}))
     sources.pop(participant_id, None)
+    session['historyManaged'] = False
 
     if not remaining_ext:
         native_status = native_participant_status(session)
@@ -339,6 +405,23 @@ def _remove_external(service, session, current: list[dict], participant_id: str,
         service.external_conversations.shared._status(session)
 
 
+async def _ensure_loaded_if_history_managed(service, sid: str) -> None:
+    session = service._session(sid, hydrate=False)
+    if session.get('historyManaged') and not session.get('historyLoaded'):
+        await service.history.ensure_loaded(sid, hydrate=True)
+
+
+async def _close_fenced(service, to_close: list[tuple[tuple[str, str], object]]) -> None:
+    if not to_close:
+        return
+    try:
+        await asyncio.gather(*(participant.close() for _, participant in to_close), return_exceptions=True)
+    finally:
+        async with service.lock:
+            for key, _ in to_close:
+                service.external_conversations.editing.discard(key)
+
+
 async def add_participant(service, args, origin, admission_check=None, *, include_state=False):
     _require_human(origin)
     ext_id = args.get('externalAgentId')
@@ -349,7 +432,8 @@ async def add_participant(service, args, origin, admission_check=None, *, includ
         raise AppError(f"External agent ID '{LOCAL_PARTICIPANT_ID}' conflicts with the local Amplifier participant.", 400)
 
     sid = args['sessionId']
-    to_close: list = []
+    await _ensure_loaded_if_history_managed(service, sid)
+    to_close: list[tuple[tuple[str, str], object]] = []
 
     async with service.lock:
         if admission_check is not None:
@@ -364,8 +448,7 @@ async def add_participant(service, args, origin, admission_check=None, *, includ
         result_participants = participants_for(session)
         revision = service.state['revision']
 
-    if to_close:
-        await asyncio.gather(*(p.close() for p in to_close), return_exceptions=True)
+    await _close_fenced(service, to_close)
 
     return {
         'accepted': True,
@@ -380,7 +463,8 @@ async def remove_participant(service, args, origin, admission_check=None, *, inc
     _require_human(origin)
     sid = args['sessionId']
     participant_id = args['participantId']
-    to_close: list = []
+    await _ensure_loaded_if_history_managed(service, sid)
+    to_close: list[tuple[tuple[str, str], object]] = []
     retire_native = False
 
     async with service.lock:
@@ -406,10 +490,12 @@ async def remove_participant(service, args, origin, admission_check=None, *, inc
         result_participants = participants_for(session)
         revision = service.state['revision']
 
-    if to_close:
-        await asyncio.gather(*(p.close() for p in to_close), return_exceptions=True)
+    await _close_fenced(service, to_close)
     if retire_native:
-        await service.runtime.stop(sid, reason='configuration')
+        try:
+            await service.runtime.stop(sid, reason='configuration')
+        except Exception:
+            logger.warning('Failed to retire local native worker after removing local participant from %s', sid, exc_info=True)
 
     return {
         'accepted': True,
