@@ -1,8 +1,10 @@
 """Known-empty web hints and per-message linked-media flags use the canonical output registry."""
 from copy import deepcopy
+import json
 
 import pytest
 
+from amplifier_web.output_media import Media
 from amplifier_web.service import AppService
 from amplifier_web.state_transport import WarmPageDelta, delta
 from test_output_media import media_app, media_args
@@ -202,7 +204,9 @@ async def test_zero_linked_media_chat_uses_single_partial_index_query(media_app)
     assert len(app._session(sid)['messages']) == 50
 
     plan = app.db.execute(
-        """EXPLAIN QUERY PLAN SELECT json_extract(value,'$.origin.messageId') FROM output_records
+        """EXPLAIN QUERY PLAN SELECT CASE WHEN json_type(value,'$.origin.messageId')='text'
+                  THEN json_extract(value,'$.origin.messageId') END
+           FROM output_records
            WHERE session_id=? AND json_extract(value,'$.kind')='media'
            AND json_extract(value,'$.linked')=1""",
         (sid,),
@@ -413,3 +417,127 @@ async def test_native_alternate_web_detail_page_omits_has_linked_media(authentic
     assert all(row.get('displayOnly') is True for row in native_page['items'])
     assert all('hasLinkedMedia' not in row for row in native_page['items'])
     assert media_queries == [], f'Unexpected media queries on native=true detail read: {media_queries}'
+
+
+def test_annotate_messages_excludes_non_assistant_and_observation_rows_in_single_pass():
+    class _CountingRow(dict):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.id_lookups = 0
+
+        def get(self, key, default=None):
+            if key == 'id':
+                self.id_lookups += 1
+            return super().get(key, default)
+
+    excluded = [
+        _CountingRow(id='m-user', role='user', text='User turn'),
+        _CountingRow(id='m-system', role='system', text='System notice'),
+        _CountingRow(id='m-obs-flag', role='assistant', observation=True, text='Observed note'),
+        _CountingRow(id='m-obs-id', role='assistant', observation_id='obs-1', text='Observed by id'),
+        'non-dict-sentinel',
+    ]
+    linked_ids = frozenset({'m-user', 'm-system', 'm-obs-flag', 'm-obs-id', 'm-match'})
+
+    # Fast no-copy return when no rows are eligible, even if excluded rows share matching IDs.
+    unchanged = Media.annotate_messages(excluded, linked_ids)
+    assert unchanged is excluded
+    assert all(not isinstance(row, dict) or 'hasLinkedMedia' not in row for row in unchanged)
+    assert [row.id_lookups for row in excluded if isinstance(row, _CountingRow)] == [1, 1, 1, 1]
+
+    # Empty inputs also preserve identity without copying.
+    assert Media.annotate_messages([], linked_ids) == []
+    sample = [{'id': 'm-match', 'role': 'assistant', 'text': 'Reply'}]
+    assert Media.annotate_messages(sample, frozenset()) is sample
+
+    # Mixed rows: evaluate each row once, copy only matching eligible assistant rows, never mutate inputs.
+    mixed = [
+        _CountingRow(id='m-user', role='user', text='User turn'),
+        _CountingRow(id='m-obs-flag', role='assistant', observation=True, text='Observed note'),
+        _CountingRow(id='m-obs-id', role='assistant', observation_id='obs-1', text='Observed by id'),
+        _CountingRow(id='m-plain', role='assistant', text='Plain assistant'),
+        _CountingRow(id='m-match', role='assistant', text='Assistant with media'),
+        _CountingRow(id='m-system', role='system', text='System notice'),
+        'non-dict-sentinel',
+    ]
+    annotated = Media.annotate_messages(mixed, linked_ids)
+    assert annotated is not mixed
+    assert [row.id_lookups for row in mixed if isinstance(row, _CountingRow)] == [1, 1, 1, 1, 1, 1]
+
+    # Only the eligible assistant message gets hasLinkedMedia; inputs stay unmutated and other rows keep identity.
+    for idx, (orig, out) in enumerate(zip(mixed, annotated)):
+        if isinstance(orig, dict) and orig['id'] == 'm-match':
+            assert out is not orig
+            assert out['hasLinkedMedia'] is True
+            assert 'hasLinkedMedia' not in orig
+        else:
+            assert out is orig
+            assert not isinstance(out, dict) or 'hasLinkedMedia' not in out, f'Unexpected flag at index {idx}: {out}'
+
+
+async def test_linked_message_ids_handles_missing_and_non_string_origin_message_id(media_app):
+    app = media_app
+    await app.history.close()
+    args = media_args(app)
+    sid = args['sessionId']
+    valid_msg_id = args['messageId']
+
+    malformed_origins = [
+        ('missing-origin', None),
+        ('empty-origin', {}),
+        ('null-message-id', {'source': 'chat', 'messageId': None}),
+        ('empty-message-id', {'source': 'chat', 'messageId': ''}),
+        ('int-message-id', {'source': 'chat', 'messageId': 12345}),
+        ('bool-message-id', {'source': 'chat', 'messageId': True}),
+        ('list-message-id', {'source': 'chat', 'messageId': [valid_msg_id]}),
+        ('dict-message-id', {'source': 'chat', 'messageId': {'id': valid_msg_id}}),
+    ]
+    for index, (record_id, origin) in enumerate(malformed_origins):
+        payload = {
+            'id': record_id,
+            'sessionId': sid,
+            'kind': 'media',
+            'linked': True,
+            'createdAt': 1000.0 + index,
+        }
+        if origin is not None:
+            payload['origin'] = origin
+        app.db.execute(
+            'INSERT OR REPLACE INTO output_records VALUES (?,?,?,?)',
+            (record_id, sid, payload['createdAt'], json.dumps(payload)),
+        )
+    app.db.commit()
+
+    assert app.outputs.media.linked_message_ids(sid) == (True, frozenset())
+
+    messages = [{'id': valid_msg_id, 'role': 'assistant', 'text': 'Reply'}]
+    assert app.outputs.media.annotate_session_messages(sid, messages) is messages
+    assert 'hasLinkedMedia' not in messages[0]
+
+    app.clients.attach('web')
+    with app.clients.bind('web'):
+        app._client_snapshots.clear()
+        row = _session_row(app.browser_state(), sid)
+        assert row['linkedMediaAvailable'] is True
+        assert all('hasLinkedMedia' not in msg for msg in row['messages'])
+
+    # Adding a valid linked media record alongside malformed ones still yields only the valid string messageId.
+    valid_payload = {
+        'id': 'valid-media',
+        'sessionId': sid,
+        'kind': 'media',
+        'linked': True,
+        'createdAt': 2000.0,
+        'origin': {'source': 'chat', 'messageId': valid_msg_id},
+    }
+    app.db.execute(
+        'INSERT OR REPLACE INTO output_records VALUES (?,?,?,?)',
+        ('valid-media', sid, valid_payload['createdAt'], json.dumps(valid_payload)),
+    )
+    app.db.commit()
+
+    assert app.outputs.media.linked_message_ids(sid) == (True, frozenset({valid_msg_id}))
+    annotated = app.outputs.media.annotate_session_messages(sid, messages)
+    assert annotated is not messages
+    assert annotated[0]['hasLinkedMedia'] is True
+    assert 'hasLinkedMedia' not in messages[0]

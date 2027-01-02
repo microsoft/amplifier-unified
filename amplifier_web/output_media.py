@@ -539,7 +539,9 @@ class Media:
         Presence only; canonical reads keep full message and byte authority.
         """
         rows = self.app.db.execute(
-            """SELECT json_extract(value,'$.origin.messageId') FROM output_records
+            """SELECT CASE WHEN json_type(value,'$.origin.messageId')='text'
+                      THEN json_extract(value,'$.origin.messageId') END
+               FROM output_records
                WHERE session_id=? AND json_extract(value,'$.kind')='media'
                AND json_extract(value,'$.linked')=1""",
             (sid,),
@@ -554,18 +556,21 @@ class Media:
         if not linked_ids or not messages:
             return messages
 
-        def _eligible(row):
-            return (
+        annotated = None
+        for index, row in enumerate(messages):
+            if (
                 isinstance(row, dict)
                 and row.get('id') in linked_ids
                 and row.get('role') == 'assistant'
                 and not row.get('observation')
                 and not row.get('observation_id')
-            )
-
-        if not any(_eligible(row) for row in messages):
-            return messages
-        return [{**row, 'hasLinkedMedia': True} if _eligible(row) else row for row in messages]
+            ):
+                if annotated is None:
+                    annotated = list(messages[:index])
+                annotated.append({**row, 'hasLinkedMedia': True})
+            elif annotated is not None:
+                annotated.append(row)
+        return messages if annotated is None else annotated
 
     def annotate_session_messages(self, sid, messages):
         """Query once and mark projected assistant messages that own linked media."""
