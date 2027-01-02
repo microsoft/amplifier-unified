@@ -387,3 +387,146 @@ def test_global_settings_backup_refuses_symlinks_and_non_regular_files(tmp_path)
     bak2.mkdir()
     _rotate_settings_backups(target)
     assert bak2.is_dir() and not bak1.exists()
+
+
+def test_settings_store_refuses_global_write_to_live_home_from_temp_app_home(tmp_path, monkeypatch):
+    fake_home = tmp_path / 'fake-home'
+    live_shared = fake_home / '.amplifier'
+    live_shared.mkdir(parents=True)
+    live_settings = live_shared / 'settings.yaml'
+    sentinel = 'config:\n  providers:\n  - id: live-keep\n'
+    live_settings.write_text(sentinel, encoding='utf-8')
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: fake_home))
+    monkeypatch.delenv('AMPLIFIER_HOME', raising=False)
+
+    called = False
+
+    def mutator(data):
+        nonlocal called
+        called = True
+        data['wiped'] = True
+
+    store = SettingsStore(tmp_path / 'app')
+    with pytest.raises(RuntimeError, match=r'AMPLIFIER_HOME.*shared_home='):
+        store.update(workspace, 'global', mutator)
+
+    assert not called
+    assert live_settings.read_text(encoding='utf-8') == sentinel
+    assert not list(live_shared.glob('settings.yaml.bak.*'))
+
+    # Empty AMPLIFIER_HOME and empty shared_home both fall back to Path.home() / '.amplifier'.
+    monkeypatch.setenv('AMPLIFIER_HOME', '')
+    with pytest.raises(RuntimeError, match=r'AMPLIFIER_HOME.*shared_home='):
+        SettingsStore(tmp_path / 'app').update(workspace, 'global', mutator)
+    monkeypatch.delenv('AMPLIFIER_HOME', raising=False)
+    with pytest.raises(RuntimeError, match=r'AMPLIFIER_HOME.*shared_home='):
+        SettingsStore(tmp_path / 'app', shared_home='').update(workspace, 'global', mutator)
+    assert not called
+    assert live_settings.read_text(encoding='utf-8') == sentinel
+
+
+def test_settings_store_guard_checks_gettempdir_and_posix_temp_roots(tmp_path, monkeypatch):
+    import os
+    from amplifier_web import preferences
+
+    fake_home = tmp_path / 'fake-home'
+    (fake_home / '.amplifier').mkdir(parents=True)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    # Non-/tmp root proves tempfile.gettempdir() itself is checked independently of POSIX /tmp.
+    custom_temp = Path(Path.cwd().anchor) / 'amplifier-custom-temp-root'
+
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: fake_home))
+    monkeypatch.delenv('AMPLIFIER_HOME', raising=False)
+    monkeypatch.setattr(preferences.tempfile, 'gettempdir', lambda: str(custom_temp))
+
+    with pytest.raises(RuntimeError, match='AMPLIFIER_HOME'):
+        SettingsStore(custom_temp / 'app').update(workspace, 'global', lambda s: s.update(a=1))
+
+    if os.name == 'posix':
+        for posix_temp in (Path('/tmp/amplifier-guard-check'), Path('/var/tmp/amplifier-guard-check')):
+            with pytest.raises(RuntimeError, match='AMPLIFIER_HOME'):
+                SettingsStore(posix_temp).update(workspace, 'global', lambda s: s.update(a=1))
+
+        # Path-component check must not match a sibling directory with a shared prefix.
+        sibling = SettingsStore(Path('/tmp-not-temp/app'))
+        sibling.update(workspace, 'global', lambda s: s.update(allowed='sibling'))
+        assert yaml.safe_load((fake_home / '.amplifier' / 'settings.yaml').read_text(encoding='utf-8')) == {
+            'allowed': 'sibling',
+        }
+
+
+def test_settings_store_allows_non_temp_home_explicit_shared_home_env_and_non_global_scopes(tmp_path, monkeypatch):
+    fake_home = tmp_path / 'fake-home'
+    live_shared = fake_home / '.amplifier'
+    live_shared.mkdir(parents=True)
+    live_settings = live_shared / 'settings.yaml'
+    live_settings.write_text('origin: live\n', encoding='utf-8')
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: fake_home))
+    monkeypatch.delenv('AMPLIFIER_HOME', raising=False)
+
+    # 1. Non-global scopes and read() remain allowed even with temp home and unset AMPLIFIER_HOME.
+    temp_store = SettingsStore(tmp_path / 'app')
+    assert temp_store.read(workspace, 'global') == {'origin': 'live'}
+    temp_store.update(workspace, 'project', lambda s: s.update(scope='project'))
+    temp_store.update(workspace, 'local', lambda s: s.update(scope='local'))
+    temp_store.update(workspace, 'session', lambda s: s.update(scope='session'), session_id='sess-1')
+    assert yaml.safe_load(live_settings.read_text(encoding='utf-8')) == {'origin': 'live'}
+
+    # 2. Explicit shared_home= is always allowed (isolated or pointing to live home).
+    isolated_shared = tmp_path / 'isolated-shared'
+    SettingsStore(tmp_path / 'app', shared_home=isolated_shared).update(
+        workspace, 'global', lambda s: s.update(source='explicit-isolated')
+    )
+    assert yaml.safe_load((isolated_shared / 'settings.yaml').read_text(encoding='utf-8')) == {
+        'source': 'explicit-isolated',
+    }
+    assert yaml.safe_load(live_settings.read_text(encoding='utf-8')) == {'origin': 'live'}
+
+    SettingsStore(tmp_path / 'app', shared_home=live_shared).update(
+        workspace, 'global', lambda s: s.update(explicit_live=True)
+    )
+    assert yaml.safe_load(live_settings.read_text(encoding='utf-8')) == {
+        'origin': 'live',
+        'explicit_live': True,
+    }
+
+    # 3. Normal production behavior: non-temp app home can mutate default ~/.amplifier without AMPLIFIER_HOME.
+    non_temp_app_home = Path(Path.cwd().anchor) / 'amplifier-non-temp-production-home' / 'app'
+    SettingsStore(non_temp_app_home).update(workspace, 'global', lambda s: s.update(production=True))
+    assert yaml.safe_load(live_settings.read_text(encoding='utf-8')) == {
+        'origin': 'live',
+        'explicit_live': True,
+        'production': True,
+    }
+
+    # 4. AMPLIFIER_HOME set in os.environ (pytest / isolated or explicit opt-in) is allowed.
+    env_isolated = tmp_path / 'env-shared'
+    monkeypatch.setenv('AMPLIFIER_HOME', str(env_isolated))
+    SettingsStore(tmp_path / 'app').update(workspace, 'global', lambda s: s.update(from_env='isolated'))
+    assert yaml.safe_load((env_isolated / 'settings.yaml').read_text(encoding='utf-8')) == {
+        'from_env': 'isolated',
+    }
+
+    monkeypatch.setenv('AMPLIFIER_HOME', str(live_shared))
+    SettingsStore(tmp_path / 'app').update(workspace, 'global', lambda s: s.update(from_env='opt-in'))
+    assert yaml.safe_load(live_settings.read_text(encoding='utf-8')) == {
+        'origin': 'live',
+        'explicit_live': True,
+        'production': True,
+        'from_env': 'opt-in',
+    }
+
+    # 5. Store already bound to a non-default shared_home remains allowed even if AMPLIFIER_HOME is later unset.
+    bound_shared = tmp_path / 'bound-shared'
+    monkeypatch.setenv('AMPLIFIER_HOME', str(bound_shared))
+    bound_store = SettingsStore(tmp_path / 'app')
+    monkeypatch.delenv('AMPLIFIER_HOME', raising=False)
+    bound_store.update(workspace, 'global', lambda s: s.update(bound=True))
+    assert yaml.safe_load((bound_shared / 'settings.yaml').read_text(encoding='utf-8')) == {'bound': True}

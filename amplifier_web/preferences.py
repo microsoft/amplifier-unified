@@ -1,13 +1,56 @@
 """Scoped reads and locked writes to the shared Amplifier settings files."""
+import os
 from pathlib import Path
+import tempfile
 from .shared_settings import settings_paths, read_yaml, update_settings
 from .session_files import amplifier_home
+
+
+def _temp_roots() -> tuple[Path, ...]:
+    candidates = [Path(tempfile.gettempdir())]
+    if os.name == "posix":
+        candidates.extend((Path("/tmp"), Path("/var/tmp")))
+    roots: list[Path] = []
+    for candidate in candidates:
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved not in roots:
+            roots.append(resolved)
+    return tuple(roots)
+
+
+def _is_inside_temp_dir(path: Path) -> bool:
+    try:
+        resolved = path.expanduser().resolve()
+    except OSError:
+        return False
+    return any(resolved.is_relative_to(root) for root in _temp_roots())
 
 
 class SettingsStore:
     def __init__(self, home, *, shared_home=None):
         self.home = Path(home)  # Application state, never the settings authority.
+        self._explicit_shared_home = bool(shared_home)
         self.shared_home = Path(shared_home or amplifier_home()).expanduser().resolve()
+
+    def _guard_live_global_mutation(self, scope: str) -> None:
+        if scope != "global" or self._explicit_shared_home or os.environ.get("AMPLIFIER_HOME"):
+            return
+        try:
+            default_shared_home = (Path.home() / ".amplifier").expanduser().resolve()
+        except (OSError, RuntimeError):
+            return
+        if self.shared_home != default_shared_home:
+            return
+        if _is_inside_temp_dir(self.home):
+            raise RuntimeError(
+                f"Refusing to mutate live global settings at {self.shared_home / 'settings.yaml'} "
+                f"while SettingsStore home ({self.home}) is inside a temporary directory and "
+                "AMPLIFIER_HOME is not set. Set AMPLIFIER_HOME to an isolated directory or pass "
+                "shared_home= explicitly to SettingsStore(...)."
+            )
 
     def path(self, workspace, scope, *, session_id=None):
         paths = settings_paths(workspace, shared_home=self.shared_home, session_id=session_id)
@@ -19,6 +62,7 @@ class SettingsStore:
         return read_yaml(self.path(workspace, scope, session_id=session_id))
 
     def update(self, workspace, scope, mutator, *, session_id=None, migrate_decisions=False, backup: bool = True):
+        self._guard_live_global_mutation(scope)
         from .configuration_authority import check_current
         def checked_mutator(value):
             check_current(workspace=workspace, scope=scope)
