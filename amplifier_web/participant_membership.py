@@ -71,8 +71,12 @@ def _require_editable_root(service, sid, *, require_workspace=False):
     session = service._session(sid, hydrate=True)
     if session.get('sessionKind') != 'root':
         raise AppError('Only top-level conversations can change participants.', 409)
+    archived = bool(
+        session.get('archived')
+        or (service.state.get('conversationOrganization') or {}).get('archived', {}).get(sid)
+    )
     if (service.external_conversations.closing or service.closed
-            or session.get('archived') or session.get('historyReadOnlyReason')
+            or archived or session.get('historyReadOnlyReason')
             or session.get('ownership', {}).get('status') in _BLOCKED_OWNERSHIP
             or (getattr(service, 'assignments', None) is not None and service.assignments.blocked(session))):
         raise AppError('This conversation cannot change participants right now.', 409)

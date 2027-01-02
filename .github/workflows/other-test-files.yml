@@ -118,6 +118,7 @@ on:
       # step below runs the new file.
       - tests/test_windows_launcher_*.py
       - tests/test_windows_user_trial_probe.py
+      - tests/test_acp_input_reconciliation.py
       - tests/test_agent_instance_continuation.py
       - tests/test_agent_instance_unification.py
       - tests/test_conversation_participants.py
@@ -247,6 +248,7 @@ jobs:
           tests/test_windows_launcher_ancestry.py
           tests/test_windows_launcher_task.py
           tests/test_windows_user_trial_probe.py
+          tests/test_acp_input_reconciliation.py
           tests/test_agent_instance_continuation.py
           tests/test_agent_instance_unification.py
           tests/test_conversation_participants.py
