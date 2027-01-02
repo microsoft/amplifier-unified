@@ -32,18 +32,19 @@ def _is_inside_temp_dir(path: Path) -> bool:
 class SettingsStore:
     def __init__(self, home, *, shared_home=None):
         self.home = Path(home)  # Application state, never the settings authority.
-        self._explicit_shared_home = bool(shared_home)
-        self._shared_home_from_env = (not self._explicit_shared_home) and bool(os.environ.get("AMPLIFIER_HOME"))
         self.shared_home = Path(shared_home or amplifier_home()).expanduser().resolve()
+        self._bound_to_default_shared_home = False
+        if not shared_home and not os.environ.get("AMPLIFIER_HOME"):
+            try:
+                default_shared_home = (Path.home() / ".amplifier").expanduser().resolve()
+            except (OSError, RuntimeError):
+                default_shared_home = None
+            self._bound_to_default_shared_home = (
+                default_shared_home is not None and self.shared_home == default_shared_home
+            )
 
     def _guard_live_global_mutation(self, scope: str) -> None:
-        if scope != "global" or self._explicit_shared_home or self._shared_home_from_env:
-            return
-        try:
-            default_shared_home = (Path.home() / ".amplifier").expanduser().resolve()
-        except (OSError, RuntimeError):
-            return
-        if self.shared_home != default_shared_home:
+        if scope != "global" or not self._bound_to_default_shared_home:
             return
         if _is_inside_temp_dir(self.home):
             raise RuntimeError(

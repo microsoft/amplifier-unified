@@ -568,3 +568,50 @@ def test_settings_store_refuses_global_write_when_amplifier_home_set_after_const
     assert live_settings.read_text(encoding='utf-8') == sentinel
     assert not list(live_shared.glob('settings.yaml.bak.*'))
     assert not (isolated_shared / 'settings.yaml').exists()
+
+
+def test_settings_store_refuses_global_write_when_home_redirected_after_construction(tmp_path, monkeypatch):
+    import os
+
+    original_home = tmp_path / 'original-home'
+    live_shared = original_home / '.amplifier'
+    live_shared.mkdir(parents=True)
+    live_settings = live_shared / 'settings.yaml'
+    sentinel = 'config:\n  providers:\n  - id: live-keep\n'
+    live_settings.write_text(sentinel, encoding='utf-8')
+
+    redirected_home = tmp_path / 'redirected-home'
+    (redirected_home / '.amplifier').mkdir(parents=True)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+
+    monkeypatch.setenv('HOME', str(original_home))
+    if os.name == 'nt':
+        monkeypatch.setenv('USERPROFILE', str(original_home))
+    monkeypatch.delenv('AMPLIFIER_HOME', raising=False)
+    assert Path.home().resolve() == original_home.resolve()
+
+    store = SettingsStore(tmp_path / 'app')
+    assert store.shared_home == live_shared.resolve()
+
+    # Redirecting HOME after construction does not rebind store.shared_home;
+    # the guard must still reject global writes to the original ~/.amplifier.
+    monkeypatch.setenv('HOME', str(redirected_home))
+    if os.name == 'nt':
+        monkeypatch.setenv('USERPROFILE', str(redirected_home))
+    assert Path.home().resolve() == redirected_home.resolve()
+
+    called = False
+
+    def mutator(data):
+        nonlocal called
+        called = True
+        data['wiped'] = True
+
+    with pytest.raises(RuntimeError, match=r'AMPLIFIER_HOME.*shared_home='):
+        store.update(workspace, 'global', mutator)
+
+    assert not called
+    assert live_settings.read_text(encoding='utf-8') == sentinel
+    assert not list(live_shared.glob('settings.yaml.bak.*'))
+    assert not (redirected_home / '.amplifier' / 'settings.yaml').exists()
