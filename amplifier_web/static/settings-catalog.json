@@ -770,8 +770,7 @@
             "Canvas",
             "Outputs",
             "Decision Cards",
-            "Owner Outbox",
-            "poller"
+            "Requested Returns"
           ],
           "sections": [
             {
@@ -782,7 +781,7 @@
                   "keywords": [
                     "discover Instance identity",
                     "token file",
-                    "private assistant outbox"
+                    "scoped capabilities"
                   ],
                   "readActions": [
                     "externalAgents.discoverInstance"
@@ -2030,13 +2029,18 @@
             "updates.install",
             "updates.waitForIdle",
             "updates.cancelWait",
-            "updates.forceRestart"
+            "updates.forceRestart",
+            "settings.update"
           ],
           "keywords": [
             "version",
             "release",
             "restart",
-            "automatic updates"
+            "automatic updates",
+            "check frequency",
+            "update frequency",
+            "interval",
+            "update channel"
           ],
           "sections": [
             {
@@ -2066,6 +2070,20 @@
                   "writeActions": [
                     "updates.waitForIdle",
                     "updates.cancelWait"
+                  ]
+                },
+                {
+                  "label": "Check frequency",
+                  "keywords": [
+                    "update frequency",
+                    "how often",
+                    "interval",
+                    "hourly",
+                    "daily"
+                  ],
+                  "readActions": [],
+                  "writeActions": [
+                    "settings.update"
                   ]
                 }
               ]

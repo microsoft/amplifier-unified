@@ -382,24 +382,37 @@ try{
  await stage('installed');
  const observations=async()=>{const response=await page.request.get(base+'/fixture/update-observations');assert.ok(response.ok());return response.json()};
  assert.deepEqual((await observations()).calls,{check:0,install:0,rollback:0});
- // One automatic update preference replaces detailed scheduling controls while
- // preserving the saved custom interval (7 hours) without submitting a replacement.
+ // Check frequency preserves a saved custom interval (7 hours) as a disabled saved option
+ // without submitting a replacement, while Keep Amplifier up to date toggles independently.
  await assertCurrentHealth('unverified','Component verification is incomplete','check');
- await expect(updates.locator('#update-frequency')).toHaveCount(0);
+ const frequency=updates.locator('#update-frequency');
+ await expect(frequency).toHaveCount(1);
+ await expect(frequency).toHaveValue('7');
+ assert.deepEqual(await frequency.locator('option').evaluateAll(ns=>ns.map(n=>({value:n.value,disabled:n.disabled}))),[
+  {value:'7',disabled:true},{value:'1',disabled:false},{value:'4',disabled:false},{value:'8',disabled:false},{value:'24',disabled:false},
+ ]);
  const keepUpToDate=updates.getByRole('checkbox',{name:'Keep Amplifier up to date',exact:true});
  await expect(keepUpToDate).not.toBeChecked();
  assert.equal((await observations()).preferences.intervalHours,7);
  await keepUpToDate.click();
  await expect.poll(async()=>(await observations()).preferences).toMatchObject({autoCheck:true,autoInstall:true,intervalHours:7});
  await expect(keepUpToDate).toBeChecked();
+ await expect(frequency).toBeEnabled();
  await page.reload();await openSettingsPage(page,'updates');await assertCurrentHealth('unverified','Component verification is incomplete','check');
- await expect(keepUpToDate).toBeChecked();assert.equal((await observations()).preferences.intervalHours,7);
+ await expect(keepUpToDate).toBeChecked();await expect(frequency).toHaveValue('7');assert.equal((await observations()).preferences.intervalHours,7);
  await keepUpToDate.click();
  await expect.poll(async()=>(await observations()).preferences).toMatchObject({autoInstall:false,intervalHours:7});
  await expect(keepUpToDate).not.toBeChecked();
+ await expect(frequency).toBeEnabled();
  assert.deepEqual((await observations()).calls,{check:0,install:0,rollback:0});
  await page.reload();await openSettingsPage(page,'updates');await assertCurrentHealth('unverified','Component verification is incomplete','check');
- await expect(keepUpToDate).not.toBeChecked();assert.equal((await observations()).preferences.intervalHours,7);
+ await expect(keepUpToDate).not.toBeChecked();await expect(frequency).toHaveValue('7');assert.equal((await observations()).preferences.intervalHours,7);
+ // Selecting a standard interval updates preferences without starting an update check.
+ await frequency.selectOption('1');
+ await expect.poll(async()=>(await observations()).preferences).toMatchObject({autoCheck:true,autoInstall:false,intervalHours:1});
+ await expect(frequency).toHaveValue('1');
+ await expect(frequency.locator('option')).toHaveCount(4);
+ assert.deepEqual((await observations()).calls,{check:0,install:0,rollback:0});
  // Explicit checks carry their own outcome, not a prior attempt's cause.
  await check.click();
  await expect.poll(()=>page.evaluate(()=>{const {phase,error}=window.amplifier.getState().updates;return {phase,error}}))
