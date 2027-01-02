@@ -70,6 +70,12 @@ _EXPLICIT_EMPTY_ACTION_JUSTIFICATIONS: dict[str, dict[str, dict[str, str]]] = {
             'reason': 'Sidebar folder-path display preference is exposed passively in get_state (settings.workspaces) without a dedicated read action.',
         },
     },
+    'updates.check-frequency': {
+        'read': {
+            'code': 'state-snapshot-read',
+            'reason': 'Current update check interval is exposed passively in get_state (settings.updates.intervalHours) without a dedicated read action.',
+        },
+    },
     'install-app': {
         'read': {
             'code': 'os-installer-surface',
