@@ -297,10 +297,11 @@ async def test_direct_external_upgrades_restart_persistence_and_local_retirement
         await restarted.close()
 
 
-async def test_history_managed_chat_adopts_and_persists_across_restart(isolated_env, tmp_path):
+async def test_history_managed_chat_adopts_calls_ensure_loaded_and_persists_across_restart(isolated_env, tmp_path):
     data_dir, _amp_home, ws = isolated_env
     soren = shared_peer(tmp_path, 'soren', 'Soren')
     app = make_app(data_dir, Runtime(), ws, [soren])
+    calls: list[tuple[str, bool]] = []
     try:
         created = await app.dispatch('session.create', {'workspace': str(ws), 'title': 'CLI Imported'})
         sid = created['result']['sessionId']
@@ -309,7 +310,25 @@ async def test_history_managed_chat_adopts_and_persists_across_restart(isolated_
         session['historyLoaded'] = True
         app._publish_changes(sessions={sid})
 
+        original = app.history.ensure_loaded
+
+        async def failing_load(session_id, *, hydrate=False):
+            calls.append((session_id, hydrate))
+            raise ValueError('corrupt native transcript')
+
+        app.history.ensure_loaded = failing_load
+        with pytest.raises(AppError, match='history could not be loaded') as exc:
+            await app.dispatch('conversation.participants.add', {'sessionId': sid, 'externalAgentId': 'soren'})
+        assert exc.value.status == 409
+        assert calls == [(sid, True)]
+
+        async def tracking_load(session_id, *, hydrate=False):
+            calls.append((session_id, hydrate))
+            return await original(session_id, hydrate=hydrate)
+
+        app.history.ensure_loaded = tracking_load
         await app.dispatch('conversation.participants.add', {'sessionId': sid, 'externalAgentId': 'soren'})
+        assert calls == [(sid, True), (sid, True)]
         assert app._session(sid, hydrate=True)['historyManaged'] is False
     finally:
         await app.close()
@@ -321,6 +340,47 @@ async def test_history_managed_chat_adopts_and_persists_across_restart(isolated_
         assert is_mixed_conversation(rehydrated)
     finally:
         await restarted.close()
+
+
+async def test_concurrent_send_during_direct_upgrade_close_reschedules_after_fence(isolated_env, tmp_path):
+    data_dir, _amp_home, ws = isolated_env
+    soren = shared_peer(tmp_path, 'soren', 'Soren', profile='plain')
+    app = make_app(data_dir, Runtime(), ws, [soren])
+    try:
+        created = await app.dispatch('session.create', {'workspace': str(ws), 'externalAgentId': 'soren'})
+        sid = created['result']['sessionId']
+        # Attach a fake idle direct ACPParticipant whose close() blocks until a concurrent send arrives.
+        closing_started = asyncio.Event()
+        allow_close = asyncio.Event()
+
+        class SlowCloseParticipant:
+            _retirement_uncertain = False
+
+            async def close(self):
+                closing_started.set()
+                await allow_close.wait()
+
+        app.external_conversations.participants[(sid, 'soren')] = SlowCloseParticipant()
+        upgrade_task = asyncio.create_task(app.dispatch('conversation.participants.add', {
+            'sessionId': sid, 'includeLocalAgent': True,
+        }))
+        await asyncio.wait_for(closing_started.wait(), 5)
+        # While Soren's old direct connection is closing (fenced in editing), send a message directed to Soren.
+        assert (sid, 'soren') in app.external_conversations.editing
+        await app.dispatch('conversation.send', {
+            'sessionId': sid, 'text': 'Concurrent room message', 'recipientAgentId': 'soren',
+        })
+        # Release close(); _close_fenced must discard the fence and reschedule Soren's pending delivery.
+        allow_close.set()
+        res = await upgrade_task
+        assert res['accepted'] is True
+        assert (sid, 'soren') not in app.external_conversations.editing
+        await until(lambda: (
+            app._session(sid)['status'] == 'idle'
+            and any(m.get('agentId') == 'soren' and not m.get('partial') for m in app._session(sid, hydrate=True)['messages'])
+        ))
+    finally:
+        await app.close()
 
 
 async def test_reserved_local_external_id_blocks_adding_amplifier(isolated_env, tmp_path):
@@ -441,11 +501,13 @@ async def test_participant_membership_guards(isolated_env, tmp_path):
         assert exc.value.status == 409
         session['configurationBusy'] = False
 
-        session['messages'].append({'id': 'm-held', 'role': 'user', 'text': 'held', 'delivery': {'status': 'held'}})
+        session['messages'].append({'id': 'm-qfu', 'role': 'user', 'text': 'queued', 'delivery': {'status': 'queued_for_update'}})
         with pytest.raises(AppError, match='pending application update') as exc:
             await app.dispatch('conversation.participants.add', {'sessionId': sid, 'externalAgentId': 'soren'})
         assert exc.value.status == 409
         session['messages'].pop()
+        # A terminal 'held' message ("Stopped after saved") must NOT block membership changes.
+        session['messages'].append({'id': 'm-held', 'role': 'user', 'text': 'stopped', 'delivery': {'status': 'held'}})
 
         app._state['voice'] = {'sessionId': sid, 'status': 'connected'}
         with pytest.raises(AppError, match='active voice call') as exc:

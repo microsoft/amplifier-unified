@@ -824,7 +824,7 @@ def persist(home, state, cache, *, session_ids=None, by_id=None, references=None
         prior_payload = prior.get('$viewPayload')
         payload = (
             prior_payload
-            if isinstance(prior_payload, dict) and prior_payload.get('sha256') == digest
+            if isinstance(prior_payload, dict) and prior_payload.get('$resource') == digest
             else None
         )
         if payload is None and db is not None:

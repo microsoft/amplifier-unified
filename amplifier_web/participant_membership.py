@@ -108,7 +108,7 @@ def _has_held_update_input(service, session) -> bool:
     if update_drain.held(service):
         return True
     return any(
-        isinstance(m, dict) and (m.get('delivery') or {}).get('status') == 'held'
+        isinstance(m, dict) and (m.get('delivery') or {}).get('status') == 'queued_for_update'
         for m in session.get('messages', [])
     )
 
@@ -187,13 +187,22 @@ def _shared_label(session, ext_rows: list[dict]) -> str:
 
 
 def _prepare_shared_upgrade(service, session) -> tuple[list[dict], dict[str, dict], list[tuple[tuple[str, str], object]]]:
-    """Prepare shared-room storage for a direct or already-shared external chat without mutating live maps."""
+    """Prepare shared-room storage for a direct, legacy directed, or shared external chat."""
     sid = session['id']
     external = session['externalAgent']
     if is_shared(session):
         ext_rows = list(external.get('participants', []))
         sources = dict((session.get('_externalAgentSource') or {}).get('participants', {}))
         return ext_rows, sources, []
+    if isinstance(external.get('participants'), list):
+        ext_rows = [copy.deepcopy(row) for row in external['participants'] if isinstance(row, dict) and row.get('id')]
+        sources = copy.deepcopy((session.get('_externalAgentSource') or {}).get('participants', {}))
+        evictions = []
+        for row in ext_rows:
+            live = service.external_conversations.participants.get((sid, row['id']))
+            if live is not None:
+                evictions.append(((sid, row['id']), live))
+        return ext_rows, sources, evictions
     existing_binding = {k: copy.deepcopy(v) for k, v in external.items() if k not in _ROOM_ONLY_EXTERNAL_KEYS}
     existing_id = existing_binding['id']
     existing_source = copy.deepcopy(session['_externalAgentSource'])
@@ -407,11 +416,14 @@ def _remove_external(service, session, current: list[dict], participant_id: str,
 
 async def _ensure_loaded_if_history_managed(service, sid: str) -> None:
     session = service._session(sid, hydrate=False)
-    if session.get('historyManaged') and not session.get('historyLoaded'):
-        await service.history.ensure_loaded(sid, hydrate=True)
+    if session.get('historyManaged'):
+        try:
+            await service.history.ensure_loaded(sid, hydrate=True)
+        except (ValueError, OSError) as exc:
+            raise AppError('The saved conversation history could not be loaded. Its files were preserved.', 409) from exc
 
 
-async def _close_fenced(service, to_close: list[tuple[tuple[str, str], object]]) -> None:
+async def _close_fenced(service, sid: str, to_close: list[tuple[tuple[str, str], object]]) -> None:
     if not to_close:
         return
     try:
@@ -420,6 +432,13 @@ async def _close_fenced(service, to_close: list[tuple[tuple[str, str], object]])
         async with service.lock:
             for key, _ in to_close:
                 service.external_conversations.editing.discard(key)
+            if not service.closed:
+                try:
+                    session = service._session(sid, hydrate=False)
+                except AppError:
+                    session = None
+                if session is not None and is_shared(session):
+                    service.external_conversations.shared._schedule(session)
 
 
 async def add_participant(service, args, origin, admission_check=None, *, include_state=False):
@@ -435,20 +454,21 @@ async def add_participant(service, args, origin, admission_check=None, *, includ
     await _ensure_loaded_if_history_managed(service, sid)
     to_close: list[tuple[tuple[str, str], object]] = []
 
-    async with service.lock:
-        if admission_check is not None:
-            admission_check()
-        session = _require_editable_root(service, sid, require_workspace=bool(ext_id))
-        _require_settled(service, session)
-        if ext_id:
-            _add_external(service, session, ext_id, to_close)
-        else:
-            _add_local(service, session, to_close)
-        service._publish_changes(sessions={sid})
-        result_participants = participants_for(session)
-        revision = service.state['revision']
-
-    await _close_fenced(service, to_close)
+    try:
+        async with service.lock:
+            if admission_check is not None:
+                admission_check()
+            session = _require_editable_root(service, sid, require_workspace=bool(ext_id))
+            _require_settled(service, session)
+            if ext_id:
+                _add_external(service, session, ext_id, to_close)
+            else:
+                _add_local(service, session, to_close)
+            service._publish_changes(sessions={sid})
+            result_participants = participants_for(session)
+            revision = service.state['revision']
+    finally:
+        await _close_fenced(service, sid, to_close)
 
     return {
         'accepted': True,
@@ -467,30 +487,31 @@ async def remove_participant(service, args, origin, admission_check=None, *, inc
     to_close: list[tuple[tuple[str, str], object]] = []
     retire_native = False
 
-    async with service.lock:
-        if admission_check is not None:
-            admission_check()
-        session = _require_editable_root(service, sid)
-        _require_settled(service, session)
+    try:
+        async with service.lock:
+            if admission_check is not None:
+                admission_check()
+            session = _require_editable_root(service, sid)
+            _require_settled(service, session)
 
-        current = participants_for(session)
-        target = participant_by_id(session, participant_id)
-        if target is None:
-            raise AppError('Participant not found in this conversation.', 404)
-        if len(current) <= 1:
-            raise AppError('A conversation must keep at least one participant.', 409)
+            current = participants_for(session)
+            target = participant_by_id(session, participant_id)
+            if target is None:
+                raise AppError('Participant not found in this conversation.', 404)
+            if len(current) <= 1:
+                raise AppError('A conversation must keep at least one participant.', 409)
 
-        if target['kind'] == NATIVE_PARTICIPANT_KIND:
-            retire_native = _remove_local(service, session, current, participant_id)
-        else:
-            assert target['kind'] == EXTERNAL_PARTICIPANT_KIND
-            _remove_external(service, session, current, participant_id, to_close)
+            if target['kind'] == NATIVE_PARTICIPANT_KIND:
+                retire_native = _remove_local(service, session, current, participant_id)
+            else:
+                assert target['kind'] == EXTERNAL_PARTICIPANT_KIND
+                _remove_external(service, session, current, participant_id, to_close)
 
-        service._publish_changes(sessions={sid})
-        result_participants = participants_for(session)
-        revision = service.state['revision']
-
-    await _close_fenced(service, to_close)
+            service._publish_changes(sessions={sid})
+            result_participants = participants_for(session)
+            revision = service.state['revision']
+    finally:
+        await _close_fenced(service, sid, to_close)
     if retire_native:
         try:
             await service.runtime.stop(sid, reason='configuration')
