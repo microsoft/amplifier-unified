@@ -21,6 +21,7 @@ from .setup_page import detect_platform, render_setup_page
 from .tls import ca_bytes
 from .request_timing import request_timing
 from .static_files import BundledStaticResource
+from .work_windows import web_context
 from . import browser_entry
 
 
@@ -284,7 +285,6 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
     async def conversation_detail(request):
         from .browser_detail import page, read_text
         session = service._session(request.query.get('sessionId'), hydrate=False)
-        from .work_windows import web_context
         windows = service.event_log_view.windows
         if 'field' in request.query:
             if (request.query.get('windowKey') or '').startswith('resident-work:'):
@@ -404,7 +404,6 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
                 copy_derived(row, item)
                 messages.append(item)
             enrich_recovery(session, messages)
-            from .work_windows import web_context
             if web_context(service):
                 messages = service.outputs.media.annotate_session_messages(session['id'], messages)
             result['messages'] = messages
@@ -420,7 +419,6 @@ async def create_app(data_dir, workspace=None, runtime=None, voice=True, backgro
             session = service._session(args.get('sessionId'), hydrate=False)
             return web.json_response(service.event_log_view.windows.nodes(session['id'], args['group'], known=known))
         session = service._session(args.get('sessionId'), hydrate=False)
-        from .work_windows import web_context
         if web_context(service):
             return web.json_response(service.event_log_view.windows.live_pages.sync(session, args.get('group'), args.get('known')))
         session = service._session(session['id'])
