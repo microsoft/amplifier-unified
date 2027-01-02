@@ -251,6 +251,9 @@ class SharedConversations:
     def _actor(message):
         if message.get('agentId'):
             return message['agentId'], True
+        if message.get('role') == 'assistant' and message.get('source') != 'external':
+            from .conversation_participants import LOCAL_PARTICIPANT_ID
+            return LOCAL_PARTICIPANT_ID, True
         actor = message.get('inputActor') or {}
         origin = message.get('inputOrigin', 'unknown')
         kind = actor.get('kind') if isinstance(actor, dict) else None

@@ -499,6 +499,7 @@ def mixed_native_prompt(session, text: str, input_id: str, *, max_chars: int = 8
         and last_native_seq < row['roomSequence'] < current_seq
         and not row.get('partial')
         and row.get('agentId') != LOCAL_PARTICIPANT_ID
+        and not (row.get('role') == 'assistant' and not row.get('agentId') and row.get('source') != 'external')
         and isinstance(row.get('text'), str)
         and row['text'].strip()
     ]

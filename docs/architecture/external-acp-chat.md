@@ -328,7 +328,10 @@ participant; it does not cancel another member's idle execution session. Each
 member resumes its own exact remote identity. Unknown delivery remains attached
 to the original input and recipient, never replayed through another agent.
 This is explicit directed participation, not a broadcast or autonomous group
-workflow. Adding/removing participants in an existing conversation is separate.
+workflow. Mid-conversation membership changes are owned separately by
+`conversation.participants.add` and `conversation.participants.remove` for
+settled root conversations; prior native private history is not automatically
+disclosed as public room messages when a new participant joins.
 
 During an app update, each external chat can hold one known-unsubmitted input.
 Its recipient is saved immediately, without marking a remote turn active.
