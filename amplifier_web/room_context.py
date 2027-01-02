@@ -63,6 +63,12 @@ class RoomContext:
         return {'type': 'http', 'name': 'unified-room-context', 'url': origins[0] + PATH,
                 'headers': [{'name': 'Authorization', 'value': 'Bearer ' + token}]}
 
+    def revoke(self, room, participant):
+        """Immediately revoke any issued room-context credential for one participant."""
+        token = self.bindings.pop((room, participant), None)
+        if token is not None:
+            self.tokens.pop(token, None)
+
     def validate(self, access):
         key = (access.room, access.participant)
         token = self.bindings.get(key)

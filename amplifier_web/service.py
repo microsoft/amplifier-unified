@@ -617,6 +617,8 @@ ACTION_DEFINITIONS["session.create"][1]["properties"]["includeLocalAgent"] = {'t
 ACTION_DEFINITIONS["conversation.send"][1]["properties"]["recipientAgentId"] = string(100)
 from .external_agent_settings import definitions as external_agent_definitions
 ACTION_DEFINITIONS.update(external_agent_definitions(schema, string))
+from .participant_membership import definitions as participant_membership_definitions
+ACTION_DEFINITIONS.update(participant_membership_definitions(schema, string))
 
 
 class AppService:
@@ -2833,6 +2835,12 @@ class AppService:
             return {'accepted':True, 'result':await query_history(self,values,reader)}
         if action == 'conversation.participantConfigure':
             return await self.external_conversations.configure_participant(args, origin, admission_check)
+        if action == 'conversation.participants.add':
+            from .participant_membership import add_participant
+            return await add_participant(self, args, origin, admission_check, include_state=include_state)
+        if action == 'conversation.participants.remove':
+            from .participant_membership import remove_participant
+            return await remove_participant(self, args, origin, admission_check, include_state=include_state)
         if action == "approval.respond" and args["id"].startswith("collaboration:"):
             return await self.collaboration.decide(args, origin)
         if action == 'approval.respond' and args['id'].startswith('external:'):

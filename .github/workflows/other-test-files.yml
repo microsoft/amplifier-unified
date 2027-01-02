@@ -126,6 +126,7 @@ on:
       - tests/test_mixed_rooms.py
       - tests/test_participant_adapter.py
       - tests/test_participant_capabilities.py
+      - tests/test_participant_membership.py
       - tests/test_worker_store_v1.py
       - tests/test_workspace_placement_windows.py
   push:
@@ -254,6 +255,7 @@ jobs:
           tests/test_mixed_rooms.py
           tests/test_participant_adapter.py
           tests/test_participant_capabilities.py
+          tests/test_participant_membership.py
           tests/test_worker_store_v1.py
           tests/test_workspace_placement_windows.py
           """.split()
