@@ -530,3 +530,41 @@ def test_settings_store_allows_non_temp_home_explicit_shared_home_env_and_non_gl
     monkeypatch.delenv('AMPLIFIER_HOME', raising=False)
     bound_store.update(workspace, 'global', lambda s: s.update(bound=True))
     assert yaml.safe_load((bound_shared / 'settings.yaml').read_text(encoding='utf-8')) == {'bound': True}
+
+
+def test_settings_store_refuses_global_write_when_amplifier_home_set_after_construction(tmp_path, monkeypatch):
+    fake_home = tmp_path / 'fake-home'
+    live_shared = fake_home / '.amplifier'
+    live_shared.mkdir(parents=True)
+    live_settings = live_shared / 'settings.yaml'
+    sentinel = 'config:\n  providers:\n  - id: live-keep\n'
+    live_settings.write_text(sentinel, encoding='utf-8')
+    isolated_shared = tmp_path / 'isolated-shared'
+    isolated_shared.mkdir()
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+
+    monkeypatch.setattr(Path, 'home', classmethod(lambda cls: fake_home))
+    monkeypatch.delenv('AMPLIFIER_HOME', raising=False)
+
+    store = SettingsStore(tmp_path / 'app')
+    assert store.shared_home == live_shared.resolve()
+
+    # Setting AMPLIFIER_HOME after construction does not rebind store.shared_home;
+    # the guard must still reject global writes to live ~/.amplifier.
+    monkeypatch.setenv('AMPLIFIER_HOME', str(isolated_shared))
+
+    called = False
+
+    def mutator(data):
+        nonlocal called
+        called = True
+        data['wiped'] = True
+
+    with pytest.raises(RuntimeError, match=r'AMPLIFIER_HOME.*shared_home='):
+        store.update(workspace, 'global', mutator)
+
+    assert not called
+    assert live_settings.read_text(encoding='utf-8') == sentinel
+    assert not list(live_shared.glob('settings.yaml.bak.*'))
+    assert not (isolated_shared / 'settings.yaml').exists()

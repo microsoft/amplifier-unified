@@ -33,10 +33,11 @@ class SettingsStore:
     def __init__(self, home, *, shared_home=None):
         self.home = Path(home)  # Application state, never the settings authority.
         self._explicit_shared_home = bool(shared_home)
+        self._shared_home_from_env = (not self._explicit_shared_home) and bool(os.environ.get("AMPLIFIER_HOME"))
         self.shared_home = Path(shared_home or amplifier_home()).expanduser().resolve()
 
     def _guard_live_global_mutation(self, scope: str) -> None:
-        if scope != "global" or self._explicit_shared_home or os.environ.get("AMPLIFIER_HOME"):
+        if scope != "global" or self._explicit_shared_home or self._shared_home_from_env:
             return
         try:
             default_shared_home = (Path.home() / ".amplifier").expanduser().resolve()
@@ -48,8 +49,9 @@ class SettingsStore:
             raise RuntimeError(
                 f"Refusing to mutate live global settings at {self.shared_home / 'settings.yaml'} "
                 f"while SettingsStore home ({self.home}) is inside a temporary directory and "
-                "AMPLIFIER_HOME is not set. Set AMPLIFIER_HOME to an isolated directory or pass "
-                "shared_home= explicitly to SettingsStore(...)."
+                "AMPLIFIER_HOME was not set when SettingsStore was constructed. Set AMPLIFIER_HOME "
+                "to an isolated directory before constructing SettingsStore or pass shared_home= "
+                "explicitly to SettingsStore(...)."
             )
 
     def path(self, workspace, scope, *, session_id=None):
