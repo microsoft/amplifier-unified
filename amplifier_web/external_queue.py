@@ -71,7 +71,15 @@ def ready(service, session, explicit_resume):
 
 
 async def _reconcile_lost_observe(participant, input_id):
-    """Query Constellation Runtime input receipts after a lost steering reply without replaying."""
+    """Query Constellation Runtime input receipts after a lost steering reply without replaying.
+
+    Only terminal, unambiguous receipts are resolved:
+    - ``state == 'incorporated'`` with ``recorded is True`` -> ``injected`` (accepted)
+    - ``state == 'notAccepted'`` -> ``failed``
+    Unrecorded incorporation (``recorded is False``), ``unknown``, in-flight states
+    (``received``/``submitted``/``remoteQueued``), and missing receipts stay ``None``
+    (unknown) and are never automatically acknowledged or replayed.
+    """
     if not getattr(participant, 'supports_input_receipts', False) or getattr(participant, 'connection', None) is None:
         return None
     try:
@@ -84,16 +92,9 @@ async def _reconcile_lost_observe(participant, input_id):
     if matched is None:
         return None
     state = matched.get('state')
-    if state in {'incorporated', 'applied', 'injected'}:
-        if not matched.get('reconciled'):
-            try:
-                await asyncio.wait_for(participant.acknowledge_inputs([input_id]), 15)
-            except Exception:
-                pass  # Receipt is already proven incorporated; keep local accepted status.
+    if state == 'incorporated' and matched.get('recorded') is True:
         return {'status': 'injected', 'reconciled': True}
-    if state == 'promptRequired':
-        return {'status': 'promptRequired', 'reconciled': True}
-    if state in {'failed', 'rejected', 'dropped'}:
+    if state == 'notAccepted':
         return {'status': 'failed', 'reconciled': True}
     return None
 
@@ -114,9 +115,6 @@ async def _observe(service, sid, turn, item, captured, revision):
         if disposition == 'promptRequired' and not stopped:
             session['messages'] = [m for m in session['messages'] if m.get('inputId') != item['id']]
             captured['queueSteering'] = False
-            restored_attention = result.get('restoredAttention') if isinstance(result, dict) else None
-            if isinstance(restored_attention, dict):
-                captured['restoredAttention'] = copy.deepcopy(restored_attention)
             restore_after_no_effect(service, session, item, captured)
             receipt(service, session, item['id'], 'queued')
         else:

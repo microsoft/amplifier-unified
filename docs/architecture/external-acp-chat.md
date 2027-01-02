@@ -144,7 +144,9 @@ ever active. `deliveryMode: after_turn` forces waiting. Negotiated Instance
 active-prompt awareness may incorporate an ordinary text follow-up into the exact
 current prompt. Its `injected` receipt means incorporated input, **not completed
 work**. Only a validated `promptRequired` receipt can return it to FIFO; a lost,
-malformed or timed-out receipt stays unknown and is never retried as a prompt.
+malformed or timed-out receipt stays unknown (unless a Constellation Runtime
+`_session/input_receipts` check proves recorded `incorporated` or terminal
+`notAccepted`) and is never retried as a prompt.
 Uploads always wait for a new prompt.
 
 Stop clears positively unsubmitted direct-chat follow-ups with failed receipts,

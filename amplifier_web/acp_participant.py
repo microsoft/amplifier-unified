@@ -191,6 +191,7 @@ class ACPParticipant:
         steering = self.initialization_metadata.get('steering', {})
         return (isinstance(steering, dict)
                 and steering.get('supported') is True
+                and type(steering.get('version')) is int and steering['version'] == 1
                 and steering.get('receiptsMethod') == '_session/input_receipts'
                 and steering.get('acknowledgeMethod') == '_session/acknowledge_inputs')
 
@@ -441,26 +442,25 @@ class ACPParticipant:
                             'intent': 'awareness', 'activePromptId': self._active_prompt_id}
         result = await self.connection.ext_method('session/steering', {
             'sessionId': self.session_id, 'prompt': [{'type': 'text', 'text': text}], '_meta': meta})
-        result_meta = result.get('_meta') if isinstance(result, dict) else None
-        receipt = result_meta.get('steering') if isinstance(result_meta, dict) else None
-        if not isinstance(receipt, dict) or receipt.get('inputId') != input_id:
-            raise ValueError('The external agent did not confirm the awareness input identity.')
-        status = result.get('status') if isinstance(result.get('status'), str) else result.get('outcome')
+        if not isinstance(result, dict):
+            raise ValueError('The external agent returned an invalid awareness response.')
+        raw_status = result.get('status') if isinstance(result.get('status'), str) else None
+        raw_outcome = result.get('outcome') if isinstance(result.get('outcome'), str) else None
+        if raw_status is not None and raw_outcome is not None and raw_status != raw_outcome:
+            raise ValueError('The external agent returned conflicting awareness dispositions.')
+        status = raw_status if raw_status is not None else raw_outcome
         if status not in ('injected', 'promptRequired', 'failed'):
             raise ValueError('The external agent returned an invalid awareness disposition.')
-        normalized = dict(result)
-        normalized['status'] = status
-        attention_meta = result_meta.get(ATTENTION) if isinstance(result_meta, dict) else None
-        if (isinstance(attention_meta, dict)
-                and attention_meta.get('ticketState') == 'restored'
-                and isinstance(attention_meta.get('id'), str) and attention_meta['id']
-                and type(attention_meta.get('expiresAt')) is int):
-            normalized['restoredAttention'] = {
-                'id': attention_meta['id'],
-                'ticketState': 'restored',
-                'expiresAt': attention_meta['expiresAt'],
-            }
-        return normalized
+        result_meta = result.get('_meta')
+        receipt = result_meta.get('steering') if isinstance(result_meta, dict) else None
+        if isinstance(receipt, dict):
+            if receipt.get('inputId') != input_id:
+                raise ValueError('The external agent did not confirm the awareness input identity.')
+        elif status != 'promptRequired':
+            # Constellation Runtime/Instance return promptRequired without _meta.steering
+            # when no matching active prompt exists; injected/failed still require echoed inputId.
+            raise ValueError('The external agent did not confirm the awareness input identity.')
+        return {**result, 'status': status}
 
     async def cancel(self):
         if self.connection is not None and self.session_id is not None:

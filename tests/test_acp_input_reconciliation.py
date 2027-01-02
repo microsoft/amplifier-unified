@@ -1,14 +1,13 @@
-"""Tests for Constellation ACP input receipt reconciliation, restored attention tickets, and archive guard."""
+"""Tests for Constellation ACP input receipt reconciliation, real wire shapes, and archive guard."""
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 import sys
 import uuid
 
 import pytest
 
-from amplifier_web.acp_participant import ACPParticipant, ATTENTION, INSTANCE
+from amplifier_web.acp_participant import ACPParticipant, INSTANCE
 from amplifier_web.errors import AppError
 from amplifier_web.external_queue import _observe, _reconcile_lost_observe
 from amplifier_web.service import AppService
@@ -80,71 +79,85 @@ async def test_acp_participant_input_receipts_and_acknowledge_wire_contract():
     with pytest.raises(ValueError, match='between 1 and 256'):
         await p.acknowledge_inputs([''])
 
-    # Without advertised methods, both helpers return None cleanly without issuing wire calls.
-    plain = _participant_with_meta(handler, steering_meta={'supported': True})
-    assert plain.supports_input_receipts is False
-    assert await plain.input_receipts() is None
-    assert await plain.acknowledge_inputs(['in-1']) is None
-    assert plain.connection.calls == []
+    # Missing version == 1 or missing method declarations disables input_receipts cleanly.
+    for bad_meta in (
+        {'supported': True},
+        {'supported': True, 'version': 2, 'receiptsMethod': '_session/input_receipts', 'acknowledgeMethod': '_session/acknowledge_inputs'},
+    ):
+        plain = _participant_with_meta(handler, steering_meta=bad_meta)
+        assert plain.supports_input_receipts is False
+        assert await plain.input_receipts() is None
+        assert await plain.acknowledge_inputs(['in-1']) is None
+        assert plain.connection.calls == []
 
 
-async def test_observe_accepts_constellation_outcome_and_restored_attention_ticket():
-    async def handler(method, params):
-        assert method == 'session/steering'
-        assert params['sessionId'] == 'acp-sess-1'
-        return {
-            'outcome': 'promptRequired',
-            '_meta': {
-                'steering': {'inputId': 'in-restored'},
-                ATTENTION: {
-                    'id': 'adm-1',
-                    'ticketState': 'restored',
-                    'expiresAt': 4102444800000,
-                },
-            },
-        }
+async def test_observe_handles_real_constellation_prompt_required_and_rejects_mismatched_ids():
+    # Real Constellation Runtime / Instance promptRequired wire shape: no _meta.steering at all.
+    async def handler_real_pr(_method, _params):
+        return {'outcome': 'promptRequired', 'reason': 'noRunningTurn'}
 
-    p = _participant_with_meta(handler)
-    result = await p.observe('Follow-up', input_id='in-restored')
-    assert result['status'] == 'promptRequired'
-    assert result['outcome'] == 'promptRequired'
-    assert result['restoredAttention'] == {
-        'id': 'adm-1',
-        'ticketState': 'restored',
-        'expiresAt': 4102444800000,
+    p = _participant_with_meta(handler_real_pr)
+    res = await p.observe('Follow-up', input_id='in-pr')
+    assert res['status'] == 'promptRequired'
+    assert res['outcome'] == 'promptRequired'
+
+    # Present but mismatched _meta.steering.inputId MUST still be rejected even on promptRequired.
+    async def handler_mismatched_pr(_method, _params):
+        return {'outcome': 'promptRequired', '_meta': {'steering': {'inputId': 'wrong-id'}}}
+
+    with pytest.raises(ValueError, match='awareness input identity'):
+        await _participant_with_meta(handler_mismatched_pr).observe('Follow-up', input_id='in-pr')
+
+    # injected without _meta.steering.inputId MUST still be rejected.
+    async def handler_unconfirmed_injected(_method, _params):
+        return {'outcome': 'injected'}
+
+    with pytest.raises(ValueError, match='awareness input identity'):
+        await _participant_with_meta(handler_unconfirmed_injected).observe('Follow-up', input_id='in-inj')
+
+    # Conflicting status and outcome MUST be rejected.
+    async def handler_conflict(_method, _params):
+        return {'status': 'injected', 'outcome': 'promptRequired', '_meta': {'steering': {'inputId': 'in-c'}}}
+
+    with pytest.raises(ValueError, match='conflicting'):
+        await _participant_with_meta(handler_conflict).observe('Follow-up', input_id='in-c')
+
+
+async def test_reconcile_lost_observe_honors_real_runtime_states_and_recorded_uncertainty():
+    # 1. Recorded incorporation -> accepted, WITHOUT auto-acknowledging during turn.
+    async def handler_recorded(_method, _params):
+        return {'inputReceipts': [{'inputId': 'in-1', 'state': 'incorporated', 'recorded': True, 'reconciled': False}]}
+
+    p_rec = _participant_with_meta(handler_recorded)
+    assert await _reconcile_lost_observe(p_rec, 'in-1') == {'status': 'injected', 'reconciled': True}
+    assert [m for m, _ in p_rec.connection.calls] == ['session/input_receipts']
+
+    # 2. Unrecorded incorporation (recorded=False) is quarantined uncertainty -> stays None (unknown).
+    async def handler_unrecorded(_method, _params):
+        return {'inputReceipts': [{'inputId': 'in-unrec', 'state': 'incorporated', 'recorded': False, 'reconciled': False}]}
+
+    p_unrec = _participant_with_meta(handler_unrecorded)
+    assert await _reconcile_lost_observe(p_unrec, 'in-unrec') is None
+    assert [m for m, _ in p_unrec.connection.calls] == ['session/input_receipts']
+
+    # 3. Terminal notAccepted -> maps to failed.
+    async def handler_not_accepted(_method, _params):
+        return {'inputReceipts': [{'inputId': 'in-na', 'state': 'notAccepted', 'recorded': False, 'reconciled': False}]}
+
+    assert await _reconcile_lost_observe(_participant_with_meta(handler_not_accepted), 'in-na') == {
+        'status': 'failed', 'reconciled': True,
     }
 
+    # 4. unknown, in-flight (received/submitted/remoteQueued), or missing -> stays None (never replays).
+    for state in ('unknown', 'received', 'submitted', 'remoteQueued'):
+        async def handler_state(_method, _params, st=state):
+            return {'inputReceipts': [{'inputId': 'in-u', 'state': st, 'recorded': False, 'reconciled': False}]}
 
-async def test_reconcile_lost_observe_maps_receipt_states_without_replaying_unknown():
-    # 1. Incorporated & unreconciled -> resolves to injected and acknowledges proceed_without_replay.
-    async def handler_inc(method, params):
-        if method == 'session/input_receipts':
-            return {'inputReceipts': [{'inputId': 'in-1', 'state': 'incorporated', 'reconciled': False}]}
-        return {'inputReceipts': [{'inputId': 'in-1', 'state': 'incorporated', 'reconciled': True}]}
-
-    p_inc = _participant_with_meta(handler_inc)
-    res_inc = await _reconcile_lost_observe(p_inc, 'in-1')
-    assert res_inc == {'status': 'injected', 'reconciled': True}
-    assert [m for m, _ in p_inc.connection.calls] == ['session/input_receipts', 'session/acknowledge_inputs']
-
-    # 2. promptRequired -> resolves to promptRequired (no acknowledge needed).
-    async def handler_pr(method, _params):
-        return {'inputReceipts': [{'inputId': 'in-2', 'state': 'promptRequired', 'reconciled': False}]}
-
-    p_pr = _participant_with_meta(handler_pr)
-    assert await _reconcile_lost_observe(p_pr, 'in-2') == {'status': 'promptRequired', 'reconciled': True}
-    assert [m for m, _ in p_pr.connection.calls] == ['session/input_receipts']
-
-    # 3. unknown or missing -> returns None (stays unknown; never replays!).
-    async def handler_unk(method, _params):
-        return {'inputReceipts': [{'inputId': 'in-3', 'state': 'unknown', 'reconciled': False}]}
-
-    p_unk = _participant_with_meta(handler_unk)
-    assert await _reconcile_lost_observe(p_unk, 'in-3') is None
-    assert await _reconcile_lost_observe(p_unk, 'in-missing') is None
+        assert await _reconcile_lost_observe(_participant_with_meta(handler_state), 'in-u') is None
+        assert await _reconcile_lost_observe(_participant_with_meta(handler_state), 'in-missing') is None
 
 
-async def test_external_queue_observe_reconciles_lost_reply_and_preserves_restored_ticket(tmp_path, monkeypatch):
+async def test_external_queue_observe_reconciles_lost_reply_requeues_real_prompt_required_and_blocks_archived(tmp_path, monkeypatch):
     data_dir = tmp_path / 'unified-home'
     amp_home = tmp_path / 'amp-home'
     ws = tmp_path / 'workspace'
@@ -166,25 +179,20 @@ async def test_external_queue_observe_reconciles_lost_reply_and_preserves_restor
             'externalSteering': {'activeInputId': 'turn-1', 'status': 'sending'},
         })
 
-        # Simulate steering timeout followed by _session/input_receipts proving incorporation.
-        async def handler_lost_then_incorporated(method, _params):
+        # 1. Steering timeout -> _session/input_receipts proves recorded incorporation -> accepted.
+        async def handler_lost_then_recorded(method, _params):
             if method == 'session/steering':
                 raise TimeoutError('lost reply')
-            if method == 'session/input_receipts':
-                return {'inputReceipts': [{'inputId': in_id, 'state': 'incorporated', 'reconciled': False}]}
-            return {'inputReceipts': [{'inputId': in_id, 'state': 'incorporated', 'reconciled': True}]}
+            return {'inputReceipts': [{'inputId': in_id, 'state': 'incorporated', 'recorded': True, 'reconciled': False}]}
 
-        p = _participant_with_meta(handler_lost_then_incorporated)
-        turn = SimpleNamespace(participant=p)
-        await _observe(app, sid, turn, {'id': in_id, 'text': 'Steer update'}, {'queueSteering': True}, 0)
+        p = _participant_with_meta(handler_lost_then_recorded)
+        await _observe(app, sid, SimpleNamespace(participant=p), {'id': in_id, 'text': 'Steer update'}, {'queueSteering': True}, 0)
         msg = next(m for m in app._session(sid, hydrate=True)['messages'] if m.get('inputId') == in_id)
         assert msg['delivery']['status'] == 'accepted'
         assert msg['externalSteering']['status'] == 'accepted'
-        assert [m for m, _ in p.connection.calls] == [
-            'session/steering', 'session/input_receipts', 'session/acknowledge_inputs',
-        ]
+        assert [m for m, _ in p.connection.calls] == ['session/steering', 'session/input_receipts']
 
-        # Simulate promptRequired with Constellation Instance restored attention ticket.
+        # 2. Real Constellation Runtime promptRequired (no _meta) -> cleanly restored to waiting FIFO queue.
         in_id_2 = str(uuid.uuid4())
         session = app._session(sid, hydrate=True)
         session['messages'].append({
@@ -193,27 +201,31 @@ async def test_external_queue_observe_reconciles_lost_reply_and_preserves_restor
             'externalSteering': {'activeInputId': 'turn-1', 'status': 'sending'},
         })
 
-        async def handler_prompt_required(_method, _params):
-            return {
-                'outcome': 'promptRequired',
-                '_meta': {
-                    'steering': {'inputId': in_id_2},
-                    ATTENTION: {'id': 'adm-9', 'ticketState': 'restored', 'expiresAt': 4102444800000},
-                },
-            }
+        async def handler_real_pr(_method, _params):
+            return {'outcome': 'promptRequired', 'reason': 'noMatchingActivePrompt'}
 
-        p2 = _participant_with_meta(handler_prompt_required)
+        p2 = _participant_with_meta(handler_real_pr)
         captured2 = {'queueSteering': True, 'queueParticipant': 'soren'}
         await _observe(app, sid, SimpleNamespace(participant=p2), {'id': in_id_2, 'text': 'Deferred follow-up'}, captured2, 0)
         session = app._session(sid, hydrate=True)
         assert all(m.get('inputId') != in_id_2 for m in session['messages'])
-        restored_cap = session['_queuedMessageInputs'][in_id_2]
-        assert restored_cap['queueSteering'] is False
-        assert restored_cap['restoredAttention'] == {
-            'id': 'adm-9', 'ticketState': 'restored', 'expiresAt': 4102444800000,
-        }
+        assert session['_queuedMessageInputs'][in_id_2]['queueSteering'] is False
 
-        # Verify conversationOrganization.archived blocks participant membership edits on the host.
+        # 3. Real promptRequired after Stop (interruptionRevision changed) -> marked failed, NOT re-queued.
+        in_id_3 = str(uuid.uuid4())
+        session = app._session(sid, hydrate=True)
+        session['interruptionRevision'] = 1
+        session['messages'].append({
+            'id': 'u-steer-3', 'role': 'user', 'text': 'Stopped follow-up',
+            'inputId': in_id_3, 'delivery': {'status': 'sending'},
+            'externalSteering': {'activeInputId': 'turn-1', 'status': 'sending'},
+        })
+        await _observe(app, sid, SimpleNamespace(participant=p2), {'id': in_id_3, 'text': 'Stopped follow-up'}, {'queueSteering': True}, 0)
+        msg3 = next(m for m in app._session(sid, hydrate=True)['messages'] if m.get('inputId') == in_id_3)
+        assert msg3['delivery']['status'] == 'failed'
+        assert msg3['externalSteering']['status'] == 'failed'
+
+        # 4. conversationOrganization.archived blocks participant membership edits on the host.
         app._state.setdefault('conversationOrganization', {}).setdefault('archived', {})[sid] = True
         with pytest.raises(AppError, match='cannot change participants') as exc:
             await app.dispatch('conversation.participants.add', {'sessionId': sid, 'includeLocalAgent': True})
