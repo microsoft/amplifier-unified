@@ -186,6 +186,41 @@ class ACPParticipant:
                 and isinstance(value, dict) and value.get('version') == 1
                 and value.get('activeOnly') is True and value.get('promptIdRequired') is True)
 
+    @property
+    def supports_input_receipts(self):
+        steering = self.initialization_metadata.get('steering', {})
+        return (isinstance(steering, dict)
+                and steering.get('supported') is True
+                and steering.get('receiptsMethod') == '_session/input_receipts'
+                and steering.get('acknowledgeMethod') == '_session/acknowledge_inputs')
+
+    async def input_receipts(self):
+        """Read Constellation Runtime durable input receipts for the loaded session."""
+        if not self.supports_input_receipts or self.connection is None or self.session_id is None:
+            return None
+        result = await self.connection.ext_method('session/input_receipts', {'sessionId': self.session_id})
+        receipts = result.get('inputReceipts') if isinstance(result, dict) else None
+        if not isinstance(receipts, list) or not all(isinstance(row, dict) for row in receipts):
+            raise ValueError('The external agent returned malformed input receipts.')
+        return receipts
+
+    async def acknowledge_inputs(self, input_ids):
+        """Record explicit proceed_without_replay reconciliation for settled input receipts."""
+        if not self.supports_input_receipts or self.connection is None or self.session_id is None:
+            return None
+        ids = list(input_ids or ())
+        if not (1 <= len(ids) <= 256) or not all(isinstance(item, str) and item for item in ids):
+            raise ValueError('Supply between 1 and 256 non-empty input IDs to acknowledge.')
+        result = await self.connection.ext_method('session/acknowledge_inputs', {
+            'sessionId': self.session_id,
+            'disposition': 'proceed_without_replay',
+            'inputIds': ids,
+        })
+        receipts = result.get('inputReceipts') if isinstance(result, dict) else None
+        if not isinstance(receipts, list) or not all(isinstance(row, dict) for row in receipts):
+            raise ValueError('The external agent returned malformed input receipts after acknowledgement.')
+        return receipts
+
     def _observe_wire(self, event):
         """Keep only the current request identity; never retain wire content."""
         message = event.message
@@ -410,9 +445,22 @@ class ACPParticipant:
         receipt = result_meta.get('steering') if isinstance(result_meta, dict) else None
         if not isinstance(receipt, dict) or receipt.get('inputId') != input_id:
             raise ValueError('The external agent did not confirm the awareness input identity.')
-        if result.get('status') not in ('injected', 'promptRequired', 'failed'):
+        status = result.get('status') if isinstance(result.get('status'), str) else result.get('outcome')
+        if status not in ('injected', 'promptRequired', 'failed'):
             raise ValueError('The external agent returned an invalid awareness disposition.')
-        return result
+        normalized = dict(result)
+        normalized['status'] = status
+        attention_meta = result_meta.get(ATTENTION) if isinstance(result_meta, dict) else None
+        if (isinstance(attention_meta, dict)
+                and attention_meta.get('ticketState') == 'restored'
+                and isinstance(attention_meta.get('id'), str) and attention_meta['id']
+                and type(attention_meta.get('expiresAt')) is int):
+            normalized['restoredAttention'] = {
+                'id': attention_meta['id'],
+                'ticketState': 'restored',
+                'expiresAt': attention_meta['expiresAt'],
+            }
+        return normalized
 
     async def cancel(self):
         if self.connection is not None and self.session_id is not None:

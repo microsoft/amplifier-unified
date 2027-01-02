@@ -698,10 +698,11 @@ def test_shared_sql_helpers_preserve_parity_across_suppression_notices_and_live_
         app_db.commit()
 
         # Verify suppression_filters returns exact required fields and predicates.
+        # Hide an unshadowed native root (nat-0009, proj-1) rather than a live-shadowed row.
         rich_state = {
             **state,
             "hiddenNativeSessions": [
-                uuid.uuid5(uuid.NAMESPACE_URL, "amplifier-native:proj-0/nat-0006").hex,
+                uuid.uuid5(uuid.NAMESPACE_URL, "amplifier-native:proj-1/nat-0009").hex,
             ],
             "attentionRead": {},
         }
@@ -709,32 +710,55 @@ def test_shared_sql_helpers_preserve_parity_across_suppression_notices_and_live_
         assert {'hidden_id', 'id', 'native_project', 'native_id'}.issubset(req_fields)
         assert len(filt_clauses) == len(filt_params) >= 4
 
-        query_fields = {'id', 'title', 'source', 'unread', 'activity_kind', 'activity_label', 'recent'}
+        query_fields = {
+            'id', 'title', 'source', 'unread', 'activity_kind', 'activity_label', 'recent',
+            'managed', 'available', 'alias_id', 'name_source',
+        }
+        cols = [c for c in COLUMNS if c in query_fields]
 
         def _run_effective(enabled: bool, cur_state: dict):
             effective_index.set_enabled(enabled)
             effective_index.invalidate(hd)
             sql, params = hd.effective(cur_state, roots_only=True, fields=query_fields)
-            cols = [c for c in COLUMNS if c in query_fields]
             return app_db.execute(
                 sql + f" SELECT {','.join(cols)} FROM directory_rows ORDER BY id, source",
                 params,
             ).fetchall()
 
-        # 1. With unread error notice (attention)
-        assert _run_effective(True, rich_state) == _run_effective(False, rich_state)
+        # 1. With unread error notice (attention) and unread regular notice
+        unread_mat = _run_effective(True, rich_state)
+        unread_gen = _run_effective(False, rich_state)
+        assert unread_mat == unread_gen
+        unread_by_id = {row[0]: dict(zip(cols, row)) for row in unread_mat}
+        assert (
+            unread_by_id["local-agent"]["unread"],
+            unread_by_id["local-agent"]["activity_kind"],
+            unread_by_id["local-agent"]["activity_label"],
+        ) == (1, "attention", "Needs attention")
+        assert (
+            unread_by_id["local-unread"]["unread"],
+            unread_by_id["local-unread"]["activity_kind"],
+            unread_by_id["local-unread"]["activity_label"],
+        ) == (1, "unread", "New response")
+        # Absolute native-row projection checks (protects shared native_row_expressions mapping).
+        managed_native = unread_by_id["nat-managed"]
+        assert managed_native["source"] == "native"
+        assert managed_native["managed"] == 1
+        assert managed_native["available"] == 1
+        assert managed_native["alias_id"] == "proj-m:nat-managed"
+        assert managed_native["name_source"] == "native"
+
         # 2. After marking the error notice reviewed (flips Needs attention -> Idle)
         reviewed_state = {**rich_state, "attentionRead": {"err-key": "fp-err"}}
         mat_rows = _run_effective(True, reviewed_state)
         gen_rows = _run_effective(False, reviewed_state)
         assert mat_rows == gen_rows
-        by_id = {row[0]: row for row in mat_rows}
+        by_id = {row[0]: dict(zip(cols, row)) for row in mat_rows}
         assert "local-shadow-root" not in by_id
         assert "nat-0003" not in by_id
-        assert "nat-0006" not in by_id
+        assert "nat-0009" not in by_id
         # Reviewed error on local-agent flips to idle/Idle/0 unread
-        cols = [c for c in COLUMNS if c in query_fields]
-        agent_row = dict(zip(cols, by_id["local-agent"]))
+        agent_row = by_id["local-agent"]
         assert (agent_row["unread"], agent_row["activity_kind"], agent_row["activity_label"]) == (0, "idle", "Idle")
     finally:
         effective_index.set_enabled(None)

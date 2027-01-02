@@ -70,13 +70,43 @@ def ready(service, session, explicit_resume):
         or session.get('status') == 'stopping' or not explicit_resume and interrupted)
 
 
+async def _reconcile_lost_observe(participant, input_id):
+    """Query Constellation Runtime input receipts after a lost steering reply without replaying."""
+    if not getattr(participant, 'supports_input_receipts', False) or getattr(participant, 'connection', None) is None:
+        return None
+    try:
+        receipts = await asyncio.wait_for(participant.input_receipts(), 15)
+    except Exception:
+        return None
+    if not isinstance(receipts, list):
+        return None
+    matched = next((row for row in receipts if row.get('inputId') == input_id), None)
+    if matched is None:
+        return None
+    state = matched.get('state')
+    if state in {'incorporated', 'applied', 'injected'}:
+        if not matched.get('reconciled'):
+            try:
+                await asyncio.wait_for(participant.acknowledge_inputs([input_id]), 15)
+            except Exception:
+                pass  # Receipt is already proven incorporated; keep local accepted status.
+        return {'status': 'injected', 'reconciled': True}
+    if state == 'promptRequired':
+        return {'status': 'promptRequired', 'reconciled': True}
+    if state in {'failed', 'rejected', 'dropped'}:
+        return {'status': 'failed', 'reconciled': True}
+    return None
+
+
 async def _observe(service, sid, turn, item, captured, revision):
     result = None
     try:
         result = await asyncio.wait_for(turn.participant.observe(item['text'], input_id=item['id'],
             metadata=turn.participant.source_metadata(item['id'], {'kind': 'human', 'id': 'owner'}, sid)), 30)
     except Exception:
-        pass  # It might have reached the peer. Never turn ambiguity into a new prompt.
+        # Lost/timed-out reply: reconcile via _session/input_receipts if advertised,
+        # never turn ambiguity into a fresh prompt.
+        result = await _reconcile_lost_observe(turn.participant, item['id'])
     async with service.lock:
         session = service._session(sid)
         stopped = session.get('interruptionRevision', 0) != revision
@@ -84,10 +114,13 @@ async def _observe(service, sid, turn, item, captured, revision):
         if disposition == 'promptRequired' and not stopped:
             session['messages'] = [m for m in session['messages'] if m.get('inputId') != item['id']]
             captured['queueSteering'] = False
+            restored_attention = result.get('restoredAttention') if isinstance(result, dict) else None
+            if isinstance(restored_attention, dict):
+                captured['restoredAttention'] = copy.deepcopy(restored_attention)
             restore_after_no_effect(service, session, item, captured)
             receipt(service, session, item['id'], 'queued')
         else:
-            status = {'injected': 'accepted', 'promptRequired': 'failed'}.get(disposition, 'unknown')
+            status = {'injected': 'accepted', 'promptRequired': 'failed', 'failed': 'failed'}.get(disposition, 'unknown')
             service._delivery(session, item['id'], status)
             message = next(m for m in session['messages'] if m.get('inputId') == item['id'] and m['role'] == 'user')
             message['externalSteering']['status'] = status
